@@ -3258,7 +3258,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         // in production the auth gate above has already rejected it.
 
         // Raw parse: parseOwnedBody would silently rewrite a foreign ownerId instead of refusing it.
-        const body = parseJsonBuffer<IngestEmailInput>(rawBuf);
+        const parsedBody = parseJsonBuffer<unknown>(rawBuf);
+        if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+          sendJson(res, 400, {
+            error: { code: 'INVALID_INGEST_BODY', message: 'Ingest body must be a JSON object' },
+          });
+          return;
+        }
+        const body = parsedBody as IngestEmailInput;
         if (authenticatedOwnerId) {
           // A session or API-key caller may only ingest into their own mailbox, signed or not.
           const requestedOwner = typeof body?.ownerId === 'string' ? body.ownerId.trim() : '';
