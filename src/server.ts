@@ -970,10 +970,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       localDomains: localMailDomains,
       localDeliver: ({ recipients, raw }) => deliverToLocalMailboxes(recipients, raw),
       dkimLookup: (domain) => {
-        const developerKey = developerApi.findDomainDkim(domain);
-        if (developerKey) return developerKey;
+        // The platform domain always signs with the platform key; a developer domain record
+        // (only DNS-verified ones qualify) can never take it over.
         if (platformDkimKey && platformDkimDomain && domain.toLowerCase() === platformDkimDomain) return platformDkimKey;
-        return undefined;
+        if (localMailDomains.includes(domain.toLowerCase())) return undefined;
+        return developerApi.findDomainDkim(domain);
       },
     });
   const accountSync = deps.accountSync ?? new MultiAccountSyncEngine({ masterKey: deps.masterKey });
@@ -1587,7 +1588,37 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     const hops = (Array.isArray(xff) ? xff.join(',') : xff ?? '').split(',').map((hop) => hop.trim()).filter(Boolean);
     return hops[hops.length - 1] ?? peer;
   };
+  // Generic fixed-window limiter for the unauthenticated signup endpoints. State is per process
+  // and is lost on restart.
+  const createFixedWindowLimiter = (limit: number, windowMs: number) => {
+    const windows = new Map<string, { windowStart: number; count: number }>();
+    return (key: string): boolean => {
+      const now = Date.now();
+      if (windows.size > 10_000) {
+        for (const [k, entry] of windows) {
+          if (now - entry.windowStart >= windowMs) windows.delete(k);
+        }
+      }
+      const entry = windows.get(key);
+      if (!entry || now - entry.windowStart >= windowMs) {
+        windows.set(key, { windowStart: now, count: 1 });
+        return true;
+      }
+      entry.count += 1;
+      return entry.count <= limit;
+    };
+  };
+  const allowSignupStartForEmail = createFixedWindowLimiter(5, 60 * 60_000);
+  const allowSignupStartForClient = createFixedWindowLimiter(30, 10 * 60_000);
+  const allowSignupVerifyForClient = createFixedWindowLimiter(60, 10 * 60_000);
+  // Failed OTP guesses per email. Reset when a new code is issued or a code verifies. Together
+  // with the 5-per-hour start limit this caps guessing at about 25 attempts per hour per email.
+  const OTP_MAX_FAILED_ATTEMPTS = 5;
+  const otpFailedAttempts = new Map<string, number>();
   const requireAuth = deps.requireAuth ?? process.env['NODE_ENV'] === 'production';
+  // Sender-address ownership is only meaningful when callers cannot pick their own ownerId.
+  // Without a secret or requireAuth (local dev), any caller may act as any owner anyway.
+  const authEnforced = requireAuth || Boolean(authSecret);
   const developerApi =
     deps.developerApi ??
     new DeveloperApiEngine({
@@ -1640,7 +1671,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       'noreply',
       'no-reply',
     ]);
-    if (RESERVED.has(norm)) {
+    // Handles share a namespace with owner ids in ownerId parameters, so id-shaped handles are refused.
+    if (RESERVED.has(norm) || /^usr_/.test(norm)) {
       return false;
     }
     if (sqliteStore) {
@@ -1656,19 +1688,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     if (!rawOwnerId) return rawOwnerId;
     const trimmed = rawOwnerId.trim();
     if (!trimmed) return undefined;
+    // An exact user id always wins over a handle, so a handle that looks like someone's id
+    // can never redirect their owner scope to another user.
     if (sqliteStore) {
       try {
-        const byHandle = sqliteStore.getUserByHandle(trimmed);
-        if (byHandle) return byHandle.id;
         const byId = sqliteStore.getUserById(trimmed);
         if (byId) return byId.id;
       } catch {
         // Fall through
       }
     }
+    if (inMemoryUsers.has(trimmed)) return trimmed;
+    if (sqliteStore) {
+      try {
+        const byHandle = sqliteStore.getUserByHandle(trimmed);
+        if (byHandle) return byHandle.id;
+      } catch {
+        // Fall through
+      }
+    }
     const lower = trimmed.toLowerCase();
     for (const u of inMemoryUsers.values()) {
-      if (u.handle.toLowerCase() === lower || u.id === trimmed) return u.id;
+      if (u.handle.toLowerCase() === lower) return u.id;
     }
     return trimmed;
   };
@@ -1770,6 +1811,36 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     return created;
   };
 
+  /** Bare lowercase address from `a@b` or `Name <a@b>`; undefined when there is no '@'. */
+  const bareAddress = (value: string | undefined): string | undefined => {
+    if (!value) return undefined;
+    const angle = /<([^<>]+)>\s*$/.exec(value);
+    const address = (angle ? angle[1]! : value).trim().toLowerCase();
+    return address.includes('@') ? address : undefined;
+  };
+
+  const isLocalMailDomain = (domain: string): boolean => localMailDomains.includes(domain.toLowerCase());
+
+  /**
+   * True when ownerId may use `email` as a sender address: a platform-domain address whose
+   * local part is the owner's handle, or an address on a domain the owner verified through DNS.
+   */
+  const ownsSenderAddress = (ownerId: string, email: string): boolean => {
+    const address = bareAddress(email);
+    if (!address) return false;
+    const at = address.lastIndexOf('@');
+    const local = address.slice(0, at);
+    const domain = address.slice(at + 1);
+    if (isLocalMailDomain(domain)) {
+      const user = getUserById(ownerId);
+      if (user) return user.handle.toLowerCase() === local;
+      // Legacy owners without a user row own only the mailbox named after their id, and only
+      // while no registered user holds that handle.
+      return local === ownerId.toLowerCase() && !getUserByHandle(local);
+    }
+    return developerApi.isVerifiedDomainOwner(ownerId, domain);
+  };
+
   const resolveOutboundIdentity = (params: {
     ownerId: string;
     accountId?: string;
@@ -1784,6 +1855,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         requestedFrom: params.from,
         replyToHeaders: params.replyToHeaders,
       });
+      // Account rows persisted before ownership checks existed may still claim another
+      // user's platform mailbox; never send as one.
+      const resolvedDomain = resolved.email.slice(resolved.email.lastIndexOf('@') + 1);
+      if (authEnforced && isLocalMailDomain(resolvedDomain) && !ownsSenderAddress(params.ownerId, resolved.email)) {
+        throw new QuantMailServerError(
+          'UNAUTHORIZED_FROM_ALIAS',
+          `Sender address '${resolved.email}' is not owned by this account`,
+          403,
+        );
+      }
       return {
         accountId: resolved.accountId,
         from: resolved.formattedFrom,
@@ -1795,6 +1876,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         'MISSING_SENDER',
         'Either connect a mail account for ownerId or provide an explicit "from" address',
         400,
+      );
+    }
+
+    // No connected account: the platform relay would send as any address given here.
+    if (authEnforced && !ownsSenderAddress(params.ownerId, params.from)) {
+      throw new QuantMailServerError(
+        'UNAUTHORIZED_FROM_ALIAS',
+        `Sender address '${params.from.trim()}' is not owned by this account`,
+        403,
       );
     }
 
@@ -2459,10 +2549,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_EMAIL', 'A valid email address is required', 400);
         }
         const email = rawEmail.toLowerCase();
+        if (!allowSignupStartForClient(handleCheckClientKey(req)) || !allowSignupStartForEmail(email)) {
+          sendJson(res, 429, { error: { code: 'RATE_LIMITED', message: 'Too many verification requests; try again later' } });
+          return;
+        }
         const code = randomInt(100000, 1000000).toString();
         const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
         storeVerification(email, code, expiresAt);
+        otpFailedAttempts.delete(email);
 
         const isDevOrTest = process.env['NODE_ENV'] !== 'production';
         if (isDevOrTest) {
@@ -2510,9 +2605,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!email || !code) {
           throw new QuantMailServerError('INVALID_INPUT', 'Both email and code are required', 400);
         }
+        if (!allowSignupVerifyForClient(handleCheckClientKey(req))) {
+          sendJson(res, 429, { error: { code: 'RATE_LIMITED', message: 'Too many verification attempts; try again later' } });
+          return;
+        }
+        const attemptKey = email.toLowerCase();
+        if ((otpFailedAttempts.get(attemptKey) ?? 0) >= OTP_MAX_FAILED_ATTEMPTS) {
+          sendJson(res, 429, {
+            error: { code: 'VERIFICATION_LOCKED', message: 'Too many failed attempts; request a new code' },
+          });
+          return;
+        }
 
         const verificationToken = verifyCode(email, code);
-        if (!verificationToken) {
+        if (verificationToken) {
+          otpFailedAttempts.delete(attemptKey);
+        } else {
+          // Evict the oldest entry rather than clearing, so flooding other emails cannot reset a target's count.
+          if (otpFailedAttempts.size > 10_000) {
+            const oldest = otpFailedAttempts.keys().next().value;
+            if (oldest !== undefined) otpFailedAttempts.delete(oldest);
+          }
+          otpFailedAttempts.set(attemptKey, (otpFailedAttempts.get(attemptKey) ?? 0) + 1);
           sendJson(res, 400, {
             error: {
               code: 'INVALID_VERIFICATION_CODE',
@@ -3042,6 +3156,39 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const body = parseOwnedBody<ConnectAccountRequest>(rawBuf);
         if (authenticatedOwnerId && !body.ownerId) {
           body.ownerId = authenticatedOwnerId;
+        }
+        if (authEnforced && body.ownerId) {
+          const ownerId = body.ownerId.trim();
+          const primary = bareAddress(body.email);
+          const primaryDomain = primary ? primary.slice(primary.lastIndexOf('@') + 1) : '';
+          // A platform mailbox account (or any account claiming a platform-domain address) must
+          // be the caller's own address, or local delivery and sending would treat it as theirs.
+          if (primary && (body.provider === 'QUANT_MOX' || isLocalMailDomain(primaryDomain))) {
+            if (!ownsSenderAddress(ownerId, primary)) {
+              sendJson(res, 403, {
+                error: {
+                  code: isLocalMailDomain(primaryDomain) ? 'LOCAL_DOMAIN_RESERVED' : 'ADDRESS_NOT_OWNED',
+                  message: `Address '${primary}' is not owned by this account`,
+                },
+              });
+              return;
+            }
+          }
+          if (Array.isArray(body.aliases)) {
+            for (const alias of body.aliases) {
+              const aliasAddress = bareAddress(alias?.email);
+              if (!aliasAddress || ownsSenderAddress(ownerId, aliasAddress)) continue;
+              if (isLocalMailDomain(aliasAddress.slice(aliasAddress.lastIndexOf('@') + 1))) {
+                sendJson(res, 403, {
+                  error: { code: 'LOCAL_DOMAIN_RESERVED', message: `Alias '${aliasAddress}' is not owned by this account` },
+                });
+                return;
+              }
+              // Callers cannot self-certify an alias; unproven aliases are stored unverified, so
+              // resolveSenderIdentity refuses to send as them.
+              alias.verified = false;
+            }
+          }
         }
         const account = accountSync.connectAccount(body);
         persistAccount(account);
@@ -4059,6 +4206,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const rawBuf = await readRawBody(req);
         const body = parseOwnedBody<ResendEmailInput & { ownerId?: string }>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
+        if (authEnforced && !ownsSenderAddress(ownerId, body.from)) {
+          throw new DeveloperApiError(
+            'UNAUTHORIZED_FROM_ALIAS',
+            'The "from" address must be your own mailbox or on a domain you verified',
+            403,
+          );
+        }
 
         const result = await developerApi.sendTransactionalEmail(body, moxClient, {
           ownerId,
@@ -4079,6 +4233,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!Array.isArray(emailList) || emailList.length === 0) {
           throw new DeveloperApiError('INVALID_BATCH', 'Payload must contain a non-empty array of emails', 400);
         }
+        if (authEnforced && emailList.some((email) => !ownsSenderAddress(ownerId, email?.from))) {
+          throw new DeveloperApiError(
+            'UNAUTHORIZED_FROM_ALIAS',
+            'Every "from" address must be your own mailbox or on a domain you verified',
+            403,
+          );
+        }
 
         const results = await developerApi.sendBatchEmails(emailList, moxClient, {
           ownerId,
@@ -4098,6 +4259,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
         if (!domainName) {
           throw new DeveloperApiError('INVALID_DOMAIN', 'Domain name is required', 400);
+        }
+        const normalizedDomainName = domainName.toLowerCase();
+        if (
+          localMailDomains.some((local) => normalizedDomainName === local || normalizedDomainName.endsWith(`.${local}`))
+        ) {
+          throw new DeveloperApiError('DOMAIN_RESERVED', `'${domainName}' is a platform mail domain`, 403);
         }
 
         const domain = developerApi.addDomain(ownerId, domainName);

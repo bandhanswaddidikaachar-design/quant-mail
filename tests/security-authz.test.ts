@@ -360,3 +360,181 @@ describe('security: public endpoints', () => {
     expect(await errorCode(limited)).toBe('RATE_LIMITED');
   });
 });
+
+describe('security: sender address ownership', { timeout: 30_000 }, () => {
+  it('refuses accounts and aliases on addresses the caller does not own', async () => {
+    const { url } = await bootDurable();
+    const alice = await signup(url, 'alice');
+    await signup(url, 'bob');
+
+    const squatMox = await call(url, '/v1/accounts', {
+      token: alice.token,
+      body: { provider: 'QUANT_MOX', email: 'bob@quantmail.in', credentials: { moxApiKey: 'qm_mox_x' } },
+    });
+    expect(squatMox.status).toBe(403);
+    expect(await errorCode(squatMox)).toBe('LOCAL_DOMAIN_RESERVED');
+
+    const squatImap = await call(url, '/v1/accounts', {
+      token: alice.token,
+      body: {
+        provider: 'CUSTOM_IMAP',
+        email: 'postmaster@quantmail.in',
+        credentials: { imapHost: 'imap.example.test', username: 'u', password: 'p' },
+      },
+    });
+    expect(squatImap.status).toBe(403);
+    expect(await errorCode(squatImap)).toBe('LOCAL_DOMAIN_RESERVED');
+
+    const localAlias = await call(url, '/v1/accounts', {
+      token: alice.token,
+      body: {
+        provider: 'CUSTOM_IMAP',
+        email: 'alice@example.test',
+        aliases: [{ email: 'bob@quantmail.in', verified: true }],
+        credentials: { imapHost: 'imap.example.test', username: 'u', password: 'p' },
+      },
+    });
+    expect(localAlias.status).toBe(403);
+
+    // An external alias is stored, but the caller's verified:true is ignored.
+    const external = await call(url, '/v1/accounts', {
+      token: alice.token,
+      body: {
+        provider: 'CUSTOM_IMAP',
+        email: 'alice@example.test',
+        aliases: [{ email: 'ceo@victim.example', verified: true }],
+        credentials: { imapHost: 'imap.example.test', username: 'u', password: 'p' },
+      },
+    });
+    expect(external.status).toBe(201);
+    const account = ((await external.json()) as { account: { aliases: Array<{ email: string; verified: boolean }> } })
+      .account;
+    expect(account.aliases.find((a) => a.email === 'ceo@victim.example')?.verified).toBe(false);
+  });
+
+  it('refuses to send as another mailbox or an unverified domain', async () => {
+    const { url } = await bootDurable();
+    const alice = await signup(url, 'alice');
+    await signup(url, 'bob');
+
+    const spoofCompose = await call(url, '/v1/mail/send', {
+      token: alice.token,
+      body: { from: 'bob@quantmail.in', to: ['bob@quantmail.in'], subject: 'spoof', body: 'x' },
+    });
+    expect(spoofCompose.status).toBe(403);
+
+    for (const from of ['bob@quantmail.in', 'Bob <bob@quantmail.in>', 'ceo@victim.example']) {
+      const res = await call(url, '/v1/emails', {
+        token: alice.token,
+        body: { from, to: ['bob@quantmail.in'], subject: 'spoof', text: 'x' },
+      });
+      expect(res.status).toBe(403);
+      expect(await errorCode(res)).toBe('UNAUTHORIZED_FROM_ALIAS');
+    }
+
+    const batch = await call(url, '/v1/emails/batch', {
+      token: alice.token,
+      body: [{ from: 'bob@quantmail.in', to: ['bob@quantmail.in'], subject: 'spoof', text: 'x' }],
+    });
+    expect(batch.status).toBe(403);
+    expect(await errorCode(batch)).toBe('UNAUTHORIZED_FROM_ALIAS');
+  });
+});
+
+describe('security: signup verification limits', { timeout: 30_000 }, () => {
+  it('locks a code after repeated failures and limits code requests per email', async () => {
+    const { url } = await bootDurable();
+    const email = 'target@example.com';
+    const start = async () => call(url, '/v1/auth/signup/start', { body: { email } });
+    const verify = (code: string) => call(url, '/v1/auth/signup/verify', { body: { email, code } });
+
+    const first = (await (await start()).json()) as { code: string };
+    const wrong = first.code === '000000' ? '111111' : '000000';
+    for (let i = 0; i < 5; i += 1) {
+      const res = await verify(wrong);
+      expect(res.status).toBe(400);
+      expect(await errorCode(res)).toBe('INVALID_VERIFICATION_CODE');
+    }
+    // The right code no longer helps once the attempt budget is spent.
+    const locked = await verify(first.code);
+    expect(locked.status).toBe(429);
+    expect(await errorCode(locked)).toBe('VERIFICATION_LOCKED');
+
+    // A fresh code resets the budget.
+    const second = (await (await start()).json()) as { code: string };
+    expect((await verify(second.code)).status).toBe(200);
+
+    // Five code requests per email per hour; this email has used two.
+    for (let i = 0; i < 3; i += 1) expect((await start()).status).toBe(200);
+    const limited = await start();
+    expect(limited.status).toBe(429);
+    expect(await errorCode(limited)).toBe('RATE_LIMITED');
+  });
+});
+
+describe('security: owner id resolution', { timeout: 30_000 }, () => {
+  it('refuses id-shaped handles and resolves an exact user id before any handle', async () => {
+    const { app, url } = await bootDurable();
+    const alice = await signup(url, 'alice');
+
+    const probe = (await (await call(url, `/v1/auth/check-handle?handle=${alice.userId}`)).json()) as { available: boolean };
+    expect(probe.available).toBe(false);
+
+    const email = 'mallory@example.com';
+    const start = (await (await call(url, '/v1/auth/signup/start', { body: { email } })).json()) as { code: string };
+    const verify = (await (await call(url, '/v1/auth/signup/verify', { body: { email, code: start.code } })).json()) as {
+      verificationToken: string;
+    };
+    const squat = await call(url, '/v1/auth/signup/complete', {
+      body: { verificationToken: verify.verificationToken, handle: alice.userId, password: PASSWORD },
+    });
+    expect(squat.status).toBe(400);
+    expect(await errorCode(squat)).toBe('HANDLE_UNAVAILABLE');
+
+    // Even if such a row exists (older data), the id lookup wins.
+    const now = new Date().toISOString();
+    app.sqliteStore?.createUser({
+      id: 'usr_mallory_legacy',
+      email: 'legacy@example.com',
+      handle: alice.userId.toLowerCase(),
+      passwordHash: 'x',
+      displayName: 'Mallory',
+      avatarUrl: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    // The auth layer pins ownerId to alice's id; resolveOwnerId must not map it to the legacy row.
+    const res = await call(url, `/v1/accounts?ownerId=${encodeURIComponent(alice.userId)}`, { token: alice.token });
+    expect(res.status).toBe(200);
+    const accounts = ((await res.json()) as { accounts: Array<{ ownerId: string; email: string }> }).accounts;
+    expect(accounts.length).toBeGreaterThan(0);
+    expect(accounts.every((a) => a.ownerId === alice.userId)).toBe(true);
+  });
+});
+
+describe('security: sending domain DKIM claims', { timeout: 30_000 }, () => {
+  it('never signs with a key from an unverified or platform domain claim', async () => {
+    const { app, url } = await bootDurable();
+    const mallory = await signup(url, 'mallory');
+
+    const platform = await call(url, '/v1/domains', { token: mallory.token, body: { name: 'quantmail.in' } });
+    expect(platform.status).toBe(403);
+    expect(await errorCode(platform)).toBe('DOMAIN_RESERVED');
+
+    // A pending claim on someone else's domain must not supply DKIM keys.
+    const claim = await call(url, '/v1/domains', { token: mallory.token, body: { name: 'victim-corp.example' } });
+    expect(claim.status).toBe(201);
+    const claimed = (await claim.json()) as { id: string; status: string };
+    expect(claimed.status).toBe('pending');
+    expect(app.developerApi.findDomainDkim('victim-corp.example')).toBeUndefined();
+
+    // Once DNS proves control, the owner's key is used, and only for that owner.
+    const ready = async () => ({ ready: true, score: 100, grade: 'A+' }) as never;
+    await app.developerApi.verifyDomain(mallory.userId, claimed.id, ready);
+    expect(app.developerApi.findDomainDkim('victim-corp.example')).toBeDefined();
+    expect(app.developerApi.findDomainDkim('victim-corp.example', mallory.userId)).toBeDefined();
+    expect(app.developerApi.findDomainDkim('victim-corp.example', 'usr_someone_else')).toBeUndefined();
+    expect(app.developerApi.isVerifiedDomainOwner(mallory.userId, 'victim-corp.example')).toBe(true);
+    expect(app.developerApi.isVerifiedDomainOwner('usr_someone_else', 'victim-corp.example')).toBe(false);
+  });
+});

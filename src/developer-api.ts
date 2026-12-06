@@ -494,6 +494,9 @@ export class DeveloperApiEngine {
     }
 
     let report: DomainDnsReadinessReport;
+    // Only records read from DNS prove control of the domain. The fallback below scores the
+    // records we generated ourselves, so it must never mark the domain verified.
+    let provenByDns = true;
     if (testResolver) {
       report = await testResolver(domain.domain);
     } else {
@@ -501,6 +504,7 @@ export class DeveloperApiEngine {
         const live = await resolveDomainDnsLive(domain.domain, domain.dkimSelector);
         report = live;
       } catch {
+        provenByDns = false;
         report = evaluateDomainDnsRecords(domain.domain, {
           mx: domain.records.mx.map((m) => `${m.priority} ${m.value}`),
           spf: domain.records.spf.value,
@@ -512,7 +516,8 @@ export class DeveloperApiEngine {
     }
 
     domain.verificationReport = report;
-    domain.status = report.ready ? 'verified' : report.score > 40 ? 'partial' : 'failed';
+    domain.status =
+      report.ready && provenByDns ? 'verified' : report.score > 40 ? 'partial' : 'failed';
     domain.updatedAt = new Date(this.now()).toISOString();
 
     if (this.sqliteStore) {
@@ -543,15 +548,35 @@ export class DeveloperApiEngine {
     return list;
   }
 
-  /** DKIM signing material for a sending domain, across all owners. */
-  findDomainDkim(domain: string): { selector: string; privateKeyPem: string } | undefined {
+  /**
+   * DKIM signing material for a sending domain. Only a DNS-verified domain qualifies, so adding
+   * someone else's domain (status 'pending') never puts the claimant's key on mail for it. When
+   * ownerId is given, only that owner's domain is used.
+   */
+  findDomainDkim(domain: string, ownerId?: string): { selector: string; privateKeyPem: string } | undefined {
     const wanted = domain.trim().toLowerCase();
     for (const record of this.domains.values()) {
-      if (record.domain.toLowerCase() === wanted && record.dkimPrivateKeyPem) {
+      if (
+        record.domain.toLowerCase() === wanted &&
+        record.status === 'verified' &&
+        record.dkimPrivateKeyPem &&
+        (ownerId === undefined || record.ownerId === ownerId)
+      ) {
         return { selector: record.dkimSelector, privateKeyPem: record.dkimPrivateKeyPem };
       }
     }
     return undefined;
+  }
+
+  /** True when ownerId has a DNS-verified sending domain equal to `domain`. */
+  isVerifiedDomainOwner(ownerId: string, domain: string): boolean {
+    const wanted = domain.trim().toLowerCase();
+    for (const record of this.domains.values()) {
+      if (record.ownerId === ownerId && record.status === 'verified' && record.domain.toLowerCase() === wanted) {
+        return true;
+      }
+    }
+    return false;
   }
 
   getDomain(ownerId: string, domainId: string): DomainRecord | null {
