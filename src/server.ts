@@ -970,10 +970,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       localDomains: localMailDomains,
       localDeliver: ({ recipients, raw }) => deliverToLocalMailboxes(recipients, raw),
       dkimLookup: (domain) => {
-        const developerKey = developerApi.findDomainDkim(domain);
-        if (developerKey) return developerKey;
+        // The platform domain always signs with the platform key; a developer domain record
+        // (only DNS-verified ones qualify) can never take it over.
         if (platformDkimKey && platformDkimDomain && domain.toLowerCase() === platformDkimDomain) return platformDkimKey;
-        return undefined;
+        if (localMailDomains.includes(domain.toLowerCase())) return undefined;
+        return developerApi.findDomainDkim(domain);
       },
     });
   const accountSync = deps.accountSync ?? new MultiAccountSyncEngine({ masterKey: deps.masterKey });
@@ -4098,6 +4099,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
         if (!domainName) {
           throw new DeveloperApiError('INVALID_DOMAIN', 'Domain name is required', 400);
+        }
+        const normalizedDomainName = domainName.toLowerCase();
+        if (
+          localMailDomains.some((local) => normalizedDomainName === local || normalizedDomainName.endsWith(`.${local}`))
+        ) {
+          throw new DeveloperApiError('DOMAIN_RESERVED', `'${domainName}' is a platform mail domain`, 403);
         }
 
         const domain = developerApi.addDomain(ownerId, domainName);

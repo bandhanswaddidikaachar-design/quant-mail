@@ -360,3 +360,30 @@ describe('security: public endpoints', () => {
     expect(await errorCode(limited)).toBe('RATE_LIMITED');
   });
 });
+
+describe('security: sending domain DKIM claims', { timeout: 30_000 }, () => {
+  it('never signs with a key from an unverified or platform domain claim', async () => {
+    const { app, url } = await bootDurable();
+    const mallory = await signup(url, 'mallory');
+
+    const platform = await call(url, '/v1/domains', { token: mallory.token, body: { name: 'quantmail.in' } });
+    expect(platform.status).toBe(403);
+    expect(await errorCode(platform)).toBe('DOMAIN_RESERVED');
+
+    // A pending claim on someone else's domain must not supply DKIM keys.
+    const claim = await call(url, '/v1/domains', { token: mallory.token, body: { name: 'victim-corp.example' } });
+    expect(claim.status).toBe(201);
+    const claimed = (await claim.json()) as { id: string; status: string };
+    expect(claimed.status).toBe('pending');
+    expect(app.developerApi.findDomainDkim('victim-corp.example')).toBeUndefined();
+
+    // Once DNS proves control, the owner's key is used, and only for that owner.
+    const ready = async () => ({ ready: true, score: 100, grade: 'A+' }) as never;
+    await app.developerApi.verifyDomain(mallory.userId, claimed.id, ready);
+    expect(app.developerApi.findDomainDkim('victim-corp.example')).toBeDefined();
+    expect(app.developerApi.findDomainDkim('victim-corp.example', mallory.userId)).toBeDefined();
+    expect(app.developerApi.findDomainDkim('victim-corp.example', 'usr_someone_else')).toBeUndefined();
+    expect(app.developerApi.isVerifiedDomainOwner(mallory.userId, 'victim-corp.example')).toBe(true);
+    expect(app.developerApi.isVerifiedDomainOwner('usr_someone_else', 'victim-corp.example')).toBe(false);
+  });
+});
