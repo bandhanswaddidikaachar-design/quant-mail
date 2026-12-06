@@ -361,6 +361,37 @@ describe('security: public endpoints', () => {
   });
 });
 
+describe('security: signup verification limits', { timeout: 30_000 }, () => {
+  it('locks a code after repeated failures and limits code requests per email', async () => {
+    const { url } = await bootDurable();
+    const email = 'target@example.com';
+    const start = async () => call(url, '/v1/auth/signup/start', { body: { email } });
+    const verify = (code: string) => call(url, '/v1/auth/signup/verify', { body: { email, code } });
+
+    const first = (await (await start()).json()) as { code: string };
+    const wrong = first.code === '000000' ? '111111' : '000000';
+    for (let i = 0; i < 5; i += 1) {
+      const res = await verify(wrong);
+      expect(res.status).toBe(400);
+      expect(await errorCode(res)).toBe('INVALID_VERIFICATION_CODE');
+    }
+    // The right code no longer helps once the attempt budget is spent.
+    const locked = await verify(first.code);
+    expect(locked.status).toBe(429);
+    expect(await errorCode(locked)).toBe('VERIFICATION_LOCKED');
+
+    // A fresh code resets the budget.
+    const second = (await (await start()).json()) as { code: string };
+    expect((await verify(second.code)).status).toBe(200);
+
+    // Five code requests per email per hour; this email has used two.
+    for (let i = 0; i < 3; i += 1) expect((await start()).status).toBe(200);
+    const limited = await start();
+    expect(limited.status).toBe(429);
+    expect(await errorCode(limited)).toBe('RATE_LIMITED');
+  });
+});
+
 describe('security: owner id resolution', { timeout: 30_000 }, () => {
   it('refuses id-shaped handles and resolves an exact user id before any handle', async () => {
     const { app, url } = await bootDurable();

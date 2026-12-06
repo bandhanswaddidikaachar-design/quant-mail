@@ -1588,6 +1588,33 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     const hops = (Array.isArray(xff) ? xff.join(',') : xff ?? '').split(',').map((hop) => hop.trim()).filter(Boolean);
     return hops[hops.length - 1] ?? peer;
   };
+  // Generic fixed-window limiter for the unauthenticated signup endpoints. State is per process
+  // and is lost on restart.
+  const createFixedWindowLimiter = (limit: number, windowMs: number) => {
+    const windows = new Map<string, { windowStart: number; count: number }>();
+    return (key: string): boolean => {
+      const now = Date.now();
+      if (windows.size > 10_000) {
+        for (const [k, entry] of windows) {
+          if (now - entry.windowStart >= windowMs) windows.delete(k);
+        }
+      }
+      const entry = windows.get(key);
+      if (!entry || now - entry.windowStart >= windowMs) {
+        windows.set(key, { windowStart: now, count: 1 });
+        return true;
+      }
+      entry.count += 1;
+      return entry.count <= limit;
+    };
+  };
+  const allowSignupStartForEmail = createFixedWindowLimiter(5, 60 * 60_000);
+  const allowSignupStartForClient = createFixedWindowLimiter(30, 10 * 60_000);
+  const allowSignupVerifyForClient = createFixedWindowLimiter(60, 10 * 60_000);
+  // Failed OTP guesses per email. Reset when a new code is issued or a code verifies. Together
+  // with the 5-per-hour start limit this caps guessing at about 25 attempts per hour per email.
+  const OTP_MAX_FAILED_ATTEMPTS = 5;
+  const otpFailedAttempts = new Map<string, number>();
   const requireAuth = deps.requireAuth ?? process.env['NODE_ENV'] === 'production';
   const developerApi =
     deps.developerApi ??
@@ -2470,10 +2497,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_EMAIL', 'A valid email address is required', 400);
         }
         const email = rawEmail.toLowerCase();
+        if (!allowSignupStartForClient(handleCheckClientKey(req)) || !allowSignupStartForEmail(email)) {
+          sendJson(res, 429, { error: { code: 'RATE_LIMITED', message: 'Too many verification requests; try again later' } });
+          return;
+        }
         const code = randomInt(100000, 1000000).toString();
         const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
         storeVerification(email, code, expiresAt);
+        otpFailedAttempts.delete(email);
 
         const isDevOrTest = process.env['NODE_ENV'] !== 'production';
         if (isDevOrTest) {
@@ -2521,9 +2553,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!email || !code) {
           throw new QuantMailServerError('INVALID_INPUT', 'Both email and code are required', 400);
         }
+        if (!allowSignupVerifyForClient(handleCheckClientKey(req))) {
+          sendJson(res, 429, { error: { code: 'RATE_LIMITED', message: 'Too many verification attempts; try again later' } });
+          return;
+        }
+        const attemptKey = email.toLowerCase();
+        if ((otpFailedAttempts.get(attemptKey) ?? 0) >= OTP_MAX_FAILED_ATTEMPTS) {
+          sendJson(res, 429, {
+            error: { code: 'VERIFICATION_LOCKED', message: 'Too many failed attempts; request a new code' },
+          });
+          return;
+        }
 
         const verificationToken = verifyCode(email, code);
-        if (!verificationToken) {
+        if (verificationToken) {
+          otpFailedAttempts.delete(attemptKey);
+        } else {
+          // Evict the oldest entry rather than clearing, so flooding other emails cannot reset a target's count.
+          if (otpFailedAttempts.size > 10_000) {
+            const oldest = otpFailedAttempts.keys().next().value;
+            if (oldest !== undefined) otpFailedAttempts.delete(oldest);
+          }
+          otpFailedAttempts.set(attemptKey, (otpFailedAttempts.get(attemptKey) ?? 0) + 1);
           sendJson(res, 400, {
             error: {
               code: 'INVALID_VERIFICATION_CODE',
