@@ -22,6 +22,7 @@ import { promises as dns } from 'node:dns';
 import {
   connect as netConnect,
   createServer as createTcpServer,
+  isIP,
   type Server as TcpServer,
   type Socket,
 } from 'node:net';
@@ -33,7 +34,7 @@ import {
   normalizeBase64,
   type OutgoingAttachment,
 } from './attachment-limits.js';
-import { buildMimeMessage } from './multi-account-sync.js';
+import { buildMimeMessage, isPrivateNetworkAddress, privateHostsAllowed } from './multi-account-sync.js';
 import {
   MoxAdapterError,
   parseEmailAddress,
@@ -485,6 +486,33 @@ export async function resolveMxHosts(domain: string): Promise<string[]> {
   return [domain];
 }
 
+/**
+ * Resolves an MX host once and returns the address to connect to. MX records come from
+ * DNS the recipient domain controls, so a host that resolves to loopback, private,
+ * link-local, CGNAT, unique-local or metadata space is refused. The caller connects to
+ * the returned address, so a second lookup cannot swap in a different one.
+ */
+export async function resolvePublicMxAddress(host: string): Promise<string> {
+  const bare = host.trim().replace(/^\[(.*)\]$/, '$1').replace(/\.$/, '');
+  const notAllowed = (): MoxAdapterError =>
+    new MoxAdapterError('SMTP_MX_NOT_ALLOWED', `MX host ${host} does not resolve to a public address`, 422);
+  if (!bare || bare.toLowerCase() === 'localhost' || bare.toLowerCase().endsWith('.localhost')) throw notAllowed();
+  if (isIP(bare.split('%')[0] ?? '') !== 0) {
+    if (isPrivateNetworkAddress(bare)) throw notAllowed();
+    return bare;
+  }
+  let addresses: Array<{ address: string; family: number }>;
+  try {
+    addresses = await dns.lookup(bare, { all: true });
+  } catch {
+    throw new MoxAdapterError('SMTP_MX_UNRESOLVABLE', `MX host ${host} could not be resolved`, 502);
+  }
+  if (addresses.length === 0 || addresses.some((entry) => isPrivateNetworkAddress(entry.address))) {
+    throw notAllowed();
+  }
+  return addresses[0]!.address;
+}
+
 // ---------------------------------------------------------------------------
 // Low-level SMTP delivery
 // ---------------------------------------------------------------------------
@@ -558,6 +586,11 @@ export interface RawSmtpDeliveryOptions {
   auth?: { username: string; password: string };
   /** Permit AUTH over an unencrypted connection. Only for loopback tests. */
   allowInsecureAuth?: boolean;
+  /**
+   * IP address to connect to instead of resolving `host` again. Used to pin the address
+   * that passed the MX guard. `host` is still used for TLS SNI and messages.
+   */
+  connectAddress?: string;
 }
 
 export interface RawSmtpDeliveryResult {
@@ -622,11 +655,12 @@ export async function smtpDeliverRaw(options: RawSmtpDeliveryOptions): Promise<R
   };
 
   try {
+    const connectHost = options.connectAddress ?? options.host;
     if (options.implicitTls) {
       socket = await new Promise<TLSSocket>((resolve, reject) => {
         const attempt = tlsConnect(
           {
-            host: options.host,
+            host: connectHost,
             port: options.port,
             servername: options.servername ?? options.host,
             rejectUnauthorized: options.rejectUnauthorized ?? true,
@@ -644,7 +678,7 @@ export async function smtpDeliverRaw(options: RawSmtpDeliveryOptions): Promise<R
       usedTls = true;
     } else {
       socket = await new Promise<Socket>((resolve, reject) => {
-        const attempt = netConnect({ host: options.host, port: options.port }, () => resolve(attempt));
+        const attempt = netConnect({ host: connectHost, port: options.port }, () => resolve(attempt));
         attempt.setTimeout(timeoutMs, () => {
           attempt.destroy();
           reject(new MoxAdapterError('SMTP_CONNECT_TIMEOUT', `Timed out connecting to ${options.host}:${options.port}`, 504));
@@ -816,6 +850,13 @@ export interface SovereignMailEngineOptions {
   rejectUnauthorized?: boolean;
   dkimLookup?: (domain: string) => DkimKeyMaterial | undefined;
   mxResolver?: (domain: string) => Promise<string[]>;
+  /**
+   * Checks an MX host before a direct-to-MX connection and returns the IP address to
+   * connect to (or undefined to connect by name). Throwing refuses the host. Defaults to
+   * `resolvePublicMxAddress` (skipped when QUANTMAIL_ALLOW_PRIVATE_HOSTS=1) when
+   * `mxResolver` is not injected; never applied to configured relays.
+   */
+  mxAddressGuard?: (host: string) => Promise<string | undefined>;
   maxAttempts?: number;
   retryBaseMs?: number;
   /**
@@ -927,6 +968,7 @@ export class SovereignMailEngine implements MoxClientPort {
   private readonly rejectUnauthorized: boolean;
   private readonly dkimLookup?: (domain: string) => DkimKeyMaterial | undefined;
   private readonly mxResolver: (domain: string) => Promise<string[]>;
+  private readonly mxAddressGuard: ((host: string) => Promise<string | undefined>) | undefined;
   private readonly maxAttempts: number;
   private readonly retryBaseMs: number;
   private readonly onDelivery?: SovereignMailEngineOptions['onDelivery'];
@@ -963,6 +1005,13 @@ export class SovereignMailEngine implements MoxClientPort {
     this.rejectUnauthorized = options.rejectUnauthorized ?? true;
     this.dkimLookup = options.dkimLookup;
     this.mxResolver = options.mxResolver ?? resolveMxHosts;
+    // The guard is on by default for real MX lookups. A caller that injects its own
+    // resolver chooses the hosts itself (tests, fixed routes), so it opts in explicitly.
+    this.mxAddressGuard =
+      options.mxAddressGuard ??
+      (options.mxResolver
+        ? undefined
+        : async (host: string) => (privateHostsAllowed() ? undefined : resolvePublicMxAddress(host)));
     this.maxAttempts = options.maxAttempts ?? 5;
     this.retryBaseMs = options.retryBaseMs ?? 2_000;
     this.onDelivery = options.onDelivery;
@@ -1195,7 +1244,8 @@ export class SovereignMailEngine implements MoxClientPort {
         }
         const permanent =
           tooLarge ||
-          (error instanceof MoxAdapterError && (error.code === 'SMTP_NULL_MX' || isSenderNotAuthorized(error)));
+          (error instanceof MoxAdapterError &&
+            (error.code === 'SMTP_NULL_MX' || error.code === 'SMTP_MX_NOT_ALLOWED' || isSenderNotAuthorized(error)));
         if (!permanent) {
           retries.push(item);
         }
@@ -1270,8 +1320,10 @@ export class SovereignMailEngine implements MoxClientPort {
     let detail = hosts.length === 0 ? `no MX hosts for ${item.domain}` : '';
     for (const host of hosts.slice(0, 3)) {
       try {
+        const connectAddress = this.mxAddressGuard ? await this.mxAddressGuard(host) : undefined;
         const result = await smtpDeliverRaw({
           host,
+          connectAddress,
           port: this.directPort,
           heloName: this.heloName,
           envelopeFrom: item.envelopeFrom,
@@ -1471,10 +1523,23 @@ export class SovereignMailEngine implements MoxClientPort {
     let lastError: Error | undefined;
 
     for (const host of hosts) {
+      // Configured relays are trusted operator config; only MX hosts from DNS are guarded.
+      let connectAddress: string | undefined;
+      if (!relay && this.mxAddressGuard) {
+        try {
+          connectAddress = await this.mxAddressGuard(host);
+        } catch (error) {
+          // Keep a real delivery error from another host: the refusal is only final
+          // (no retry) when every MX host was refused.
+          lastError ??= error instanceof Error ? error : new Error(String(error));
+          continue;
+        }
+      }
       for (const port of ports) {
         try {
           const result = await smtpDeliverRaw({
             host,
+            connectAddress,
             port,
             heloName: this.heloName,
             envelopeFrom: queueItem.envelopeFrom,
@@ -1648,6 +1713,12 @@ export interface SmtpInboundServerOptions {
   };
 }
 
+/**
+ * Longest SMTP command line accepted outside DATA (RFC 5321 s4.5.3.1.4 allows 512; AUTH
+ * responses and long EHLO/MAIL parameters need more). Longer lines close the session.
+ */
+export const SMTP_MAX_COMMAND_LINE_BYTES = 8 * 1024;
+
 export class SmtpInboundServer {
   private readonly options: SmtpInboundServerOptions;
   private server: TcpServer | null = null;
@@ -1702,6 +1773,12 @@ export class SmtpInboundServer {
     const recipients: string[] = [];
     let tls = false;
     let dataLines: string[] = [];
+    /** Running size of the DATA section, so the limit check is O(1) per line. */
+    let dataBytes = 0;
+    /** True while a drain loop runs; later chunks are picked up by that same loop, in order. */
+    let draining = false;
+    /** Set once the session is being torn down; further input is ignored. */
+    let closing = false;
     let authenticatedUser: string | undefined;
     let authStep: { mech: 'plain' } | { mech: 'login-user' } | { mech: 'login-pass'; user: string } | null = null;
 
@@ -1804,6 +1881,7 @@ export class SmtpInboundServer {
         if (line === '.') {
           const raw = dataLines.join('\r\n');
           dataLines = [];
+          dataBytes = 0;
           state = 'done';
           try {
             await this.options.onMessage({
@@ -1824,11 +1902,15 @@ export class SmtpInboundServer {
           return;
         }
         // undo dot-stuffing
-        dataLines.push(line.startsWith('..') ? line.slice(1) : line);
-        if (dataLines.reduce((total, entry) => total + entry.length + 2, 0) > maxBytes) {
+        const dataLine = line.startsWith('..') ? line.slice(1) : line;
+        dataBytes += dataLine.length + 2;
+        if (dataBytes > maxBytes) {
+          dataLines = [];
           write('552 5.3.4 Message exceeds maximum size');
           rawSocket.destroy();
+          return;
         }
+        dataLines.push(dataLine);
         return;
       }
 
@@ -1931,10 +2013,7 @@ export class SmtpInboundServer {
           authenticatedUser = undefined;
           authStep = null;
         });
-        secure.on('data', (chunk: Buffer) => {
-          buffer += chunk.toString('utf8');
-          void drain();
-        });
+        secure.on('data', onChunk);
         secure.on('error', () => secure.destroy());
         return;
       }
@@ -1994,6 +2073,7 @@ export class SmtpInboundServer {
         }
         state = 'data';
         dataLines = [];
+        dataBytes = 0;
         write('354 End data with <CR><LF>.<CR><LF>');
         return;
       }
@@ -2003,6 +2083,7 @@ export class SmtpInboundServer {
         envelopeFrom = '';
         recipients.length = 0;
         dataLines = [];
+        dataBytes = 0;
         write('250 2.0.0 Reset');
         return;
       }
@@ -2021,24 +2102,72 @@ export class SmtpInboundServer {
       write('502 5.5.2 Command not implemented');
     };
 
+    /** Replies once and closes; used when a client sends more than the session allows. */
+    const closeWith = (reply: string): void => {
+      if (closing) return;
+      closing = true;
+      buffer = '';
+      dataLines = [];
+      write(reply);
+      try {
+        socket.end();
+      } catch {
+        // ignore
+      }
+      const kill = setTimeout(() => rawSocket.destroy(), 1_000);
+      kill.unref?.();
+    };
+
+    /** True when the unterminated tail of the buffer is already past what the current state allows. */
+    const partialLineTooLong = (): boolean =>
+      state === 'data' ? dataBytes + buffer.length > maxBytes : buffer.length > SMTP_MAX_COMMAND_LINE_BYTES;
+
+    // Lines are handled strictly one at a time. A chunk that arrives while a line is still
+    // being processed (pipelining, slow onMessage) is appended to `buffer` and picked up by
+    // the running loop, so commands can never run concurrently or out of order.
     const drain = async (): Promise<void> => {
-      while (true) {
-        const index = buffer.indexOf('\r\n');
-        if (index === -1) break;
-        const line = buffer.slice(0, index);
-        buffer = buffer.slice(index + 2);
-        try {
-          await processLine(line);
-        } catch (error) {
-          this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'processLine');
+      if (draining) return;
+      draining = true;
+      try {
+        while (!closing) {
+          const index = buffer.indexOf('\r\n');
+          if (index === -1) break;
+          const line = buffer.slice(0, index);
+          buffer = buffer.slice(index + 2);
+          if (state !== 'data' && line.length > SMTP_MAX_COMMAND_LINE_BYTES) {
+            closeWith('500 5.5.2 Line too long');
+            return;
+          }
+          try {
+            await processLine(line);
+          } catch (error) {
+            this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'processLine');
+          }
+          if (rawSocket.destroyed) {
+            buffer = '';
+            return;
+          }
         }
+        if (!closing && partialLineTooLong()) {
+          closeWith(state === 'data' ? '552 5.3.4 Message exceeds maximum size' : '500 5.5.2 Line too long');
+        }
+      } finally {
+        draining = false;
       }
     };
 
-    socket.on('data', (chunk: Buffer) => {
+    function onChunk(chunk: Buffer): void {
+      if (closing) return;
       buffer += chunk.toString('utf8');
+      // While a line is being processed the loop is parked; cap the backlog it will meet.
+      if (draining && buffer.length > maxBytes + SMTP_MAX_COMMAND_LINE_BYTES) {
+        closeWith('421 4.7.0 Too much pipelined input, closing connection');
+        return;
+      }
       void drain();
-    });
+    }
+
+    socket.on('data', onChunk);
     socket.on('error', () => socket.destroy());
     socket.on('close', () => {
       clearTimeout(timer);
