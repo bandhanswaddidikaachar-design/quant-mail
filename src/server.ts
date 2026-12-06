@@ -1641,7 +1641,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       'noreply',
       'no-reply',
     ]);
-    if (RESERVED.has(norm)) {
+    // Handles share a namespace with owner ids in ownerId parameters, so id-shaped handles are refused.
+    if (RESERVED.has(norm) || /^usr_/.test(norm)) {
       return false;
     }
     if (sqliteStore) {
@@ -1657,19 +1658,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     if (!rawOwnerId) return rawOwnerId;
     const trimmed = rawOwnerId.trim();
     if (!trimmed) return undefined;
+    // An exact user id always wins over a handle, so a handle that looks like someone's id
+    // can never redirect their owner scope to another user.
     if (sqliteStore) {
       try {
-        const byHandle = sqliteStore.getUserByHandle(trimmed);
-        if (byHandle) return byHandle.id;
         const byId = sqliteStore.getUserById(trimmed);
         if (byId) return byId.id;
       } catch {
         // Fall through
       }
     }
+    if (inMemoryUsers.has(trimmed)) return trimmed;
+    if (sqliteStore) {
+      try {
+        const byHandle = sqliteStore.getUserByHandle(trimmed);
+        if (byHandle) return byHandle.id;
+      } catch {
+        // Fall through
+      }
+    }
     const lower = trimmed.toLowerCase();
     for (const u of inMemoryUsers.values()) {
-      if (u.handle.toLowerCase() === lower || u.id === trimmed) return u.id;
+      if (u.handle.toLowerCase() === lower) return u.id;
     }
     return trimmed;
   };

@@ -361,6 +361,46 @@ describe('security: public endpoints', () => {
   });
 });
 
+describe('security: owner id resolution', { timeout: 30_000 }, () => {
+  it('refuses id-shaped handles and resolves an exact user id before any handle', async () => {
+    const { app, url } = await bootDurable();
+    const alice = await signup(url, 'alice');
+
+    const probe = (await (await call(url, `/v1/auth/check-handle?handle=${alice.userId}`)).json()) as { available: boolean };
+    expect(probe.available).toBe(false);
+
+    const email = 'mallory@example.com';
+    const start = (await (await call(url, '/v1/auth/signup/start', { body: { email } })).json()) as { code: string };
+    const verify = (await (await call(url, '/v1/auth/signup/verify', { body: { email, code: start.code } })).json()) as {
+      verificationToken: string;
+    };
+    const squat = await call(url, '/v1/auth/signup/complete', {
+      body: { verificationToken: verify.verificationToken, handle: alice.userId, password: PASSWORD },
+    });
+    expect(squat.status).toBe(400);
+    expect(await errorCode(squat)).toBe('HANDLE_UNAVAILABLE');
+
+    // Even if such a row exists (older data), the id lookup wins.
+    const now = new Date().toISOString();
+    app.sqliteStore?.createUser({
+      id: 'usr_mallory_legacy',
+      email: 'legacy@example.com',
+      handle: alice.userId.toLowerCase(),
+      passwordHash: 'x',
+      displayName: 'Mallory',
+      avatarUrl: null,
+      createdAt: now,
+      updatedAt: now,
+    });
+    // The auth layer pins ownerId to alice's id; resolveOwnerId must not map it to the legacy row.
+    const res = await call(url, `/v1/accounts?ownerId=${encodeURIComponent(alice.userId)}`, { token: alice.token });
+    expect(res.status).toBe(200);
+    const accounts = ((await res.json()) as { accounts: Array<{ ownerId: string; email: string }> }).accounts;
+    expect(accounts.length).toBeGreaterThan(0);
+    expect(accounts.every((a) => a.ownerId === alice.userId)).toBe(true);
+  });
+});
+
 describe('security: sending domain DKIM claims', { timeout: 30_000 }, () => {
   it('never signs with a key from an unverified or platform domain claim', async () => {
     const { app, url } = await bootDurable();
