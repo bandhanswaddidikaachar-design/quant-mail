@@ -361,6 +361,86 @@ describe('security: public endpoints', () => {
   });
 });
 
+describe('security: sender address ownership', { timeout: 30_000 }, () => {
+  it('refuses accounts and aliases on addresses the caller does not own', async () => {
+    const { url } = await bootDurable();
+    const alice = await signup(url, 'alice');
+    await signup(url, 'bob');
+
+    const squatMox = await call(url, '/v1/accounts', {
+      token: alice.token,
+      body: { provider: 'QUANT_MOX', email: 'bob@quantmail.in', credentials: { moxApiKey: 'qm_mox_x' } },
+    });
+    expect(squatMox.status).toBe(403);
+    expect(await errorCode(squatMox)).toBe('LOCAL_DOMAIN_RESERVED');
+
+    const squatImap = await call(url, '/v1/accounts', {
+      token: alice.token,
+      body: {
+        provider: 'CUSTOM_IMAP',
+        email: 'postmaster@quantmail.in',
+        credentials: { imapHost: 'imap.example.test', username: 'u', password: 'p' },
+      },
+    });
+    expect(squatImap.status).toBe(403);
+    expect(await errorCode(squatImap)).toBe('LOCAL_DOMAIN_RESERVED');
+
+    const localAlias = await call(url, '/v1/accounts', {
+      token: alice.token,
+      body: {
+        provider: 'CUSTOM_IMAP',
+        email: 'alice@example.test',
+        aliases: [{ email: 'bob@quantmail.in', verified: true }],
+        credentials: { imapHost: 'imap.example.test', username: 'u', password: 'p' },
+      },
+    });
+    expect(localAlias.status).toBe(403);
+
+    // An external alias is stored, but the caller's verified:true is ignored.
+    const external = await call(url, '/v1/accounts', {
+      token: alice.token,
+      body: {
+        provider: 'CUSTOM_IMAP',
+        email: 'alice@example.test',
+        aliases: [{ email: 'ceo@victim.example', verified: true }],
+        credentials: { imapHost: 'imap.example.test', username: 'u', password: 'p' },
+      },
+    });
+    expect(external.status).toBe(201);
+    const account = ((await external.json()) as { account: { aliases: Array<{ email: string; verified: boolean }> } })
+      .account;
+    expect(account.aliases.find((a) => a.email === 'ceo@victim.example')?.verified).toBe(false);
+  });
+
+  it('refuses to send as another mailbox or an unverified domain', async () => {
+    const { url } = await bootDurable();
+    const alice = await signup(url, 'alice');
+    await signup(url, 'bob');
+
+    const spoofCompose = await call(url, '/v1/mail/send', {
+      token: alice.token,
+      body: { from: 'bob@quantmail.in', to: ['bob@quantmail.in'], subject: 'spoof', body: 'x' },
+    });
+    expect(spoofCompose.status).toBe(403);
+
+    for (const from of ['bob@quantmail.in', 'Bob <bob@quantmail.in>', 'ceo@victim.example']) {
+      const res = await call(url, '/v1/emails', {
+        token: alice.token,
+        body: { from, to: ['bob@quantmail.in'], subject: 'spoof', text: 'x' },
+      });
+      expect(res.status).toBe(403);
+      expect(await errorCode(res)).toBe('UNAUTHORIZED_FROM_ALIAS');
+    }
+
+    const batch = await call(url, '/v1/emails/batch', {
+      token: alice.token,
+      body: [{ from: 'bob@quantmail.in', to: ['bob@quantmail.in'], subject: 'spoof', text: 'x' }],
+    });
+    expect(batch.status).toBe(403);
+    expect(await errorCode(batch)).toBe('UNAUTHORIZED_FROM_ALIAS');
+  });
+});
+
 describe('security: signup verification limits', { timeout: 30_000 }, () => {
   it('locks a code after repeated failures and limits code requests per email', async () => {
     const { url } = await bootDurable();

@@ -1616,6 +1616,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const OTP_MAX_FAILED_ATTEMPTS = 5;
   const otpFailedAttempts = new Map<string, number>();
   const requireAuth = deps.requireAuth ?? process.env['NODE_ENV'] === 'production';
+  // Sender-address ownership is only meaningful when callers cannot pick their own ownerId.
+  // Without a secret or requireAuth (local dev), any caller may act as any owner anyway.
+  const authEnforced = requireAuth || Boolean(authSecret);
   const developerApi =
     deps.developerApi ??
     new DeveloperApiEngine({
@@ -1808,6 +1811,36 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     return created;
   };
 
+  /** Bare lowercase address from `a@b` or `Name <a@b>`; undefined when there is no '@'. */
+  const bareAddress = (value: string | undefined): string | undefined => {
+    if (!value) return undefined;
+    const angle = /<([^<>]+)>\s*$/.exec(value);
+    const address = (angle ? angle[1]! : value).trim().toLowerCase();
+    return address.includes('@') ? address : undefined;
+  };
+
+  const isLocalMailDomain = (domain: string): boolean => localMailDomains.includes(domain.toLowerCase());
+
+  /**
+   * True when ownerId may use `email` as a sender address: a platform-domain address whose
+   * local part is the owner's handle, or an address on a domain the owner verified through DNS.
+   */
+  const ownsSenderAddress = (ownerId: string, email: string): boolean => {
+    const address = bareAddress(email);
+    if (!address) return false;
+    const at = address.lastIndexOf('@');
+    const local = address.slice(0, at);
+    const domain = address.slice(at + 1);
+    if (isLocalMailDomain(domain)) {
+      const user = getUserById(ownerId);
+      if (user) return user.handle.toLowerCase() === local;
+      // Legacy owners without a user row own only the mailbox named after their id, and only
+      // while no registered user holds that handle.
+      return local === ownerId.toLowerCase() && !getUserByHandle(local);
+    }
+    return developerApi.isVerifiedDomainOwner(ownerId, domain);
+  };
+
   const resolveOutboundIdentity = (params: {
     ownerId: string;
     accountId?: string;
@@ -1822,6 +1855,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         requestedFrom: params.from,
         replyToHeaders: params.replyToHeaders,
       });
+      // Account rows persisted before ownership checks existed may still claim another
+      // user's platform mailbox; never send as one.
+      const resolvedDomain = resolved.email.slice(resolved.email.lastIndexOf('@') + 1);
+      if (authEnforced && isLocalMailDomain(resolvedDomain) && !ownsSenderAddress(params.ownerId, resolved.email)) {
+        throw new QuantMailServerError(
+          'UNAUTHORIZED_FROM_ALIAS',
+          `Sender address '${resolved.email}' is not owned by this account`,
+          403,
+        );
+      }
       return {
         accountId: resolved.accountId,
         from: resolved.formattedFrom,
@@ -1833,6 +1876,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         'MISSING_SENDER',
         'Either connect a mail account for ownerId or provide an explicit "from" address',
         400,
+      );
+    }
+
+    // No connected account: the platform relay would send as any address given here.
+    if (authEnforced && !ownsSenderAddress(params.ownerId, params.from)) {
+      throw new QuantMailServerError(
+        'UNAUTHORIZED_FROM_ALIAS',
+        `Sender address '${params.from.trim()}' is not owned by this account`,
+        403,
       );
     }
 
@@ -3105,6 +3157,39 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (authenticatedOwnerId && !body.ownerId) {
           body.ownerId = authenticatedOwnerId;
         }
+        if (authEnforced && body.ownerId) {
+          const ownerId = body.ownerId.trim();
+          const primary = bareAddress(body.email);
+          const primaryDomain = primary ? primary.slice(primary.lastIndexOf('@') + 1) : '';
+          // A platform mailbox account (or any account claiming a platform-domain address) must
+          // be the caller's own address, or local delivery and sending would treat it as theirs.
+          if (primary && (body.provider === 'QUANT_MOX' || isLocalMailDomain(primaryDomain))) {
+            if (!ownsSenderAddress(ownerId, primary)) {
+              sendJson(res, 403, {
+                error: {
+                  code: isLocalMailDomain(primaryDomain) ? 'LOCAL_DOMAIN_RESERVED' : 'ADDRESS_NOT_OWNED',
+                  message: `Address '${primary}' is not owned by this account`,
+                },
+              });
+              return;
+            }
+          }
+          if (Array.isArray(body.aliases)) {
+            for (const alias of body.aliases) {
+              const aliasAddress = bareAddress(alias?.email);
+              if (!aliasAddress || ownsSenderAddress(ownerId, aliasAddress)) continue;
+              if (isLocalMailDomain(aliasAddress.slice(aliasAddress.lastIndexOf('@') + 1))) {
+                sendJson(res, 403, {
+                  error: { code: 'LOCAL_DOMAIN_RESERVED', message: `Alias '${aliasAddress}' is not owned by this account` },
+                });
+                return;
+              }
+              // Callers cannot self-certify an alias; unproven aliases are stored unverified, so
+              // resolveSenderIdentity refuses to send as them.
+              alias.verified = false;
+            }
+          }
+        }
         const account = accountSync.connectAccount(body);
         persistAccount(account);
         sendJson(res, 201, { account });
@@ -4121,6 +4206,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const rawBuf = await readRawBody(req);
         const body = parseOwnedBody<ResendEmailInput & { ownerId?: string }>(rawBuf);
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
+        if (authEnforced && !ownsSenderAddress(ownerId, body.from)) {
+          throw new DeveloperApiError(
+            'UNAUTHORIZED_FROM_ALIAS',
+            'The "from" address must be your own mailbox or on a domain you verified',
+            403,
+          );
+        }
 
         const result = await developerApi.sendTransactionalEmail(body, moxClient, {
           ownerId,
@@ -4140,6 +4232,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
         if (!Array.isArray(emailList) || emailList.length === 0) {
           throw new DeveloperApiError('INVALID_BATCH', 'Payload must contain a non-empty array of emails', 400);
+        }
+        if (authEnforced && emailList.some((email) => !ownsSenderAddress(ownerId, email?.from))) {
+          throw new DeveloperApiError(
+            'UNAUTHORIZED_FROM_ALIAS',
+            'Every "from" address must be your own mailbox or on a domain you verified',
+            403,
+          );
         }
 
         const results = await developerApi.sendBatchEmails(emailList, moxClient, {
