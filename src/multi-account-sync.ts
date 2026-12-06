@@ -864,28 +864,97 @@ class SocketLineBuffer {
 }
 
 function escapeImapQuoted(value: string): string {
-  return value.replace(/[\r\n]+/g, '').replace(/([\\"])/g, '\\$1');
+  return value.replace(/[\u0000\r\n]+/g, '').replace(/([\\"])/g, '\\$1');
 }
 
+/**
+ * Header values are single lines. CR/LF (and NUL, other C0 controls, NEL, and the
+ * Unicode line/paragraph separators some parsers treat as breaks) would let a value
+ * start a new header or end the header block, so they fold to a space.
+ */
+const HEADER_CONTROL_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g;
+
 function stripCrLf(value: string): string {
-  return value.replace(/[\r\n]+/g, ' ').trim();
+  return value.replace(HEADER_CONTROL_RE, ' ').trim();
+}
+
+function isPrintableAscii(value: string): boolean {
+  return /^[\x20-\x7e]*$/.test(value);
 }
 
 function encodeMimeHeader(value: string): string {
   const clean = stripCrLf(value);
-  if (/^[\x20-\x7e]*$/.test(clean)) {
+  if (isPrintableAscii(clean)) {
     return clean;
   }
   return `=?UTF-8?B?${Buffer.from(clean, 'utf8').toString('base64')}?=`;
 }
 
+function quoteMimeString(value: string): string {
+  return `"${value.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
+}
+
+/** RFC 5322 quoted display name, or an RFC 2047 encoded-word for non-ASCII names. */
+function formatDisplayName(name: string): string {
+  const clean = stripCrLf(name);
+  if (!clean) return '';
+  return isPrintableAscii(clean) ? quoteMimeString(clean) : encodeMimeHeader(clean);
+}
+
 function formatMailboxHeader(raw: string): string {
   const parsed = parseEmailAddress(raw);
   if (!parsed) {
-    return stripCrLf(raw);
+    // No address at all: keep the text but never let it split into extra mailboxes.
+    return stripCrLf(raw).replace(/[,<>"]/g, ' ').trim();
   }
-  const name = parsed.name ? stripCrLf(parsed.name).replace(/"/g, "'") : '';
-  return name ? `"${name}" <${parsed.address}>` : parsed.address;
+  const name = parsed.name ? formatDisplayName(parsed.name) : '';
+  return name ? `${name} <${parsed.address}>` : parsed.address;
+}
+
+/**
+ * Headers buildMimeMessage writes itself. A caller-supplied copy would duplicate them
+ * (two From/To lines, a second Content-Type that changes how the body parses).
+ */
+const RESERVED_CUSTOM_HEADERS = new Set([
+  'from', 'to', 'cc', 'bcc', 'date', 'subject', 'message-id', 'in-reply-to', 'references',
+  'mime-version',
+]);
+
+function isReservedCustomHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  return RESERVED_CUSTOM_HEADERS.has(lower) || lower.startsWith('content-');
+}
+
+function safeAttachmentContentType(value: string | undefined): string {
+  const clean = stripCrLf(value ?? '').toLowerCase();
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(clean) ? clean : 'application/octet-stream';
+}
+
+function attachmentNameParam(filename: string): string {
+  return isPrintableAscii(filename)
+    ? `name=${quoteMimeString(filename)}`
+    : `name="=?UTF-8?B?${Buffer.from(filename, 'utf8').toString('base64')}?="`;
+}
+
+function attachmentFilenameParam(filename: string): string {
+  if (isPrintableAscii(filename)) return `filename=${quoteMimeString(filename)}`;
+  const encoded = encodeURIComponent(filename).replace(
+    /['()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `filename*=UTF-8''${encoded}`;
+}
+
+/**
+ * SMTP envelope path. A value that is not a parseable address is sent as-is by the old
+ * code, so `x> SIZE=1` or whitespace could inject ESMTP parameters; reject it instead.
+ */
+export function smtpEnvelopeAddress(value: string, code: string): string {
+  const address = (parseEmailAddress(value)?.address ?? value).trim();
+  if (!address || !address.includes('@') || /[\s<>,;"\u0000-\u001f\u007f\u0085\u2028\u2029]/.test(address)) {
+    throw new MultiAccountSyncError(code, `Invalid SMTP envelope address: ${JSON.stringify(stripCrLf(value))}`, 400);
+  }
+  return address;
 }
 
 function formatAddressHeader(values: string[]): string {
@@ -931,8 +1000,8 @@ export function buildMimeMessage(input: BuildMimeMessageInput): string {
   }
   for (const [key, value] of Object.entries(input.headers ?? {})) {
     const safeKey = key.replace(/[^A-Za-z0-9-]/g, '');
-    if (!safeKey) continue;
-    lines.push(`${safeKey}: ${stripCrLf(value)}`);
+    if (!safeKey || isReservedCustomHeader(safeKey)) continue;
+    lines.push(`${safeKey}: ${stripCrLf(String(value ?? ''))}`);
   }
   lines.push('MIME-Version: 1.0');
 
@@ -987,13 +1056,13 @@ export function buildMimeMessage(input: BuildMimeMessageInput): string {
   ];
 
   for (const attachment of attachments) {
-    const contentType = stripCrLf(attachment.contentType || 'application/octet-stream');
-    const filename = stripCrLf(attachment.filename || 'attachment.bin');
+    const contentType = safeAttachmentContentType(attachment.contentType);
+    const filename = stripCrLf(attachment.filename || '') || 'attachment.bin';
     parts.push(
       `--${mixedBoundary}`,
-      `Content-Type: ${contentType}; name="${filename.replace(/"/g, "'")}"`,
+      `Content-Type: ${contentType}; ${attachmentNameParam(filename)}`,
       'Content-Transfer-Encoding: base64',
-      `Content-Disposition: attachment; filename="${filename.replace(/"/g, "'")}"`,
+      `Content-Disposition: attachment; ${attachmentFilenameParam(filename)}`,
       '',
       wrapBase64(attachment.contentBase64.replace(/\s+/g, '')),
     );
@@ -1357,16 +1426,16 @@ export class SmtpTlsClient implements SmtpClientLike {
         await this.authenticate(ehlo);
       }
 
-      const fromAddress = parseEmailAddress(request.from)?.address ?? request.from;
-      await this.expectCode(250, await this.request(`MAIL FROM:<${stripCrLf(fromAddress)}>`), 'MAIL FROM');
+      const fromAddress = smtpEnvelopeAddress(request.from, 'INVALID_SENDER');
+      await this.expectCode(250, await this.request(`MAIL FROM:<${fromAddress}>`), 'MAIL FROM');
 
       const recipients = [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])]
-        .map((value) => parseEmailAddress(value)?.address ?? value)
-        .filter(Boolean);
+        .filter((value) => typeof value === 'string' && value.trim() !== '')
+        .map((value) => smtpEnvelopeAddress(value, 'INVALID_RECIPIENTS'));
       const accepted: string[] = [];
       const rejected: Array<{ recipient: string; code: string; message: string }> = [];
       for (const recipient of recipients) {
-        const response = await this.request(`RCPT TO:<${stripCrLf(recipient)}>`);
+        const response = await this.request(`RCPT TO:<${recipient}>`);
         if (response.code === 250 || response.code === 251) {
           accepted.push(recipient);
         } else {
@@ -1674,11 +1743,11 @@ function isAbortError(err: unknown): boolean {
   return name === 'AbortError' || name === 'TimeoutError';
 }
 
-interface GraphEmailAddress {
+export interface GraphEmailAddress {
   emailAddress?: { name?: string; address?: string };
 }
 
-interface GraphMessage {
+export interface GraphMessage {
   id?: string;
   internetMessageId?: string;
   subject?: string;
@@ -1698,12 +1767,19 @@ function graphAddress(value: GraphEmailAddress | undefined): { name?: string; ad
   return name ? { name, address } : { address };
 }
 
+/**
+ * Graph returns sender-controlled names and addresses as JSON strings. They are spliced
+ * into a synthetic RFC 5322 message that our own parser ingests, so a CR/LF in either
+ * would inject headers (fake Authentication-Results, X-QuantMail-*) or body content.
+ */
 function graphHeader(value: { name?: string; address: string }): string {
-  if (!value.address) return '';
-  return value.name ? `"${value.name.replace(/"/g, "'")}" <${value.address}>` : value.address;
+  const address = stripCrLf(value.address).replace(/[\s<>,;"]/g, '');
+  if (!address) return '';
+  const name = value.name ? formatDisplayName(value.name) : '';
+  return name ? `${name} <${address}>` : address;
 }
 
-function buildRawFromGraphMessage(message: GraphMessage): string {
+export function buildRawFromGraphMessage(message: GraphMessage): string {
   const from = graphHeader(graphAddress(message.from));
   const to = (message.toRecipients ?? []).map((entry) => graphHeader(graphAddress(entry))).filter(Boolean);
   const cc = (message.ccRecipients ?? []).map((entry) => graphHeader(graphAddress(entry))).filter(Boolean);
