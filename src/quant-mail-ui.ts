@@ -1598,6 +1598,17 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
           }
 
           const tag = el.tagName.toLowerCase();
+          if (tag === 'a' || tag === 'area') el.setAttribute('rel', 'noopener noreferrer');
+          if (!showImages) {
+            if (el.hasAttribute('srcset')) {
+              el.removeAttribute('srcset');
+              blocked += 1;
+            }
+            if (el.hasAttribute('background')) {
+              el.removeAttribute('background');
+              blocked += 1;
+            }
+          }
           if (['img', 'video', 'source', 'audio', 'track'].indexOf(tag) < 0) return;
           const src = el.getAttribute('src');
           if (!src || !/^(https?:)?\\/\\//i.test(src.trim())) return;
@@ -1625,6 +1636,19 @@ POST /v1/mail/send  {..., "scheduledAt":"2026-12-01T09:00:00.000Z"}</pre>
           if (/url\\(\\s*['"]?https?:[^)]*(?:pixel|track|open|beacon)[^)]*\\)/i.test(style)) trackers += 1;
           if (!showImages) el.setAttribute('style', style.replace(/url\\(\\s*['"]?https?:[^)]*\\)/gi, 'none'));
         });
+
+        // The frame's own CSP is the backstop for anything the DOM pass misses
+        // (srcset, picture sources, CSS url() and @import in <style>, fonts, media).
+        // Remote images load only after the user clicks Show images.
+        const csp = doc.createElement('meta');
+        csp.setAttribute('http-equiv', 'Content-Security-Policy');
+        csp.setAttribute('content', "default-src 'none'; img-src cid: data:" + (showImages ? ' https: http:' : '') +
+          "; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'");
+        const referrer = doc.createElement('meta');
+        referrer.setAttribute('name', 'referrer');
+        referrer.setAttribute('content', 'no-referrer');
+        doc.head.insertBefore(referrer, doc.head.firstChild);
+        doc.head.insertBefore(csp, doc.head.firstChild);
 
         const base = doc.createElement('base');
         base.setAttribute('target', '_blank');
