@@ -1905,9 +1905,8 @@ export class SmtpInboundServer {
         const dataLine = line.startsWith('..') ? line.slice(1) : line;
         dataBytes += dataLine.length + 2;
         if (dataBytes > maxBytes) {
-          dataLines = [];
-          write('552 5.3.4 Message exceeds maximum size');
-          rawSocket.destroy();
+          // closeWith flushes the 552 before closing; destroy() alone could drop it.
+          closeWith('552 5.3.4 Message exceeds maximum size');
           return;
         }
         dataLines.push(dataLine);
