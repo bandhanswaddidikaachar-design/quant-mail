@@ -675,6 +675,91 @@ export function verifyMoxWebhookSignature(
   return { valid: true, algorithm: 'hmac-sha256' };
 }
 
+export interface MoxWebhookRequestVerifierOptions {
+  /** Shared HMAC secret. Empty or missing makes every request fail closed. */
+  secret: string | Buffer | undefined;
+  /** Allowed clock skew for `x-mox-timestamp`, in seconds (default 300). */
+  maxSkewSeconds?: number;
+  /** Maximum remembered signatures (default 10000). The oldest entry is evicted first. */
+  maxReplayEntries?: number;
+  /** Clock override for tests. */
+  now?: () => number;
+}
+
+export interface MoxWebhookRequestVerification {
+  valid: boolean;
+  reason?:
+    | 'WEBHOOK_SECRET_NOT_CONFIGURED'
+    | 'MISSING_SIGNATURE'
+    | 'MISSING_TIMESTAMP'
+    | 'INVALID_TIMESTAMP'
+    | 'REPLAYED_SIGNATURE'
+    | string;
+}
+
+/**
+ * Strict verifier shared by every signed webhook route. A request must carry
+ * `x-mox-signature` (`sha256=<hex>` or bare hex) and `x-mox-timestamp` (Unix seconds);
+ * the HMAC covers `${timestamp}.${rawBody}`. The timestamp must be within the skew
+ * window, and each accepted signature is remembered for twice that window so the
+ * same request cannot be replayed. There is no unsigned or timestamp-less fallback.
+ */
+export function createMoxWebhookRequestVerifier(options: MoxWebhookRequestVerifierOptions): {
+  verify(rawBody: Buffer | string, headers: Record<string, string | string[] | undefined>): MoxWebhookRequestVerification;
+} {
+  const maxSkewSeconds = options.maxSkewSeconds ?? 300;
+  const maxEntries = Math.max(1, options.maxReplayEntries ?? 10_000);
+  const replayTtlMs = maxSkewSeconds * 2 * 1000;
+  const now = options.now ?? Date.now;
+  const seen = new Map<string, number>();
+  const secret = options.secret;
+  const secretLength = secret === undefined ? 0 : Buffer.isBuffer(secret) ? secret.length : secret.length;
+
+  const firstHeader = (value: string | string[] | undefined): string | undefined =>
+    Array.isArray(value) ? value[0] : value;
+
+  const prune = (nowMs: number): void => {
+    for (const [key, expiresAt] of seen) {
+      if (expiresAt <= nowMs) seen.delete(key);
+    }
+  };
+
+  return {
+    verify(rawBody, headers) {
+      if (secret === undefined || secretLength === 0) {
+        return { valid: false, reason: 'WEBHOOK_SECRET_NOT_CONFIGURED' };
+      }
+      const signature = firstHeader(headers['x-mox-signature'])?.trim();
+      if (!signature) return { valid: false, reason: 'MISSING_SIGNATURE' };
+      const timestampRaw = firstHeader(headers['x-mox-timestamp'])?.trim();
+      if (!timestampRaw) return { valid: false, reason: 'MISSING_TIMESTAMP' };
+      if (!/^\d{1,12}$/.test(timestampRaw)) return { valid: false, reason: 'INVALID_TIMESTAMP' };
+
+      const nowMs = now();
+      const result = verifyMoxWebhookSignature(rawBody, signature, secret, {
+        timestampSec: Number(timestampRaw),
+        maxSkewSeconds,
+        nowMs,
+      });
+      if (!result.valid) return { valid: false, reason: result.reason };
+
+      const replayKey = signature.replace(/^(?:sha256=|v1=)/i, '').toLowerCase();
+      const expiresAt = seen.get(replayKey);
+      if (expiresAt !== undefined && expiresAt > nowMs) {
+        return { valid: false, reason: 'REPLAYED_SIGNATURE' };
+      }
+      if (seen.size >= maxEntries) prune(nowMs);
+      while (seen.size >= maxEntries) {
+        const oldest = seen.keys().next().value;
+        if (oldest === undefined) break;
+        seen.delete(oldest);
+      }
+      seen.set(replayKey, nowMs + replayTtlMs);
+      return { valid: true };
+    },
+  };
+}
+
 export interface MoxIncomingWebhookMeta {
   MsgID?: number;
   MailFrom: string;

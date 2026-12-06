@@ -740,12 +740,14 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     expect(badWebhookRes.status).toBe(401);
 
     // Valid HMAC signature succeeds and applies learned override (PRIMARY / USER_OVERRIDE)
-    const validSig = signMoxWebhookPayload(webhookBody, webhookSecret);
+    const webhookTs = Math.floor(Date.now() / 1000);
+    const validSig = signMoxWebhookPayload(webhookBody, webhookSecret, { timestampSec: webhookTs });
     const goodWebhookRes = await fetch(`${url}/v1/webhooks/mox`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         'x-mox-signature': validSig,
+        'x-mox-timestamp': String(webhookTs),
       },
       body: webhookBody,
     });
