@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
 import { connect as netConnect, createServer as createNetServer, type AddressInfo, type Server as NetServer, type Socket } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -372,6 +373,131 @@ describe('Mox webhook Authorization header', () => {
     };
     const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers, body: outgoingBody });
     expect(res.status).toBe(401);
+  });
+
+  // Review additions (independent security review of 5aeb389).
+
+  it('matches the Bearer scheme case-insensitively and trims surrounding whitespace', async () => {
+    const { url } = await bootApp();
+    for (const authorization of [`bearer ${SECRET}`, `BEARER ${SECRET}`, `  Bearer   ${SECRET}  `]) {
+      const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization },
+        body: outgoingBody,
+      });
+      expect(res.status, authorization).toBe(200);
+    }
+  });
+
+  it('rejects an empty Bearer token, a bare secret without a scheme, and other schemes', async () => {
+    const { url } = await bootApp();
+    const basic = `Basic ${Buffer.from(`mox:${SECRET}`).toString('base64')}`;
+    for (const authorization of ['Bearer', 'Bearer    ', SECRET, basic, `Token ${SECRET}`]) {
+      const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization },
+        body: outgoingBody,
+      });
+      expect(res.status, authorization).toBe(401);
+      expect(((await res.json()) as { error: { code: string } }).error.code, authorization).toBe(
+        'INVALID_WEBHOOK_SIGNATURE',
+      );
+    }
+  });
+
+  it('holds the inbound route to the HMAC check when a valid Bearer comes with a bad or empty signature', async () => {
+    const { url } = await bootApp();
+    for (const signature of ['sha256=' + '0'.repeat(64), '']) {
+      const res = await fetch(`${url}/v1/webhooks/mox`, {
+        method: 'POST',
+        headers: {
+          ...signedHeaders(inboundBody),
+          authorization: `Bearer ${SECRET}`,
+          'x-mox-signature': signature,
+        },
+        body: inboundBody,
+      });
+      expect(res.status, JSON.stringify(signature)).toBe(401);
+    }
+  });
+
+  it('does not accept a valid user session JWT in place of the webhook secret', async () => {
+    const authSecret = 'relay-test-auth-secret-2026-long-enough';
+    const { url } = await bootProdApp();
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const nowSec = Math.floor(Date.now() / 1000);
+    const payload = Buffer.from(
+      JSON.stringify({ sub: 'usr_founder', ownerId: 'usr_founder', iat: nowSec, exp: nowSec + 3600, jti: 'review-jti' }),
+    ).toString('base64url');
+    const sig = createHmac('sha256', authSecret).update(`${header}.${payload}`).digest('base64url');
+    const session = `${header}.${payload}.${sig}`;
+
+    // Control: the token is a real session on a protected route.
+    const control = await fetch(`${url}/v1/accounts`, { headers: { authorization: `Bearer ${session}` } });
+    expect(control.status).not.toBe(401);
+
+    for (const path of ['/v1/webhooks/mox', '/v1/webhooks/mox/outgoing']) {
+      const res = await fetch(`${url}${path}`, {
+        method: 'POST',
+        headers: bearer(session),
+        body: path.endsWith('outgoing') ? outgoingBody : inboundBody,
+      });
+      expect(res.status, path).toBe(401);
+    }
+  });
+
+  it('does not accept a valid API key sent as x-api-key on the webhook routes', async () => {
+    const { app, url } = await bootProdApp();
+    const apiKey = app.developerApi.createApiKey('usr_founder', { name: 'x-api-key is not a webhook secret' }).token;
+    for (const path of ['/v1/webhooks/mox', '/v1/webhooks/mox/outgoing']) {
+      const res = await fetch(`${url}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': apiKey },
+        body: path.endsWith('outgoing') ? outgoingBody : inboundBody,
+      });
+      expect(res.status, path).toBe(401);
+    }
+  });
+
+  it('does not echo the Authorization value or the secret in the error response', async () => {
+    const { url } = await bootApp();
+    const attempt = `${SECRET.slice(0, -1)}X`;
+    const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: bearer(attempt),
+      body: outgoingBody,
+    });
+    expect(res.status).toBe(401);
+    const text = await res.text();
+    expect(text).not.toContain(attempt);
+    expect(text).not.toContain(SECRET);
+  });
+
+  // REVIEW: fails on 5aeb389. server.ts:1564 only checks `!moxWebhookSecret`, so a whitespace-only
+  // MOX_WEBHOOK_SECRET counts as configured and an HMAC keyed with it is accepted (200).
+  // Unskip together with the fix (trim the secret where it is read, server.ts:1555).
+  it.skip('treats a whitespace-only webhook secret as not configured', async () => {
+    const app = createQuantMailServer({ moxClient: new InMemoryMoxClient(), moxWebhookSecret: '   ' });
+    apps.push(app);
+    const { url } = await app.listen(0, '127.0.0.1');
+    const ts = Math.floor(Date.now() / 1000);
+    const signed = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-mox-signature': signMoxWebhookPayload(outgoingBody, '   ', { timestampSec: ts }),
+        'x-mox-timestamp': String(ts),
+      },
+      body: outgoingBody,
+    });
+    expect(signed.status).toBe(401);
+    expect(((await signed.json()) as { error: { code: string } }).error.code).toBe('WEBHOOK_SECRET_NOT_CONFIGURED');
+    const bearerRes = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: bearer('anything'),
+      body: outgoingBody,
+    });
+    expect(((await bearerRes.json()) as { error: { code: string } }).error.code).toBe('WEBHOOK_SECRET_NOT_CONFIGURED');
   });
 });
 
