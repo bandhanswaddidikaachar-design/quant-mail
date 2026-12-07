@@ -1,4 +1,5 @@
 import { apiClient } from './api-client';
+import { emptyFolderPath, normalizeReplySuggestions, type EmptyableFolder } from './thread-groups';
 import type { Account, Folder, Thread } from '../types';
 
 export interface LabelRule {
@@ -149,6 +150,21 @@ export async function moveThread(threadId: string, folder: MoveFolder): Promise<
     { method: 'POST', body: { folder } },
   );
   return res?.thread;
+}
+
+/** POST /v1/mail/folders/:folder/empty. Permanently deletes Trash or Spam; returns the count. */
+export async function emptyFolder(folder: EmptyableFolder): Promise<number> {
+  const res = await apiClient.call<{ deleted?: number } | undefined>(emptyFolderPath(folder), { method: 'POST' });
+  return typeof res?.deleted === 'number' ? res.deleted : 0;
+}
+
+/** POST /v1/mail/ai/assist with action reply_suggestions. Returns up to 3 short replies. */
+export async function aiReplySuggestions(threadId: string): Promise<string[]> {
+  const res = await apiClient.call<unknown>('/v1/mail/ai/assist', {
+    method: 'POST',
+    body: { action: 'reply_suggestions', threadId },
+  });
+  return normalizeReplySuggestions(res);
 }
 
 export async function patchThread(

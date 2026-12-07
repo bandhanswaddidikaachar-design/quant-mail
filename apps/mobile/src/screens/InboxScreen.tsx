@@ -43,6 +43,7 @@ import { radii, spacing, typography } from '../theme/spacing';
 import { Account, Category, Draft, Focus, Folder, Thread, ThreadPatch } from '../types';
 import { apiClient, isApiError } from '../lib/api-client';
 import {
+  emptyFolder,
   getPrefs,
   listLabels,
   listThreads,
@@ -50,6 +51,8 @@ import {
   moveThread,
   patchThread,
 } from '../lib/api-mail';
+import { withDateHeaders } from '../lib/thread-groups';
+import type { DateGroup } from '../lib/thread-groups';
 import type { MailLabel, MailView, MoveFolder, ThreadListQuery } from '../lib/api-mail';
 import { storage } from '../lib/storage';
 import {
@@ -92,6 +95,7 @@ type CategoryFilter = Category | 'ALL';
 type FocusFilter = Focus | 'ALL';
 
 type ListRow =
+  | { kind: 'header'; key: string; label: DateGroup }
   | { kind: 'thread'; key: string; thread: Thread }
   | { kind: 'draft'; key: string; draft: Draft };
 
@@ -859,8 +863,44 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         : drafts;
       return visible.map((draft): ListRow => ({ kind: 'draft', key: `d:${draft.draftId}`, draft }));
     }
-    return threads.map((thread): ListRow => ({ kind: 'thread', key: `t:${thread.threadId}`, thread }));
+    return withDateHeaders(threads, (thread) => thread.threadId).map(
+      (row): ListRow =>
+        row.kind === 'header'
+          ? { kind: 'header', key: row.key, label: row.label }
+          : { kind: 'thread', key: `t:${row.item.threadId}`, thread: row.item },
+    );
   }, [isDrafts, drafts, threads, debouncedQuery]);
+
+  const [emptying, setEmptying] = useState(false);
+  const emptyableFolder: 'TRASH' | 'SPAM' | null =
+    (folder === 'TRASH' || folder === 'SPAM') && !activeView && !activeLabel && !debouncedQuery ? folder : null;
+
+  const confirmEmptyFolder = () => {
+    if (!emptyableFolder || emptying) return;
+    const target = emptyableFolder;
+    const name = target === 'TRASH' ? 'Trash' : 'Spam';
+    Alert.alert(`Empty ${name}?`, `Every conversation in ${name} is deleted permanently. This cannot be undone.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Delete all',
+        style: 'destructive',
+        onPress: () => {
+          void (async () => {
+            setEmptying(true);
+            try {
+              await emptyFolder(target);
+              setThreads([]);
+              await Promise.all([loadRows(true), loadInboxUnread()]);
+            } catch (cause) {
+              setError(errorMessage(cause));
+            } finally {
+              setEmptying(false);
+            }
+          })();
+        },
+      },
+    ]);
+  };
 
   const viewTitle = activeView
     ? activeView.name
@@ -1238,6 +1278,30 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         </View>
       ) : null}
 
+      {emptyableFolder && threads.length > 0 && !isSelectionMode ? (
+        <View style={styles.emptyFolderBar}>
+          <Text style={styles.emptyFolderText} numberOfLines={1}>
+            {emptyableFolder === 'TRASH' ? 'Items in Trash can be deleted permanently.' : 'Spam can be deleted permanently.'}
+          </Text>
+          <TouchableOpacity
+            style={styles.emptyFolderButton}
+            onPress={confirmEmptyFolder}
+            disabled={emptying}
+            accessibilityRole="button"
+            accessibilityLabel={emptyableFolder === 'TRASH' ? 'Empty Trash' : 'Empty Spam'}
+          >
+            {emptying ? (
+              <ActivityIndicator size="small" color={colors.danger} />
+            ) : (
+              <Trash2 size={14} color={colors.danger} />
+            )}
+            <Text style={styles.emptyFolderButtonText}>
+              {emptyableFolder === 'TRASH' ? 'Empty Trash' : 'Empty Spam'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
       {loading && rows.length > 0 ? (
         <View style={styles.inlineLoading}>
           <ActivityIndicator size="small" color={colors.accent} />
@@ -1335,6 +1399,13 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   };
 
   const renderRow = ({ item }: { item: ListRow }) => {
+    if (item.kind === 'header') {
+      return (
+        <View style={styles.groupHeader} accessibilityRole="header">
+          <Text style={styles.groupHeaderText}>{item.label}</Text>
+        </View>
+      );
+    }
     if (item.kind === 'draft') {
       return (
         <DraftRow
@@ -1804,6 +1875,46 @@ const useStyles = makeStyles((colors) => ({
   },
 
   // Banners
+  groupHeader: {
+    paddingHorizontal: spacing.base,
+    paddingTop: spacing.md,
+    paddingBottom: spacing.xs,
+    backgroundColor: colors.background,
+  },
+  groupHeaderText: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  emptyFolderBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+  },
+  emptyFolderText: {
+    flex: 1,
+    color: colors.textSecondary,
+    fontSize: 12,
+  },
+  emptyFolderButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.sm,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  emptyFolderButtonText: {
+    color: colors.danger,
+    fontSize: 12,
+    fontWeight: typography.fontWeights.semibold,
+  },
   errorBanner: {
     flexDirection: 'row',
     alignItems: 'center',
