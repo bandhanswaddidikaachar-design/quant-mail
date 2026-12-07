@@ -3500,3 +3500,82 @@ a:hover {
     min-width: 34px;
   }
 }
+
+/* Outlook parity round 1: date-group headers, empty folder, print -- */
+
+.list-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 10px 14px 6px;
+  background: var(--obsidian);
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.list-empty-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.list-empty-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.list-empty-btn:hover {
+  background: var(--card-hover);
+}
+
+.list-empty-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media print {
+  body.qm-print-thread * {
+    visibility: hidden;
+  }
+  body.qm-print-thread .pane.reader,
+  body.qm-print-thread .pane.reader * {
+    visibility: visible;
+  }
+  body.qm-print-thread .pane.reader {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+    height: auto;
+    overflow: visible;
+    background: #fff;
+    color: #000;
+  }
+  body.qm-print-thread .pane.reader .reader-scroll {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+  body.qm-print-thread .pane.reader .actionbar,
+  body.qm-print-thread .pane.reader .reply,
+  body.qm-print-thread .pane.reader button {
+    display: none !important;
+  }
+}

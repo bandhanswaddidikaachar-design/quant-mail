@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useState } from 'react';
+﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -36,7 +36,9 @@ import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, Message, RootStackParamList } from '../types';
 import { apiClient } from '../lib/api-client';
+import { isSystemSender } from '../lib/thread-groups';
 import {
+  aiReplySuggestions,
   blockSender,
   createLabel,
   getPrefs,
@@ -140,8 +142,43 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   const [reportOpen, setReportOpen] = useState(false);
   const [reportNote, setReportNote] = useState('');
   const [moveOpen, setMoveOpen] = useState(false);
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
+
+  const showToast = (text: string) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    setToast(text);
+    toastTimer.current = setTimeout(() => setToast(null), 2600);
+  };
+
+  useEffect(
+    () => () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current);
+    },
+    [],
+  );
+
+  const lastSender = messages.length > 0 ? senderAddressOf(messages[messages.length - 1]) : thread?.primarySender ?? '';
+  const smartRepliesAllowed = Boolean(thread) && messages.length > 0 && !isSystemSender(lastSender);
+
+  useEffect(() => {
+    setSuggestions([]);
+    if (!smartRepliesAllowed) return;
+    let cancelled = false;
+    aiReplySuggestions(threadId)
+      .then((list) => {
+        if (!cancelled) setSuggestions(list);
+      })
+      .catch(() => {
+        // Smart replies are optional; the reply actions stay available.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [threadId, smartRepliesAllowed]);
 
   useEffect(() => {
     let cancelled = false;
@@ -311,7 +348,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         current ? { ...current, ...(updated ?? {}), snoozedUntil: updated?.snoozedUntil ?? preset.iso } : current,
       );
       setSnoozeOpen(false);
-      Alert.alert('Reminder set', `This thread returns ${preset.label.toLowerCase()}.`);
+      showToast(`Reminder set for ${preset.label.toLowerCase()}`);
     } catch (cause) {
       Alert.alert('Reminder failed', errorMessage(cause));
     } finally {
@@ -397,7 +434,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             setBusyAction('block');
             try {
               await blockSender(address);
-              Alert.alert('Sender blocked', address);
+              showToast(`Blocked ${address}`);
             } catch (cause) {
               Alert.alert('Block failed', errorMessage(cause));
             } finally {
@@ -427,7 +464,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     if (!opened) Alert.alert('Attachment blocked', 'Only http and https attachment links can be opened.');
   };
 
-  const composeFromThread = (mode: 'reply' | 'replyAll' | 'forward') => {
+  const composeFromThread = (mode: 'reply' | 'replyAll' | 'forward', replyBody?: string) => {
     if (!thread) return;
     const last = messages[messages.length - 1];
     const base = {
@@ -457,7 +494,11 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
       navigation.navigate('Compose', { ...base, to: sender ? [sender] : [], cc });
       return;
     }
-    navigation.navigate('Compose', { ...base, to: sender ? [sender] : [] });
+    navigation.navigate('Compose', {
+      ...base,
+      to: sender ? [sender] : [],
+      ...(replyBody ? { body: replyBody } : {}),
+    });
   };
 
   const topBar = (
@@ -741,7 +782,13 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     <View style={styles.screen}>
       {topBar}
 
-      <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
+      <ScrollView
+        contentContainerStyle={[
+          styles.scroll,
+          { paddingBottom: insets.bottom + (suggestions.length > 0 ? 136 : 88) },
+        ]}
+        keyboardShouldPersistTaps="handled"
+      >
         <Text style={styles.subject}>{thread.subject || '(no subject)'}</Text>
 
         {labelChips.length > 0 || riskVisible ? (
@@ -799,34 +846,66 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         )}
       </ScrollView>
 
-      <View style={[styles.actionBar, { paddingBottom: insets.bottom + spacing.sm }]}>
-        <TouchableOpacity
-          style={styles.actionButton}
-          onPress={() => composeFromThread('reply')}
-          accessibilityRole="button"
-          accessibilityLabel="Reply"
-        >
-          <Reply size={20} color={colors.brand} />
-          <Text style={styles.actionLabel}>Reply</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.actionButton}
-          onPress={() => composeFromThread('replyAll')}
-          accessibilityRole="button"
-          accessibilityLabel="Reply all"
-        >
-          <ReplyAll size={20} color={colors.brand} />
-          <Text style={styles.actionLabel}>Reply all</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.actionButton}
-          onPress={() => composeFromThread('forward')}
-          accessibilityRole="button"
-          accessibilityLabel="Forward"
-        >
-          <Forward size={20} color={colors.brand} />
-          <Text style={styles.actionLabel}>Forward</Text>
-        </TouchableOpacity>
+      <View style={[styles.actionDock, { paddingBottom: insets.bottom + spacing.sm }]} pointerEvents="box-none">
+        {toast ? (
+          <View style={styles.toast} accessibilityLiveRegion="polite" accessibilityRole="alert">
+            <Check size={16} color={colors.text} />
+            <Text style={styles.toastText} numberOfLines={2}>
+              {toast}
+            </Text>
+          </View>
+        ) : null}
+        {suggestions.length > 0 ? (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.suggestionRow}
+            keyboardShouldPersistTaps="handled"
+          >
+            {suggestions.map((text) => (
+              <TouchableOpacity
+                key={text}
+                style={styles.suggestionPill}
+                onPress={() => composeFromThread('reply', text)}
+                accessibilityRole="button"
+                accessibilityLabel={`Reply with: ${text}`}
+              >
+                <Text style={styles.suggestionText} numberOfLines={1}>
+                  {text}
+                </Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+        ) : null}
+        <View style={styles.actionBar}>
+          <TouchableOpacity
+            style={styles.actionButton}
+            onPress={() => composeFromThread('reply')}
+            accessibilityRole="button"
+            accessibilityLabel="Reply"
+          >
+            <Reply size={20} color={colors.brand} />
+            <Text style={styles.actionLabel}>Reply</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.actionButton}
+            onPress={() => composeFromThread('replyAll')}
+            accessibilityRole="button"
+            accessibilityLabel="Reply all"
+          >
+            <ReplyAll size={20} color={colors.brand} />
+            <Text style={styles.actionLabel}>Reply all</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.actionButton}
+            onPress={() => composeFromThread('forward')}
+            accessibilityRole="button"
+            accessibilityLabel="Forward"
+          >
+            <Forward size={20} color={colors.brand} />
+            <Text style={styles.actionLabel}>Forward</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
       <Modal visible={menuOpen} transparent animationType="slide" onRequestClose={() => setMenuOpen(false)}>
@@ -1312,14 +1391,63 @@ const useStyles = makeStyles((colors) => ({
     fontWeight: typography.fontWeights.heavy,
     letterSpacing: typography.letterSpacing.wide,
   },
+  actionDock: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    paddingHorizontal: spacing.base,
+    gap: spacing.sm,
+  },
+  toast: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'center',
+    gap: spacing.sm,
+    maxWidth: '100%',
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.xl,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceElevated,
+  },
+  toastText: {
+    flexShrink: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  suggestionRow: {
+    gap: spacing.sm,
+  },
+  suggestionPill: {
+    maxWidth: 240,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.brand,
+    backgroundColor: colors.surfaceElevated,
+  },
+  suggestionText: {
+    color: colors.brand,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
   actionBar: {
     flexDirection: 'row',
-    gap: spacing.sm,
-    borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
-    backgroundColor: colors.background,
-    paddingHorizontal: spacing.base,
-    paddingTop: spacing.sm,
+    gap: spacing.xs,
+    padding: spacing.xs,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceElevated,
+    shadowColor: '#000',
+    shadowOpacity: 0.18,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 6,
   },
   actionButton: {
     flex: 1,
@@ -1329,9 +1457,6 @@ const useStyles = makeStyles((colors) => ({
     gap: spacing.xs,
     paddingVertical: spacing.sm,
     borderRadius: radii.full,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
   },
   actionLabel: {
     color: colors.text,

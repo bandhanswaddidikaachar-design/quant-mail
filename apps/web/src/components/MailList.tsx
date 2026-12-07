@@ -33,7 +33,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   reassignCategory,
   type InboxFocus,
@@ -56,6 +56,7 @@ import {
   type MoveFolder,
 } from '@/lib/api-mail';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
+import { dateGroupHeaders } from '@/lib/date-groups';
 
 export type FocusFilter = '' | InboxFocus;
 
@@ -112,6 +113,8 @@ interface MailListProps {
   onLabelsChanged?: () => void;
   onCreateLabel?: () => void;
   emptyHint?: string;
+  /** Shown as "Empty Trash" / "Empty Spam" when the list is one of those folders. */
+  onEmptyFolder?: () => void;
 }
 
 const SAVE_LABEL_NAME = 'Saved';
@@ -320,6 +323,7 @@ export default function MailList({
   onLabelsChanged,
   onCreateLabel,
   emptyHint,
+  onEmptyFolder,
 }: MailListProps) {
   const [overrides, setOverrides] = useState<Record<string, ThreadOverride>>({});
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => new Set());
@@ -363,6 +367,8 @@ export default function MailList({
         ),
     [hiddenIds, overrides, threads],
   );
+
+  const groupHeaders = useMemo(() => dateGroupHeaders(displayThreads), [displayThreads]);
 
   // Hidden (moved) threads are reconciled once a refreshed list arrives.
   useEffect(() => {
@@ -1470,6 +1476,20 @@ export default function MailList({
         )}
       </div>
 
+      {onEmptyFolder && (subtitle === 'trash' || subtitle === 'spam') && displayThreads.length > 0 && !error ? (
+        <div className="list-empty-bar">
+          <span>
+            {subtitle === 'trash'
+              ? 'Items in Trash can be deleted permanently.'
+              : 'Messages in Spam can be deleted permanently.'}
+          </span>
+          <button type="button" className="list-empty-btn" onClick={onEmptyFolder}>
+            <Trash2 size={14} aria-hidden />
+            {subtitle === 'trash' ? 'Empty Trash' : 'Empty Spam'}
+          </button>
+        </div>
+      ) : null}
+
       <div className="list-scroll" role="list" aria-label="Threads">
         {error ? (
           <div className="center-state">
@@ -1546,9 +1566,15 @@ export default function MailList({
               const SecurityIcon = security.Icon;
               const category = categoryMeta(thread.category);
               const CategoryIcon = category.icon;
+              const groupHeader = groupHeaders[index];
               return (
+                <Fragment key={thread.threadId}>
+                {groupHeader ? (
+                  <div className="list-group-head" role="presentation">
+                    {groupHeader}
+                  </div>
+                ) : null}
                 <div
-                  key={thread.threadId}
                   role="listitem"
                   ref={(node) => {
                     if (node) rowRefs.current.set(thread.threadId, node);
@@ -1799,6 +1825,7 @@ export default function MailList({
                     <Star size={15} fill={thread.flagged ? 'currentColor' : 'none'} aria-hidden />
                   </button>
                 </div>
+                </Fragment>
               );
             })
           : null}

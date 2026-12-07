@@ -14,6 +14,7 @@ import {
   MailOpen,
   Paperclip,
   Pin,
+  Printer,
   Reply,
   ReplyAll,
   Send,
@@ -297,6 +298,20 @@ export default function ThreadView({
   const threadId = thread?.threadId ?? null;
   const lastSender = thread?.messages?.[thread.messages.length - 1]?.from?.address;
   const smartRepliesOff = isSystemSender(lastSender);
+
+  // Scope print styles to the reading pane only while this print job runs,
+  // so other print layouts (calendar) are unaffected.
+  const printThread = () => {
+    if (typeof window === 'undefined') return;
+    const body = document.body;
+    const cleanup = () => {
+      body.classList.remove('qm-print-thread');
+      window.removeEventListener('afterprint', cleanup);
+    };
+    body.classList.add('qm-print-thread');
+    window.addEventListener('afterprint', cleanup);
+    window.print();
+  };
 
   useEffect(() => {
     setReplyBody('');
@@ -588,6 +603,16 @@ export default function ThreadView({
           >
             <Pin size={15} aria-hidden />
             <span className="label">{thread.pinned ? 'Unpin' : 'Pin'}</span>
+          </button>
+          <button
+            type="button"
+            className="act"
+            onClick={printThread}
+            title="Print"
+            aria-label="Print conversation"
+          >
+            <Printer size={15} aria-hidden />
+            <span className="label">Print</span>
           </button>
           <div style={{ position: 'relative' }}>
             <button
