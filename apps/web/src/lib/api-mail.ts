@@ -259,6 +259,17 @@ export async function deleteThreadPermanently(threadId: string): Promise<void> {
   await request(`/v1/mail/threads/${id(threadId)}`, { method: 'DELETE', ownerOverride: getOwnerId() });
 }
 
+export type EmptyableFolder = 'TRASH' | 'SPAM';
+
+/** Permanently deletes every thread in Trash or Spam. Returns how many were removed. */
+export async function emptyFolder(folder: EmptyableFolder): Promise<number> {
+  const data = await request<{ deleted?: number }>(`/v1/mail/folders/${folder}/empty`, {
+    method: 'POST',
+    ownerOverride: getOwnerId(),
+  });
+  return typeof data?.deleted === 'number' ? data.deleted : 0;
+}
+
 export async function reportThread(threadId: string, reason: ReportReason, note?: string): Promise<void> {
   const body: Record<string, unknown> = { ownerId: getOwnerId(), reason };
   if (note && note.trim()) body.note = note.trim().slice(0, 1000);

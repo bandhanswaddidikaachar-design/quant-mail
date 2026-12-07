@@ -60,6 +60,7 @@ import {
   createLabel,
   createView,
   deleteThreadPermanently,
+  emptyFolder,
   getPrefs,
   labelColorVar,
   listLabels,
@@ -896,6 +897,31 @@ export default function MailApp() {
       setPurgeTarget(null);
     }
   }, [notify, purgeTarget, reloadAll]);
+
+  const [emptyTarget, setEmptyTarget] = useState<'TRASH' | 'SPAM' | null>(null);
+
+  const emptyConfirmed = useCallback(async () => {
+    const target = emptyTarget;
+    if (!target || mutatingRef.current) return;
+    mutatingRef.current = true;
+    try {
+      const deleted = await emptyFolder(target);
+      notify(
+        `${target === 'TRASH' ? 'Trash' : 'Spam'} emptied${deleted ? ` (${deleted} deleted)` : ''}`,
+        'ok',
+      );
+      threadSeq.current += 1;
+      setSelectedId(null);
+      setThread(null);
+      setReaderOpen(false);
+      reloadAll();
+    } catch (cause) {
+      notify(apiErrorMessage(cause, 'Empty folder'), 'error');
+    } finally {
+      mutatingRef.current = false;
+      setEmptyTarget(null);
+    }
+  }, [emptyTarget, notify, reloadAll]);
 
   const snoozeCurrent = useCallback(
     async (minutes: number) => {
@@ -2100,6 +2126,11 @@ export default function MailApp() {
             onLabelsChanged={() => void refreshLabels()}
             onCreateLabel={() => setDialog({ kind: 'label' })}
             emptyHint={folderKey === 'SNOOZED' && !activeLabel && !activeView ? 'Snoozed threads come back here when they wake up.' : undefined}
+            onEmptyFolder={
+              (folderKey === 'TRASH' || folderKey === 'SPAM') && !activeLabel && !activeView && !searchingEverywhere && !category
+                ? () => setEmptyTarget(folderKey)
+                : undefined
+            }
           />
 
           {readerOpen ? <div className="reader-scrim" onClick={closeReader} aria-hidden /> : null}
@@ -2239,6 +2270,17 @@ export default function MailApp() {
           danger
           onConfirm={purgeConfirmed}
           onCancel={() => setPurgeTarget(null)}
+        />
+      ) : null}
+
+      {emptyTarget ? (
+        <ConfirmDialog
+          title={emptyTarget === 'TRASH' ? 'Empty Trash?' : 'Empty Spam?'}
+          message={`Every conversation in ${emptyTarget === 'TRASH' ? 'Trash' : 'Spam'} will be deleted forever. This cannot be undone.`}
+          confirmLabel="Delete all"
+          danger
+          onConfirm={emptyConfirmed}
+          onCancel={() => setEmptyTarget(null)}
         />
       ) : null}
 
