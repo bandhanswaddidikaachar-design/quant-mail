@@ -11,6 +11,7 @@ import {
   SovereignMailEngine,
   type InboundEnvelope,
 } from '../src/sovereign-mail-engine.js';
+import { SqliteRetryStore } from '../src/delivery-queue-store.js';
 import {
   SubmissionGuard,
   createSubmissionServer,
@@ -135,6 +136,14 @@ describe('submission guard', () => {
     expect(await guard.verify(USER, PASS, '9.9.9.9')).toBe(true);
   });
 
+  it('counts checks still running, so parallel guesses cannot pass the lockout', async () => {
+    const guard = await makeGuard({ t: 0 }, { maxFailures: 3 });
+    const results = await Promise.allSettled(Array.from({ length: 8 }, () => guard.verify(USER, 'wrong', '6.6.6.6')));
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(3);
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(5);
+    await expect(guard.verify(USER, PASS, '6.6.6.6')).rejects.toMatchObject({ reply: expect.stringMatching(/^454 /) });
+  });
+
   it('a successful login resets the failure count', async () => {
     const guard = await makeGuard({ t: 0 }, { maxFailures: 2 });
     expect(await guard.verify(USER, 'wrong', '7.7.7.7')).toBe(false);
@@ -193,6 +202,8 @@ describe('header From pinning', () => {
     ['unquoted address-like name', [`From: ${USER} <admin@quantmail.in>`]],
     ['Sender mismatch', [`From: ${USER}`, 'Sender: admin@quantmail.in']],
     ['folded second mailbox', [`From: ${USER},`, ' admin@quantmail.in']],
+    ['Resent-From mismatch', [`From: ${USER}`, 'Resent-From: admin@quantmail.in']],
+    ['Resent-Sender mismatch', [`From: ${USER}`, 'Resent-Sender: admin@quantmail.in']],
   ])('refuses %s', (_label, headers) => {
     expect(headerFromProblem(raw(headers), USER)).not.toBeNull();
   });
@@ -378,6 +389,28 @@ describe.skipIf(!tlsMaterial)('port 587 submission over the wire', () => {
     expect(await tls.send(`AUTH PLAIN ${plain(USER, PASS)}`)).toMatch(/^454 /);
   });
 
+  it('refuses a message with a bare CR (header smuggling) with 550 5.6.0', async () => {
+    const { tls, sent } = await login();
+    await tls.send(`MAIL FROM:<${USER}>`);
+    await tls.send('RCPT TO:<dev@example.com>');
+    await tls.send('DATA');
+    expect(await tls.send(message(USER, 'X-Note: a\rFrom: admin@quantmail.in'))).toMatch(/^550 5\.6\.0 /);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('refuses AUTH PLAIN that asks to act as another identity', async () => {
+    const { socket, session } = await start();
+    await session.send('EHLO quantgit.local');
+    const tls = await upgrade(socket, session);
+    await tls.send('EHLO quantgit.local');
+    const proxy = Buffer.from(`admin@quantmail.in\0${USER}\0${PASS}`, 'utf8').toString('base64');
+    expect(await tls.send(`AUTH PLAIN ${proxy}`)).toMatch(/^501 /);
+    const extra = Buffer.from(`\0${USER}\0${PASS}\0x`, 'utf8').toString('base64');
+    expect(await tls.send(`AUTH PLAIN ${extra}`)).toMatch(/^501 /);
+    const self = Buffer.from(`${USER}\0${USER}\0${PASS}`, 'utf8').toString('base64');
+    expect(await tls.send(`AUTH PLAIN ${self}`)).toMatch(/^235 /);
+  });
+
   it('never logs the message body, the password or the username', async () => {
     const consoleLines: string[] = [];
     for (const method of ['log', 'info', 'warn', 'error'] as const) {
@@ -488,5 +521,24 @@ describe('engine sendRawMessage (submission path)', () => {
     await expect(
       engine.sendRawMessage({ raw: `From: ${USER}\r\n\r\nx\r\n`, envelopeFrom: USER, recipients: ['dev@example.com'] }),
     ).rejects.toMatchObject({ code: 'SMTP_NO_RELAY' });
+  });
+
+  it('keeps the primary-relay-only flag on a retry restored after a restart', () => {
+    const store = new SqliteRetryStore();
+    const item = {
+      messageId: 'm1',
+      domain: 'example.com',
+      envelopeFrom: USER,
+      originalSender: USER,
+      recipients: ['dev@example.com'],
+      rawMessage: 'Subject: x\r\n\r\nhi',
+      attempts: 2,
+    };
+    store.save({ key: 'm1:example.com', item: { ...item, primaryRelayOnly: true }, notify: true, dueAt: 1 });
+    store.save({ key: 'm2:example.com', item: { ...item, messageId: 'm2' }, notify: true, dueAt: 2 });
+    const [submitted, regular] = store.loadAll();
+    expect(submitted?.item.primaryRelayOnly).toBe(true);
+    expect(regular?.item.primaryRelayOnly).toBeUndefined();
+    store.close();
   });
 });

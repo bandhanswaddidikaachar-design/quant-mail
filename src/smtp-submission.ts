@@ -95,7 +95,7 @@ export class SubmissionGuard {
   private readonly passwordHash: string;
   private readonly now: () => number;
   private readonly log: (line: string) => void;
-  private readonly failures = new Map<string, { times: number[]; lockedUntil: number }>();
+  private readonly failures = new Map<string, { times: number[]; lockedUntil: number; inFlight: number }>();
   /** Recipient counts by time, newest last; pruned to the last 24 hours. */
   private sent: Array<{ at: number; count: number }> = [];
 
@@ -116,24 +116,36 @@ export class SubmissionGuard {
   async verify(user: string, pass: string, remoteAddress = 'unknown'): Promise<boolean> {
     const now = this.now();
     this.pruneFailures(now);
-    const entry = this.failures.get(remoteAddress);
-    if (entry && entry.lockedUntil > now) {
+    const record = this.failures.get(remoteAddress) ?? { times: [], lockedUntil: 0, inFlight: 0 };
+    record.times = record.times.filter((at) => now - at < this.limits.failureWindowMs);
+    // Checks still running count as failures until they finish, so parallel connections
+    // cannot get more than maxFailures guesses past the lockout.
+    if (record.lockedUntil > now || record.times.length + record.inFlight >= this.limits.maxFailures) {
       this.log(`[quant-mail-submission] auth refused ip=${remoteAddress} result=locked`);
       throw new SmtpReplyError('454 4.7.0 Too many failed authentication attempts, try again later');
     }
-    // Always run scrypt so a wrong username costs the same time as a wrong password.
-    const passwordOk = pass.length <= MAX_PASSWORD_LENGTH && (await verifyScrypt(pass, this.passwordHash));
+    record.inFlight += 1;
+    this.failures.set(remoteAddress, record);
+    let passwordOk: boolean;
+    try {
+      // Always run scrypt so a wrong username costs the same time as a wrong password.
+      passwordOk = pass.length <= MAX_PASSWORD_LENGTH && (await verifyScrypt(pass, this.passwordHash));
+    } finally {
+      record.inFlight -= 1;
+    }
     const userOk = sameText(user.trim().toLowerCase(), this.username);
     if (passwordOk && userOk) {
-      this.failures.delete(remoteAddress);
+      record.times = [];
+      record.lockedUntil = 0;
+      if (record.inFlight === 0) this.failures.delete(remoteAddress);
       this.log(`[quant-mail-submission] auth ok ip=${remoteAddress}`);
       return true;
     }
-    const record = entry ?? { times: [], lockedUntil: 0 };
-    record.times = record.times.filter((at) => now - at < this.limits.failureWindowMs);
-    record.times.push(now);
+    const failedAt = this.now();
+    record.times = record.times.filter((at) => failedAt - at < this.limits.failureWindowMs);
+    record.times.push(failedAt);
     if (record.times.length >= this.limits.maxFailures) {
-      record.lockedUntil = now + this.limits.lockoutMs;
+      record.lockedUntil = failedAt + this.limits.lockoutMs;
       record.times = [];
       this.log(`[quant-mail-submission] auth failed ip=${remoteAddress} result=lockout`);
     } else {
@@ -171,7 +183,7 @@ export class SubmissionGuard {
   private pruneFailures(now: number): void {
     for (const [ip, record] of this.failures) {
       const recent = record.times.some((at) => now - at < this.limits.failureWindowMs);
-      if (!recent && record.lockedUntil <= now) this.failures.delete(ip);
+      if (!recent && record.lockedUntil <= now && record.inFlight === 0) this.failures.delete(ip);
     }
   }
 }
@@ -213,8 +225,10 @@ export function headerFromProblem(raw: string, allowedFrom: string): string | nu
   const from = fields.filter((field) => field.name === 'from');
   if (from.length !== 1) return 'message must have exactly one From header';
   if (singleMailbox(from[0]!.value) !== allowed) return 'header From is not the allowed sender';
-  for (const sender of fields.filter((field) => field.name === 'sender')) {
-    if (singleMailbox(sender.value) !== allowed) return 'Sender header is not the allowed sender';
+  for (const name of ['sender', 'resent-from', 'resent-sender']) {
+    for (const field of fields.filter((entry) => entry.name === name)) {
+      if (singleMailbox(field.value) !== allowed) return `${field.name} header is not the allowed sender`;
+    }
   }
   return null;
 }
@@ -300,6 +314,7 @@ export interface CreateSubmissionServerOptions {
   tls: SmtpTlsMaterial | (() => SmtpTlsMaterial | undefined);
   heloName?: string;
   maxMessageBytes?: number;
+  maxConnections?: number;
   send: SubmissionHandlerOptions['send'];
   log?: (line: string) => void;
   onError?: (error: Error, context: string) => void;
@@ -332,6 +347,8 @@ export function createSubmissionServer(options: CreateSubmissionServerOptions): 
     heloName: options.heloName ?? 'mail.quantmail.in',
     localDomains: [],
     maxMessageBytes: options.maxMessageBytes ?? 32 * 1024 * 1024,
+    // One internal client; a small cap keeps a flood of idle sessions from piling up.
+    maxConnections: options.maxConnections ?? 20,
     tls: options.tls,
     requireStartTls: true,
     ...(options.onError ? { onError: options.onError } : {}),
@@ -367,6 +384,12 @@ export function createSubmissionHandler(options: SubmissionHandlerOptions): (env
     if (!guard.checkSender(envelope.from, envelope.authenticatedUser)) {
       log(`[quant-mail-submission] refused rcpt_domains=${domains} result=envelope-from`);
       throw new SmtpReplyError('553 5.7.1 Sender address not allowed for this account');
+    }
+    // A bare CR survives our CRLF normalization and can be read as a line break further
+    // down the chain, which would smuggle a second From header past the check below.
+    if (/\r(?!\n)|\0/.test(envelope.raw)) {
+      log(`[quant-mail-submission] refused rcpt_domains=${domains} result=bare-cr`);
+      throw new SmtpReplyError('550 5.6.0 Message contains a bare CR or NUL');
     }
     const problem = headerFromProblem(envelope.raw, guard.allowedFrom);
     if (problem) {

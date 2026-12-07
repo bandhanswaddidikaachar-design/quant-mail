@@ -41,6 +41,8 @@ function parseItem(raw: string): QueuedDelivery | undefined {
       recipients: value.recipients,
       rawMessage: value.rawMessage,
       attempts: value.attempts,
+      // Submission mail must stay on the primary relay after a restart too.
+      ...(value.primaryRelayOnly === true ? { primaryRelayOnly: true } : {}),
     };
   } catch {
     return undefined;

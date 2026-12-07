@@ -1770,6 +1770,8 @@ export interface SmtpInboundServerOptions {
   /** Domains this server accepts mail for. */
   localDomains: string[];
   maxMessageBytes?: number;
+  /** Most concurrent connections; further ones are dropped by the listener. Unlimited when unset. */
+  maxConnections?: number;
   timeoutMs?: number;
   onMessage: (envelope: InboundEnvelope) => Promise<void> | void;
   onError?: (error: Error, context: string) => void;
@@ -1846,6 +1848,7 @@ export class SmtpInboundServer {
 
   async listen(): Promise<{ port: number; host: string }> {
     const server = createTcpServer((socket) => this.handleConnection(socket));
+    if (this.options.maxConnections !== undefined) server.maxConnections = this.options.maxConnections;
     this.server = server;
     this.sockets.add(server as unknown as Socket);
 
@@ -1972,8 +1975,10 @@ export class SmtpInboundServer {
         return;
       }
       if (step.mech === 'plain') {
-        const [, user, pass] = decoded.split('\0');
-        if (user === undefined || pass === undefined) {
+        // RFC 4616: authzid NUL authcid NUL passwd. Acting as another identity is not supported.
+        const parts = decoded.split('\0');
+        const [authzid, user, pass] = parts;
+        if (parts.length !== 3 || user === undefined || pass === undefined || (authzid !== '' && authzid !== user)) {
           write('501 5.5.2 Malformed PLAIN response');
           return;
         }
