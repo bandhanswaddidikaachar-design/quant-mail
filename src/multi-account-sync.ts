@@ -1,5 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lookup as dnsLookup, promises as dnsPromises, type LookupAddress } from 'node:dns';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { createConnection, isIP, type LookupFunction, type Socket } from 'node:net';
 import { connect as tlsConnect, type TLSSocket } from 'node:tls';
 import { hostname } from 'node:os';
@@ -188,8 +190,100 @@ export async function assertHostResolvesPublic(host: string): Promise<void> {
   }
 }
 
-/** Wraps a fetch implementation so requests to private hosts are refused and redirects are not followed. */
+/** Largest response body the pinned transport will buffer (Mox raw message downloads included). */
+const PINNED_FETCH_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+
+function requestBodyBytes(body: RequestInit['body']): Buffer | undefined {
+  if (body === undefined || body === null) return undefined;
+  if (typeof body === 'string') return Buffer.from(body, 'utf8');
+  if (body instanceof URLSearchParams) return Buffer.from(body.toString(), 'utf8');
+  if (body instanceof Uint8Array) return Buffer.from(body);
+  if (body instanceof ArrayBuffer) return Buffer.from(new Uint8Array(body));
+  throw new MultiAccountSyncError('INVALID_MOX_CONFIG', 'Unsupported request body type', 400);
+}
+
+/**
+ * Minimal fetch over node:http(s) whose socket lookup is `guardedLookup`. The address that is
+ * checked is the address that is connected to, so DNS rebinding between check and connect
+ * cannot reach a private network. The URL hostname is kept, so Host and TLS SNI are unchanged.
+ * Redirects are never followed: a 3xx is returned to the caller as-is.
+ */
+export const pinnedFetch = (async (input: Parameters<typeof fetch>[0], init: RequestInit = {}) => {
+  const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  const target = new URL(href);
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') {
+    throw new MultiAccountSyncError('INVALID_MOX_CONFIG', 'Mox base URL must use HTTP(S)', 400);
+  }
+  // IP literals bypass the socket lookup, so they are checked here.
+  assertAllowedHost(target.hostname);
+
+  const headers: Record<string, string> = {};
+  new Headers(init.headers).forEach((value, key) => {
+    headers[key] = value;
+  });
+  const body = requestBodyBytes(init.body);
+  if (body) headers['content-length'] = String(body.length);
+  const signal = init.signal ?? undefined;
+
+  return new Promise<Response>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const send = target.protocol === 'https:' ? httpsRequest : httpRequest;
+    const req = send(target, { method: init.method ?? 'GET', headers, lookup: guardedLookup }, (res) => {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      res.on('data', (chunk: Buffer) => {
+        size += chunk.length;
+        if (size > PINNED_FETCH_MAX_RESPONSE_BYTES) {
+          req.destroy(new MultiAccountSyncError('PROVIDER_RESPONSE_TOO_LARGE', 'Provider response is too large', 502));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        signal?.removeEventListener('abort', onAbort);
+        const status = res.statusCode ?? 502;
+        const responseHeaders = new Headers();
+        for (const [key, value] of Object.entries(res.headers)) {
+          if (value === undefined) continue;
+          for (const item of Array.isArray(value) ? value : [value]) responseHeaders.append(key, item);
+        }
+        const nullBody = status === 204 || status === 205 || status === 304;
+        try {
+          resolve(
+            new Response(nullBody ? null : new Uint8Array(Buffer.concat(chunks)), {
+              status: status >= 200 && status <= 599 ? status : 502,
+              statusText: res.statusMessage ?? '',
+              headers: responseHeaders,
+            }),
+          );
+        } catch (err) {
+          reject(err);
+        }
+      });
+      res.on('error', reject);
+    });
+    const onAbort = (): void => {
+      req.destroy(signal?.reason instanceof Error ? signal.reason : new Error('Request aborted'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('error', (err) => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(signal?.aborted ? signal.reason : err);
+    });
+    req.end(body);
+  });
+}) as typeof fetch;
+
+/**
+ * Wraps a fetch implementation so requests to private hosts are refused and redirects are not followed.
+ * The default global fetch is replaced by `pinnedFetch` (connect-time address check). An injected
+ * fetch (tests, custom transports) keeps the resolve-then-request check.
+ */
 function guardFetch(fetchImpl: typeof fetch): typeof fetch {
+  if (fetchImpl === globalThis.fetch) return pinnedFetch;
   return (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const href = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     let target: URL;

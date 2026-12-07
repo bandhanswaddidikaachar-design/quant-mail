@@ -26,7 +26,7 @@ import {
   InMemoryMoxClient,
   MoxAdapterError,
   parseMoxOutgoingWebhook,
-  verifyMoxWebhookSignature,
+  createMoxWebhookRequestVerifier,
   type DomainDnsRecordsInput,
   type MoxClientPort,
 } from './mox-adapter.js';
@@ -1551,6 +1551,27 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   };
   const approvalGrants = deps.approvalGrants ?? new ApprovalGrantStore();
   const moxWebhookSecret = deps.moxWebhookSecret ?? process.env['MOX_WEBHOOK_SECRET'];
+  // One verifier (and replay cache) for every signed webhook route, so a captured
+  // signature cannot be replayed against the same or a different route.
+  const moxWebhookVerifier = createMoxWebhookRequestVerifier({ secret: moxWebhookSecret });
+  const rejectWebhook = (res: ServerResponse, reason: string | undefined): void => {
+    if (reason === 'WEBHOOK_SECRET_NOT_CONFIGURED') {
+      sendJson(res, 401, {
+        error: {
+          code: 'WEBHOOK_SECRET_NOT_CONFIGURED',
+          message: 'Mox webhook secret is not configured on this server instance',
+        },
+      });
+      return;
+    }
+    sendJson(res, 401, {
+      error: {
+        code: 'INVALID_WEBHOOK_SIGNATURE',
+        reason,
+        message: 'Webhook signature verification failed (x-mox-signature and x-mox-timestamp are required)',
+      },
+    });
+  };
   const authSecret = deps.authSecret ?? process.env['QUANTMAIL_AUTH_SECRET'];
   if (!authSecret && !warnedMissingAuthSecret) {
     warnedMissingAuthSecret = true;
@@ -3322,33 +3343,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/webhooks/mox (strict HMAC-SHA256 verified inbound Mox webhook)
       if (method === 'POST' && pathname === '/v1/webhooks/mox') {
         const rawBuf = await readRawBody(req);
-        if (!moxWebhookSecret) {
-          sendJson(res, 401, {
-            error: {
-              code: 'WEBHOOK_SECRET_NOT_CONFIGURED',
-              message: 'Mox webhook secret is not configured on this server instance',
-            },
-          });
-          return;
-        }
-
-        const sigHeader = req.headers['x-mox-signature'];
-        const tsHeader = req.headers['x-mox-timestamp'];
-        const signature = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
-        const timestampSec =
-          typeof tsHeader === 'string' && tsHeader.trim() ? Number(tsHeader.trim()) : undefined;
-
-        const verification = verifyMoxWebhookSignature(rawBuf, signature, moxWebhookSecret, {
-          timestampSec,
-        });
+        const verification = moxWebhookVerifier.verify(rawBuf, req.headers);
         if (!verification.valid) {
-          sendJson(res, 401, {
-            error: {
-              code: 'INVALID_WEBHOOK_SIGNATURE',
-              reason: verification.reason,
-              message: 'Mox inbound webhook HMAC-SHA256 signature verification failed',
-            },
-          });
+          rejectWebhook(res, verification.reason);
           return;
         }
 
@@ -3361,22 +3358,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/webhooks/mox/outgoing (handles mox delivery/bounce/suppressing webhooks)
       if (method === 'POST' && pathname === '/v1/webhooks/mox/outgoing') {
         const rawBuf = await readRawBody(req);
-        if (moxWebhookSecret) {
-          const sigHeader = req.headers['x-mox-signature'];
-          const signature = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
-          if (signature) {
-            const verification = verifyMoxWebhookSignature(rawBuf, signature, moxWebhookSecret);
-            if (!verification.valid) {
-              sendJson(res, 401, {
-                error: {
-                  code: 'INVALID_WEBHOOK_SIGNATURE',
-                  reason: verification.reason,
-                  message: 'Outgoing webhook signature verification failed',
-                },
-              });
-              return;
-            }
-          }
+        // Always verified: this route writes suppressions and dispatches customer webhooks
+        // for whichever owner the query names, so an unsigned request must never reach it.
+        const verification = moxWebhookVerifier.verify(rawBuf, req.headers);
+        if (!verification.valid) {
+          rejectWebhook(res, verification.reason);
+          return;
         }
 
         const parsed = parseMoxOutgoingWebhook(rawBuf);
@@ -3404,34 +3391,37 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/mail/ingest
       if (method === 'POST' && pathname === '/v1/mail/ingest') {
         const rawBuf = await readRawBody(req);
-        const sigHeader = req.headers['x-mox-signature'];
-        const signature = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+        const signed = req.headers['x-mox-signature'] !== undefined;
 
-        if (signature !== undefined) {
-          if (!moxWebhookSecret) {
-            sendJson(res, 401, {
-              error: {
-                code: 'INVALID_WEBHOOK_SIGNATURE',
-                message: 'Signature header provided but server has no moxWebhookSecret configured',
-              },
-            });
-            return;
-          }
-          const verification = verifyMoxWebhookSignature(rawBuf, signature, moxWebhookSecret);
+        if (signed) {
+          // A signed request is a system ingest: same strict check as /v1/webhooks/mox.
+          const verification = moxWebhookVerifier.verify(rawBuf, req.headers);
           if (!verification.valid) {
-            sendJson(res, 401, {
-              error: {
-                code: 'INVALID_WEBHOOK_SIGNATURE',
-                reason: verification.reason,
-                message: 'Inbound webhook HMAC-SHA256 verification failed',
-              },
-            });
+            rejectWebhook(res, verification.reason);
             return;
           }
         }
+        // Unsigned and anonymous is only reachable when requireAuth is off (dev/tests);
+        // in production the auth gate above has already rejected it.
 
-        const body = parseOwnedBody<IngestEmailInput>(rawBuf);
-        if (authenticatedOwnerId && !body.ownerId) {
+        // Raw parse: parseOwnedBody would silently rewrite a foreign ownerId instead of refusing it.
+        const parsedBody = parseJsonBuffer<unknown>(rawBuf);
+        if (!parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+          sendJson(res, 400, {
+            error: { code: 'INVALID_INGEST_BODY', message: 'Ingest body must be a JSON object' },
+          });
+          return;
+        }
+        const body = parsedBody as IngestEmailInput;
+        if (authenticatedOwnerId) {
+          // A session or API-key caller may only ingest into their own mailbox, signed or not.
+          const requestedOwner = typeof body?.ownerId === 'string' ? body.ownerId.trim() : '';
+          if (requestedOwner && requestedOwner !== authenticatedOwnerId) {
+            sendJson(res, 403, {
+              error: { code: 'OWNER_MISMATCH', message: 'Cannot ingest mail into another owner mailbox' },
+            });
+            return;
+          }
           body.ownerId = authenticatedOwnerId;
         }
         const ingested = inbox.ingestEmail(body);
