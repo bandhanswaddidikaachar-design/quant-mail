@@ -12,13 +12,16 @@ internal service credential: QuantGit (Gitea at 130.210.46.18).
 | Host / port | `mail.quantmail.in:587`, same certificate as port 25 (`QUANTMAIL_SMTP_TLS_CERT_PATH` / `_KEY_PATH`) |
 | TLS | STARTTLS required. EHLO before TLS does not offer AUTH; AUTH before TLS gets `538 5.7.11`, MAIL gets `530` |
 | AUTH | PLAIN and LOGIN after TLS only. One credential, checked against a scrypt hash in env |
-| Sender | Envelope MAIL FROM and the header `From:` (and `Sender:` if present) must be exactly `no-reply@quantmail.in`. Otherwise `553 5.7.1` |
+| Sender | Envelope MAIL FROM and the header `From:` (and `Sender:`, `Resent-From:`, `Resent-Sender:` if present) must be exactly `no-reply@quantmail.in`. Otherwise `553 5.7.1` |
+| Message | A bare CR or NUL anywhere in DATA gets `550 5.6.0` (stops header smuggling past the From check) |
+| Connections | At most 20 concurrent sessions on 587 |
 | Rate limit | 100 recipients per rolling hour, 500 per rolling day, per credential. Over the limit: `451 4.7.1` |
 | Recipients | At most 50 per message (`452 4.5.3`) |
-| Lockout | 5 failed AUTH from one IP within 15 min locks that IP for 15 min (`454 4.7.0`) |
+| Lockout | 5 failed AUTH from one IP within 15 min locks that IP for 15 min (`454 4.7.0`). Checks still running count toward the 5, so parallel connections get no extra guesses |
+| AUTH PLAIN | authzid must be empty or equal to the username; exactly three fields |
 | Logs | IP, message id, recipient domains and result only. No bodies, subjects, usernames or passwords |
 | Outbound | Primary relay only (OCI Email Delivery). No direct MX, no secondary (Cloudflare) relay, retries included |
-| Local delivery | None. The submission listener has no local domains |
+| Local delivery | Recipients in the engine's own local domains (e.g. `@quantmail.in`) are delivered to local mailboxes by the engine, not through the relay. All other recipients go through the primary relay only |
 
 When the OCI relay is temporarily unavailable, the message is queued for retry and the client
 gets `250` (normal MSA behaviour), so QuantGit does not resend it as well.
