@@ -27,7 +27,9 @@ import {
   MoxAdapterError,
   parseMoxOutgoingWebhook,
   createMoxWebhookRequestVerifier,
+  verifyMoxWebhookGatewayAuth,
   type DomainDnsRecordsInput,
+  type MoxWebhookRequestVerification,
   type MoxClientPort,
 } from './mox-adapter.js';
 import {
@@ -1554,6 +1556,19 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   // One verifier (and replay cache) for every signed webhook route, so a captured
   // signature cannot be replayed against the same or a different route.
   const moxWebhookVerifier = createMoxWebhookRequestVerifier({ secret: moxWebhookSecret });
+  // Mox itself does not sign webhooks: its IncomingWebhook/OutgoingWebhook config only adds a
+  // static Authorization header. So the Mox webhook routes accept either the HMAC signature
+  // (x-mox-signature + x-mox-timestamp, replay-checked) or `Authorization: Bearer <MOX_WEBHOOK_SECRET>`.
+  // A request that carries a signature is always held to the HMAC check.
+  const verifyMoxWebhookRequest = (rawBuf: Buffer, req: IncomingMessage): MoxWebhookRequestVerification => {
+    if (!moxWebhookSecret) return { valid: false, reason: 'WEBHOOK_SECRET_NOT_CONFIGURED' };
+    const authorization = req.headers['authorization'];
+    if (req.headers['x-mox-signature'] === undefined && authorization) {
+      const gateway = verifyMoxWebhookGatewayAuth(authorization, { bearerToken: moxWebhookSecret });
+      return gateway.valid ? { valid: true } : { valid: false, reason: gateway.reason };
+    }
+    return moxWebhookVerifier.verify(rawBuf, req.headers);
+  };
   const rejectWebhook = (res: ServerResponse, reason: string | undefined): void => {
     if (reason === 'WEBHOOK_SECRET_NOT_CONFIGURED') {
       sendJson(res, 401, {
@@ -1568,7 +1583,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       error: {
         code: 'INVALID_WEBHOOK_SIGNATURE',
         reason,
-        message: 'Webhook signature verification failed (x-mox-signature and x-mox-timestamp are required)',
+        message:
+          'Webhook verification failed (send x-mox-signature with x-mox-timestamp, or Authorization: Bearer <webhook secret>)',
       },
     });
   };
@@ -2428,7 +2444,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
       const isPublicAuthRoute = pathname.startsWith('/v1/auth/') && pathname !== '/v1/auth/me';
 
-      const authHeader = req.headers['authorization'] || (req.headers['x-api-key'] as string | undefined);
+      // On the Mox webhook routes the Authorization header carries the webhook secret, which the
+      // route handler checks itself. It is not a session or API key, so do not parse it as one.
+      const isMoxWebhookRoute = pathname === '/v1/webhooks/mox' || pathname === '/v1/webhooks/mox/outgoing';
+      const authHeader = isMoxWebhookRoute
+        ? undefined
+        : req.headers['authorization'] || (req.headers['x-api-key'] as string | undefined);
       if (authHeader) {
         const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : authHeader.trim();
         if (token.startsWith('qm_live_') || token.startsWith('qm_test_')) {
@@ -3343,7 +3364,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/webhooks/mox (strict HMAC-SHA256 verified inbound Mox webhook)
       if (method === 'POST' && pathname === '/v1/webhooks/mox') {
         const rawBuf = await readRawBody(req);
-        const verification = moxWebhookVerifier.verify(rawBuf, req.headers);
+        const verification = verifyMoxWebhookRequest(rawBuf, req);
         if (!verification.valid) {
           rejectWebhook(res, verification.reason);
           return;
@@ -3359,8 +3380,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       if (method === 'POST' && pathname === '/v1/webhooks/mox/outgoing') {
         const rawBuf = await readRawBody(req);
         // Always verified: this route writes suppressions and dispatches customer webhooks
-        // for whichever owner the query names, so an unsigned request must never reach it.
-        const verification = moxWebhookVerifier.verify(rawBuf, req.headers);
+        // for whichever owner the query names, so an unverified request must never reach it.
+        const verification = verifyMoxWebhookRequest(rawBuf, req);
         if (!verification.valid) {
           rejectWebhook(res, verification.reason);
           return;

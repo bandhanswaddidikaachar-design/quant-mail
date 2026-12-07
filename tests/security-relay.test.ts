@@ -286,6 +286,95 @@ describe('webhook and ingest routes', () => {
   });
 });
 
+// Mox does not sign webhooks; its webhook config only adds a static Authorization header.
+describe('Mox webhook Authorization header', () => {
+  const inboundBody = JSON.stringify({
+    ownerId: 'usr_founder',
+    accountId: 'acc_relay',
+    from: 'Sender <sender@example.org>',
+    to: ['founder@quantmail.in'],
+    subject: 'Bearer webhook',
+    body: 'hello',
+  });
+  const bearer = (token: string) => ({ 'content-type': 'application/json', authorization: `Bearer ${token}` });
+
+  async function bootProdApp() {
+    const app = createQuantMailServer({
+      moxClient: new InMemoryMoxClient(),
+      moxWebhookSecret: SECRET,
+      authSecret: 'relay-test-auth-secret-2026-long-enough',
+      requireAuth: true,
+    });
+    apps.push(app);
+    const { url } = await app.listen(0, '127.0.0.1');
+    return { app, url };
+  }
+
+  it('accepts Bearer <webhook secret> on the outgoing and inbound routes', async () => {
+    const { url } = await bootApp();
+    const outgoing = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: bearer(SECRET),
+      body: outgoingBody,
+    });
+    expect(outgoing.status).toBe(200);
+    const inbound = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer(SECRET), body: inboundBody });
+    expect(inbound.status).toBe(201);
+  });
+
+  it('accepts the Bearer secret when session auth is enforced (production mode)', async () => {
+    const { url } = await bootProdApp();
+    const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: bearer(SECRET),
+      body: outgoingBody,
+    });
+    expect(res.status).toBe(200);
+  });
+
+  it('rejects a wrong Bearer token with 401', async () => {
+    const { url } = await bootProdApp();
+    const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: bearer(`${SECRET}-wrong`),
+      body: outgoingBody,
+    });
+    expect(res.status).toBe(401);
+    const json = (await res.json()) as { error: { code: string; reason: string } };
+    expect(json.error.code).toBe('INVALID_WEBHOOK_SIGNATURE');
+    expect(json.error.reason).toBe('BEARER_TOKEN_MISMATCH');
+  });
+
+  it('does not accept a user session or API key in place of the webhook secret', async () => {
+    const { app, url } = await bootApp();
+    const apiKey = app.developerApi.createApiKey('usr_founder', { name: 'not a webhook secret' }).token;
+    const res = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer(apiKey), body: inboundBody });
+    expect(res.status).toBe(401);
+  });
+
+  it('rejects a Bearer request when no webhook secret is configured', async () => {
+    const { url } = await bootApp(false);
+    const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: bearer(SECRET),
+      body: outgoingBody,
+    });
+    expect(res.status).toBe(401);
+    expect(((await res.json()) as { error: { code: string } }).error.code).toBe('WEBHOOK_SECRET_NOT_CONFIGURED');
+  });
+
+  it('holds a request that carries x-mox-signature to the HMAC check even with a valid Bearer', async () => {
+    const { url } = await bootApp();
+    const headers: Record<string, string> = {
+      ...signedHeaders(outgoingBody),
+      authorization: `Bearer ${SECRET}`,
+      'x-mox-signature': 'sha256=' + '0'.repeat(64),
+    };
+    const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers, body: outgoingBody });
+    expect(res.status).toBe(401);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // pinnedFetch
 // ---------------------------------------------------------------------------
