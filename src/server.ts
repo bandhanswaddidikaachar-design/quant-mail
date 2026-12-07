@@ -18,6 +18,7 @@ import {
   SmtpInboundServer,
   SovereignMailEngine,
 } from './sovereign-mail-engine.js';
+import { createSubmissionServer, submissionConfigFromEnv } from './smtp-submission.js';
 import { SqliteRetryStore } from './delivery-queue-store.js';
 import { DirectMxController, parseDirectMxMode } from './direct-mx.js';
 import {
@@ -4590,20 +4591,50 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const inboundSmtpEnabled = deps.smtpInbound?.enabled ?? process.env['QUANTMAIL_SMTP_INBOUND_ENABLED'] === 'true';
   let inboundServer: SmtpInboundServer | null = null;
 
+  let submissionServer: SmtpInboundServer | null = null;
+  const tlsCertPath = process.env['QUANTMAIL_SMTP_TLS_CERT_PATH']?.trim();
+  const tlsKeyPath = process.env['QUANTMAIL_SMTP_TLS_KEY_PATH']?.trim();
+  // Shared by ports 25 and 587. Re-read on mtime change so a renewed certificate is used without a restart.
+  let tlsCache: { stamp: string; material: { key: Buffer; cert: Buffer } } | null = null;
+  const loadTls = (): { key: Buffer; cert: Buffer } | undefined => {
+    if (!tlsCertPath || !tlsKeyPath) return undefined;
+    const stamp = `${statSync(tlsCertPath).mtimeMs}:${statSync(tlsKeyPath).mtimeMs}`;
+    if (tlsCache?.stamp !== stamp) {
+      tlsCache = { stamp, material: { cert: readFileSync(tlsCertPath), key: readFileSync(tlsKeyPath) } };
+    }
+    return tlsCache.material;
+  };
+
+  /**
+   * Authenticated submission on 587 for one internal service credential (QuantGit). Fails
+   * closed: missing TLS, a bad hash, or a non-sovereign mail client means it does not start.
+   */
+  const startSubmissionSmtp = async (): Promise<{ port: number; host: string } | null> => {
+    const config = submissionConfigFromEnv(process.env);
+    if (!config) return null;
+    if (!tlsCertPath || !tlsKeyPath || !loadTls()) {
+      throw new Error('submission requires QUANTMAIL_SMTP_TLS_CERT_PATH and QUANTMAIL_SMTP_TLS_KEY_PATH');
+    }
+    if (!(moxClient instanceof SovereignMailEngine)) {
+      throw new Error('submission requires the sovereign SMTP engine');
+    }
+    const engine = moxClient;
+    const built = createSubmissionServer({
+      config,
+      tls: loadTls,
+      heloName: process.env['QUANTMAIL_SMTP_HELO'] ?? 'mail.quantmail.in',
+      send: async (input) => engine.sendRawMessage(input),
+      log: (line) => console.log(line),
+      onError: (error, context) => console.error(`[quant-mail-submission] ${context}: ${error.message}`),
+    });
+    submissionServer = built.server;
+    const bound = await built.server.listen();
+    console.log(`[quant-mail] SMTP submission on ${bound.host}:${bound.port} (STARTTLS required, AUTH after TLS)`);
+    return bound;
+  };
+
   const startInboundSmtp = async (): Promise<{ port: number; host: string } | null> => {
     if (!inboundSmtpEnabled) return null;
-    const tlsCertPath = process.env['QUANTMAIL_SMTP_TLS_CERT_PATH']?.trim();
-    const tlsKeyPath = process.env['QUANTMAIL_SMTP_TLS_KEY_PATH']?.trim();
-    // Re-read on mtime change so a renewed certificate is used without a restart.
-    let tlsCache: { stamp: string; material: { key: Buffer; cert: Buffer } } | null = null;
-    const loadTls = (): { key: Buffer; cert: Buffer } | undefined => {
-      if (!tlsCertPath || !tlsKeyPath) return undefined;
-      const stamp = `${statSync(tlsCertPath).mtimeMs}:${statSync(tlsKeyPath).mtimeMs}`;
-      if (tlsCache?.stamp !== stamp) {
-        tlsCache = { stamp, material: { cert: readFileSync(tlsCertPath), key: readFileSync(tlsKeyPath) } };
-      }
-      return tlsCache.material;
-    };
     const isKnownRecipient = (address: string): boolean => {
       const email = address.trim().toLowerCase();
       const [rawLocal, domain] = email.split('@');
@@ -4657,6 +4688,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       );
       inboundServer = null;
     }
+    try {
+      await startSubmissionSmtp();
+    } catch (error) {
+      console.error(
+        `[quant-mail] SMTP submission not started: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      submissionServer = null;
+    }
     return { port: boundPort, host: boundHost, url: `http://${boundHost}:${boundPort}` };
   };
 
@@ -4665,6 +4704,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     if (inboundServer) {
       await inboundServer.close();
       inboundServer = null;
+    }
+    if (submissionServer) {
+      await submissionServer.close();
+      submissionServer = null;
     }
     if (ownsSqliteStore && sqliteStore) {
       sqliteStore.close();

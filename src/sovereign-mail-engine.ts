@@ -956,6 +956,8 @@ export interface QueuedDelivery {
   recipients: string[];
   rawMessage: string;
   attempts: number;
+  /** Deliver only through the primary relay (no secondary relay, no direct MX), retries included. */
+  primaryRelayOnly?: boolean;
 }
 
 export class SovereignMailEngine implements MoxClientPort {
@@ -1118,7 +1120,6 @@ export class SovereignMailEngine implements MoxClientPort {
   async sendMessage(request: SovereignSendRequest): Promise<MoxSendResult> {
     assertAttachmentsWithinLimit(request.attachments);
     const messageId = request.messageId ?? `<${randomUUID()}@${domainOf(request.from) || 'quantmail.in'}>`;
-    const submitId = `sub_${randomUUID()}`;
 
     const raw = this.buildRawMessage(request, messageId);
     const envelopeFrom = parseEmailAddress(request.from)?.address ?? request.from;
@@ -1126,6 +1127,80 @@ export class SovereignMailEngine implements MoxClientPort {
     const allRecipients = [...request.to, ...(request.cc ?? []), ...(request.bcc ?? [])]
       .map((value) => parseEmailAddress(value)?.address ?? value)
       .filter(Boolean);
+
+    return this.dispatch({
+      messageId,
+      raw,
+      envelopeFrom,
+      allRecipients,
+      fallback: (item) => this.toRelayFallback(item, request),
+    });
+  }
+
+  /**
+   * Sends an already-built RFC 5322 message (authenticated SMTP submission). Bcc headers
+   * are dropped, a Message-ID is added when missing, and the message is DKIM-signed for the
+   * From domain. There is no relay fallback rewrite: a sender the relay refuses fails.
+   */
+  async sendRawMessage(input: { raw: string; envelopeFrom: string; recipients: string[] }): Promise<MoxSendResult> {
+    let raw = dropHeaders(input.raw, ['bcc']);
+    const { headers } = splitMessage(raw);
+    const header = (name: string): string | undefined =>
+      headers.find((entry) => entry.name.toLowerCase() === name)?.value;
+    const fromHeader = header('from') ?? input.envelopeFrom;
+    const fromDomain = domainOf(parseEmailAddress(fromHeader)?.address ?? input.envelopeFrom);
+    let messageId = header('message-id')?.trim();
+    if (!messageId) {
+      messageId = `<${randomUUID()}@${fromDomain || 'quantmail.in'}>`;
+      raw = `Message-ID: ${messageId}\r\n${raw}`;
+    }
+    if (!header('date')) raw = `Date: ${new Date().toUTCString().replace('GMT', '+0000')}\r\n${raw}`;
+    const key = fromDomain ? this.dkimLookup?.(fromDomain) : undefined;
+    if (key) {
+      try {
+        raw = signDkimMessage(raw, { domain: fromDomain, selector: key.selector, privateKeyPem: key.privateKeyPem });
+      } catch (error) {
+        this.onDelivery?.({
+          messageId,
+          domain: fromDomain,
+          status: 'deferred',
+          attempt: 0,
+          detail: `DKIM signing failed: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    }
+    const allRecipients = input.recipients.map((value) => parseEmailAddress(value)?.address ?? value).filter(Boolean);
+    const external = allRecipients.some(
+      (recipient) => !(this.localDeliver && this.localDomains.has(domainOf(recipient))),
+    );
+    if (external && !this.relay) {
+      throw new MoxAdapterError('SMTP_NO_RELAY', 'Submission requires a configured outbound relay', 503);
+    }
+    return this.dispatch({
+      messageId,
+      raw,
+      envelopeFrom: input.envelopeFrom,
+      allRecipients,
+      relayOnly: true,
+      acceptQueued: true,
+    });
+  }
+
+  /** Splits recipients by domain and delivers (local, direct MX, relays), queueing retries. */
+  private async dispatch(input: {
+    messageId: string;
+    raw: string;
+    envelopeFrom: string;
+    allRecipients: string[];
+    /** Rebuilds a delivery from the relay-approved fallback sender; absent means no fallback. */
+    fallback?: (item: QueuedDelivery) => QueuedDelivery;
+    /** Never try direct MX or the secondary relay; external mail goes only through the primary relay. */
+    relayOnly?: boolean;
+    /** Report success when every external delivery was queued for retry (MSA semantics). */
+    acceptQueued?: boolean;
+  }): Promise<MoxSendResult> {
+    const { messageId, raw, envelopeFrom, allRecipients, fallback, relayOnly, acceptQueued } = input;
+    const submitId = `sub_${randomUUID()}`;
 
     if (allRecipients.length === 0) {
       throw new MoxAdapterError('INVALID_RECIPIENTS', 'At least one recipient is required', 400);
@@ -1156,7 +1231,7 @@ export class SovereignMailEngine implements MoxClientPort {
     // Refuse up front when no relay can carry the message to external recipients, so
     // nobody gets a partial delivery and nothing sits in the retry queue for a day.
     const rawBytes = Buffer.byteLength(raw, 'utf8');
-    const relayCap = this.relayCapacity();
+    const relayCap = this.relayCapacity(relayOnly === true);
     const hasExternal = [...byDomain.keys()].some(
       (domain) => !(this.localDeliver && this.localDomains.has(domain.toLowerCase())),
     );
@@ -1195,8 +1270,9 @@ export class SovereignMailEngine implements MoxClientPort {
         recipients,
         rawMessage: raw,
         attempts: 1,
+        ...(relayOnly ? { primaryRelayOnly: true } : {}),
       };
-      if (await this.shouldTryDirect(item)) {
+      if (!relayOnly && (await this.shouldTryDirect(item))) {
         const direct = await this.deliverDirect(item);
         acceptedTotal += direct.accepted.length;
         permanentRejections.push(...direct.bounced);
@@ -1208,18 +1284,18 @@ export class SovereignMailEngine implements MoxClientPort {
       }
       // The relay already refused this sender once; skip the doomed first attempt. With a
       // secondary relay the user's own address may still go out there, so keep trying it.
-      if (!this.secondaryRelay && this.canUseRelayFallback(envelopeFrom) && this.isRelayRefused(envelopeFrom)) {
-        item = this.toRelayFallback(item, request);
+      if (fallback && !this.secondaryRelay && this.canUseRelayFallback(envelopeFrom) && this.isRelayRefused(envelopeFrom)) {
+        item = fallback(item);
       }
       try {
         let result: RawSmtpDeliveryResult;
         try {
           result = await this.deliverDomain(item);
         } catch (error) {
-          if (!this.canUseRelayFallback(item.envelopeFrom) || !isSenderNotAuthorized(error)) throw error;
+          if (!fallback || !this.canUseRelayFallback(item.envelopeFrom) || !isSenderNotAuthorized(error)) throw error;
           this.relayRefusedSenders.set(item.envelopeFrom.toLowerCase(), Date.now() + this.relayRefusalTtlMs);
           this.onRelaySenderRefused?.(item.envelopeFrom.toLowerCase());
-          item = this.toRelayFallback(item, request);
+          item = fallback(item);
           result = await this.deliverDomain(item);
         }
         acceptedTotal += result.accepted.length;
@@ -1253,14 +1329,16 @@ export class SovereignMailEngine implements MoxClientPort {
     }
 
     // Only tell the sender about later failures when this call reported success; a failed
-    // call already surfaced the error to them.
-    const notify = acceptedTotal > 0;
+    // call already surfaced the error to them. A submission that was queued counts as accepted.
+    const queuedOnly =
+      acceptQueued === true && acceptedTotal === 0 && retries.length > 0 && !this.closed && this.maxAttempts > 1;
+    const notify = acceptedTotal > 0 || queuedOnly;
     for (const retry of retries) this.scheduleRetry(retry, notify);
     if (notify && permanentRejections.length > 0) {
       this.emitBounce({ messageId, originalSender: envelopeFrom, rawMessage: raw }, permanentRejections, 'rejected');
     }
 
-    if (acceptedTotal === 0) {
+    if (acceptedTotal === 0 && !queuedOnly) {
       if (lastError instanceof MoxAdapterError && lastError.code === 'NO_LOCAL_MAILBOX' && byDomain.size === 1) {
         throw lastError;
       }
@@ -1458,8 +1536,10 @@ export class SovereignMailEngine implements MoxClientPort {
    * Largest message any configured relay accepts, or undefined when there is no relay or
    * one of them has no known limit (then the remote server decides).
    */
-  private relayCapacity(): number | undefined {
-    const relays = [this.relay, this.secondaryRelay].filter((relay): relay is SmtpRelayConfig => Boolean(relay));
+  private relayCapacity(primaryOnly = false): number | undefined {
+    const relays = [this.relay, primaryOnly ? undefined : this.secondaryRelay].filter(
+      (relay): relay is SmtpRelayConfig => Boolean(relay),
+    );
     if (relays.length === 0) return undefined;
     let max = 0;
     for (const relay of relays) {
@@ -1470,9 +1550,9 @@ export class SovereignMailEngine implements MoxClientPort {
   }
 
   /** Relays to try for a message, in order. Relays too small for the message are skipped. */
-  private relayOrder(rawMessage: string): SmtpRelayConfig[] {
+  private relayOrder(rawMessage: string, primaryOnly = false): SmtpRelayConfig[] {
     if (!this.relay) return [];
-    const ordered = this.secondaryRelay ? [this.relay, this.secondaryRelay] : [this.relay];
+    const ordered = this.secondaryRelay && !primaryOnly ? [this.relay, this.secondaryRelay] : [this.relay];
     const size = Buffer.byteLength(rawMessage, 'utf8');
     const fits = ordered.filter((relay) => relay.maxMessageBytes === undefined || size <= relay.maxMessageBytes);
     // When nothing fits, still try them all: the configured limits may be conservative.
@@ -1480,8 +1560,13 @@ export class SovereignMailEngine implements MoxClientPort {
   }
 
   private async deliverDomain(queueItem: QueuedDelivery): Promise<RawSmtpDeliveryResult> {
-    const relays = this.relayOrder(queueItem.rawMessage);
-    if (relays.length === 0) return this.deliverVia(queueItem, undefined);
+    const relays = this.relayOrder(queueItem.rawMessage, queueItem.primaryRelayOnly);
+    if (relays.length === 0) {
+      if (queueItem.primaryRelayOnly) {
+        throw new MoxAdapterError('SMTP_NO_RELAY', 'Submission requires a configured outbound relay', 503);
+      }
+      return this.deliverVia(queueItem, undefined);
+    }
     let senderRefusal: Error | undefined;
     let lastError: Error | undefined;
     let remaining = queueItem.recipients;
@@ -1705,12 +1790,37 @@ export interface SmtpInboundServerOptions {
    * sessions may relay to non-local domains; unauthenticated sessions still get 550.
    */
   submission?: {
-    verify: (user: string, pass: string) => Promise<boolean>;
+    /**
+     * Checks a credential. Throw an SmtpReplyError (e.g. 454 for a locked-out client) to
+     * answer with that reply instead of 535.
+     */
+    verify: (user: string, pass: string, remoteAddress?: string) => Promise<boolean>;
     /** Advertise/accept AUTH on unencrypted connections. Loopback tests only. */
     allowInsecureAuth?: boolean;
     /** Mechanisms to advertise and accept. Defaults to both PLAIN and LOGIN. */
     mechanisms?: Array<'PLAIN' | 'LOGIN'>;
+    /** Submission-only port: MAIL FROM before a successful AUTH gets 530. */
+    requireAuth?: boolean;
+    /** Envelope sender check for authenticated sessions; false answers MAIL FROM with 553. */
+    checkSender?: (address: string, user: string | undefined) => boolean | Promise<boolean>;
+    /** Most RCPT TO accepted per message; later ones get 452 4.5.3. */
+    maxRecipients?: number;
   };
+}
+
+/**
+ * Thrown from SMTP server hooks (submission.verify, onMessage) to answer with a specific
+ * reply such as "553 5.7.1 ..." or "451 4.7.1 ...". Anything else becomes a generic reply.
+ */
+export class SmtpReplyError extends Error {
+  readonly reply: string;
+
+  constructor(reply: string) {
+    const clean = reply.replace(/[\r\n]+/g, ' ').trim();
+    super(clean);
+    this.name = 'SmtpReplyError';
+    this.reply = /^[45]\d\d [^\r\n]*$/.test(clean) ? clean : '451 4.3.0 Temporary failure processing message';
+  }
 }
 
 /**
@@ -1827,8 +1937,13 @@ export class SmtpInboundServer {
     const finishAuth = async (user: string, pass: string): Promise<void> => {
       let ok = false;
       try {
-        ok = (await this.options.submission?.verify(user, pass)) === true;
+        ok = (await this.options.submission?.verify(user, pass, rawSocket.remoteAddress)) === true;
       } catch (error) {
+        if (error instanceof SmtpReplyError) {
+          authenticatedUser = undefined;
+          write(error.reply);
+          return;
+        }
         this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'submission.verify');
       }
       if (ok) {
@@ -1894,8 +2009,12 @@ export class SmtpInboundServer {
             });
             write('250 2.0.0 Message accepted for delivery');
           } catch (error) {
-            this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'onMessage');
-            write('451 4.3.0 Temporary failure processing message');
+            if (error instanceof SmtpReplyError) {
+              write(error.reply);
+            } else {
+              this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'onMessage');
+              write('451 4.3.0 Temporary failure processing message');
+            }
           }
           recipients.length = 0;
           envelopeFrom = '';
@@ -2022,8 +2141,26 @@ export class SmtpInboundServer {
           write('530 5.7.0 Must issue STARTTLS first');
           return;
         }
+        const submission = this.options.submission;
+        if (submission?.requireAuth && !authenticatedUser) {
+          write('530 5.7.0 Authentication required');
+          return;
+        }
         const match = /<([^>]*)>/.exec(line);
-        envelopeFrom = (match?.[1] ?? '').trim();
+        const sender = (match?.[1] ?? '').trim();
+        if (submission?.checkSender) {
+          let allowed = false;
+          try {
+            allowed = (await submission.checkSender(sender, authenticatedUser)) === true;
+          } catch (error) {
+            this.options.onError?.(error instanceof Error ? error : new Error(String(error)), 'submission.checkSender');
+          }
+          if (!allowed) {
+            write('553 5.7.1 Sender address not allowed for this account');
+            return;
+          }
+        }
+        envelopeFrom = sender;
         state = 'mail';
         write('250 2.1.0 Sender accepted');
         return;
@@ -2038,6 +2175,11 @@ export class SmtpInboundServer {
         const recipient = (match?.[1] ?? '').trim();
         if (!recipient) {
           write('501 5.1.3 Bad recipient address');
+          return;
+        }
+        const maxRecipients = this.options.submission?.maxRecipients;
+        if (maxRecipients !== undefined && recipients.length >= maxRecipients) {
+          write('452 4.5.3 Too many recipients');
           return;
         }
         const local = isLocal(recipient);
