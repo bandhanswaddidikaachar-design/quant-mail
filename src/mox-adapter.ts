@@ -1,4 +1,4 @@
-import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { resolveMx, resolveTxt } from 'node:dns/promises';
 import { MAX_TOTAL_ATTACHMENT_BYTES } from './attachment-limits.js';
 
@@ -634,7 +634,8 @@ export function verifyMoxWebhookSignature(
   options: WebhookSignatureOptions = {},
 ): WebhookSignatureVerificationResult {
   const secretBuf = Buffer.isBuffer(secret) ? secret : Buffer.from(secret, 'utf8');
-  if (secretBuf.length === 0) {
+  // A whitespace-only key is a misconfiguration (e.g. `MOX_WEBHOOK_SECRET="   "`), not a key.
+  if (secretBuf.toString('utf8').trim().length === 0) {
     return { valid: false, algorithm: 'hmac-sha256', reason: 'EMPTY_SECRET' };
   }
 
@@ -676,7 +677,7 @@ export function verifyMoxWebhookSignature(
 }
 
 export interface MoxWebhookRequestVerifierOptions {
-  /** Shared HMAC secret. Empty or missing makes every request fail closed. */
+  /** Shared HMAC secret. Empty, whitespace-only or missing makes every request fail closed. */
   secret: string | Buffer | undefined;
   /** Allowed clock skew for `x-mox-timestamp`, in seconds (default 300). */
   maxSkewSeconds?: number;
@@ -713,7 +714,8 @@ export function createMoxWebhookRequestVerifier(options: MoxWebhookRequestVerifi
   const now = options.now ?? Date.now;
   const seen = new Map<string, number>();
   const secret = options.secret;
-  const secretLength = secret === undefined ? 0 : Buffer.isBuffer(secret) ? secret.length : secret.length;
+  const secretConfigured =
+    secret !== undefined && (Buffer.isBuffer(secret) ? secret.toString('utf8') : secret).trim().length > 0;
 
   const firstHeader = (value: string | string[] | undefined): string | undefined =>
     Array.isArray(value) ? value[0] : value;
@@ -726,7 +728,7 @@ export function createMoxWebhookRequestVerifier(options: MoxWebhookRequestVerifi
 
   return {
     verify(rawBody, headers) {
-      if (secret === undefined || secretLength === 0) {
+      if (secret === undefined || !secretConfigured) {
         return { valid: false, reason: 'WEBHOOK_SECRET_NOT_CONFIGURED' };
       }
       const signature = firstHeader(headers['x-mox-signature'])?.trim();
@@ -1167,10 +1169,12 @@ export function applyMoxOutgoingWebhookSuppressions(
   return written;
 }
 
+// Hash both sides to fixed 32-byte digests first, so neither an early length check nor
+// timingSafeEqual's own length requirement reveals the expected value's length.
 function timingSafeTextEqual(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided, 'utf8');
-  const b = Buffer.from(expected, 'utf8');
-  return a.length === b.length && timingSafeEqual(a, b);
+  const a = createHash('sha256').update(provided, 'utf8').digest();
+  const b = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(a, b);
 }
 
 /**
@@ -1187,10 +1191,11 @@ export function verifyMoxWebhookGatewayAuth(
     return { valid: false, scheme: 'none', reason: 'MISSING_AUTHORIZATION' };
   }
 
-  if (options.bearerToken !== undefined && options.bearerToken !== '') {
+  const bearerToken = options.bearerToken?.trim() ?? '';
+  if (bearerToken !== '') {
     const match = /^Bearer\s+(.+)$/i.exec(header);
     if (match?.[1]) {
-      return timingSafeTextEqual(match[1].trim(), options.bearerToken)
+      return timingSafeTextEqual(match[1].trim(), bearerToken)
         ? { valid: true, scheme: 'bearer' }
         : { valid: false, scheme: 'bearer', reason: 'BEARER_TOKEN_MISMATCH' };
     }
@@ -1211,10 +1216,10 @@ export function verifyMoxWebhookGatewayAuth(
       }
       const username = decoded.slice(0, separator);
       const password = decoded.slice(separator + 1);
-      const valid =
-        timingSafeTextEqual(username, options.basicAuth.username) &&
-        timingSafeTextEqual(password, options.basicAuth.password);
-      return valid
+      // Compare both fields every time so a username match is not visible in the timing.
+      const usernameOk = timingSafeTextEqual(username, options.basicAuth.username);
+      const passwordOk = timingSafeTextEqual(password, options.basicAuth.password);
+      return usernameOk && passwordOk
         ? { valid: true, scheme: 'basic' }
         : { valid: false, scheme: 'basic', reason: 'BASIC_CREDENTIALS_MISMATCH' };
     }

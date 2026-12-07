@@ -230,6 +230,11 @@ export interface QuantMailServerDeps {
   inbox?: SmartInboxEngine;
   approvalGrants?: ApprovalGrantStore;
   moxWebhookSecret?: string;
+  /**
+   * Static bearer token Mox sends in its webhook `Authorization` header. Kept separate from
+   * `moxWebhookSecret` (the HMAC key) so a leaked bearer cannot sign `/v1/mail/ingest`.
+   */
+  moxWebhookBearerToken?: string;
   masterKey?: Buffer | string;
   developerApi?: DeveloperApiEngine;
   sqliteStore?: SqliteMailStore;
@@ -1552,20 +1557,32 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     return undefined;
   };
   const approvalGrants = deps.approvalGrants ?? new ApprovalGrantStore();
-  const moxWebhookSecret = deps.moxWebhookSecret ?? process.env['MOX_WEBHOOK_SECRET'];
+  // Trim where read: a trailing newline from an env file must not change the key, and a
+  // whitespace-only value counts as not configured (fail closed).
+  const moxWebhookSecret = (deps.moxWebhookSecret ?? process.env['MOX_WEBHOOK_SECRET'])?.trim() || undefined;
+  const moxWebhookBearerToken =
+    (deps.moxWebhookBearerToken ?? process.env['MOX_WEBHOOK_BEARER_TOKEN'])?.trim() || undefined;
   // One verifier (and replay cache) for every signed webhook route, so a captured
   // signature cannot be replayed against the same or a different route.
   const moxWebhookVerifier = createMoxWebhookRequestVerifier({ secret: moxWebhookSecret });
   // Mox itself does not sign webhooks: its IncomingWebhook/OutgoingWebhook config only adds a
   // static Authorization header. So the Mox webhook routes accept either the HMAC signature
-  // (x-mox-signature + x-mox-timestamp, replay-checked) or `Authorization: Bearer <MOX_WEBHOOK_SECRET>`.
+  // (x-mox-signature + x-mox-timestamp, keyed with MOX_WEBHOOK_SECRET, replay-checked) or
+  // `Authorization: Bearer <MOX_WEBHOOK_BEARER_TOKEN>`. The bearer token is never an HMAC key.
   // A request that carries a signature is always held to the HMAC check.
   const verifyMoxWebhookRequest = (rawBuf: Buffer, req: IncomingMessage): MoxWebhookRequestVerification => {
-    if (!moxWebhookSecret) return { valid: false, reason: 'WEBHOOK_SECRET_NOT_CONFIGURED' };
+    if (!moxWebhookSecret && !moxWebhookBearerToken) return { valid: false, reason: 'WEBHOOK_SECRET_NOT_CONFIGURED' };
     const authorization = req.headers['authorization'];
     if (req.headers['x-mox-signature'] === undefined && authorization) {
-      const gateway = verifyMoxWebhookGatewayAuth(authorization, { bearerToken: moxWebhookSecret });
+      // Only the HMAC secret is configured here, so the bearer path is disabled.
+      if (!moxWebhookBearerToken) return { valid: false, reason: 'NO_GATEWAY_AUTH_CONFIGURED' };
+      const gateway = verifyMoxWebhookGatewayAuth(authorization, { bearerToken: moxWebhookBearerToken });
       return gateway.valid ? { valid: true } : { valid: false, reason: gateway.reason };
+    }
+    // Bearer-only deployments: an unsigned request with no Authorization header is missing
+    // credentials, not a server misconfiguration.
+    if (!moxWebhookSecret && req.headers['x-mox-signature'] === undefined) {
+      return { valid: false, reason: 'MISSING_AUTHORIZATION' };
     }
     return moxWebhookVerifier.verify(rawBuf, req.headers);
   };
@@ -1584,7 +1601,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         code: 'INVALID_WEBHOOK_SIGNATURE',
         reason,
         message:
-          'Webhook verification failed (send x-mox-signature with x-mox-timestamp, or Authorization: Bearer <webhook secret>)',
+          'Webhook verification failed (send x-mox-signature with x-mox-timestamp, or Authorization: Bearer <webhook bearer token>)',
       },
     });
   };
@@ -4696,6 +4713,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const host = process.env['HOST'] ?? '127.0.0.1';
   const instance = createQuantMailServer({
     moxWebhookSecret: process.env['MOX_WEBHOOK_SECRET'],
+    moxWebhookBearerToken: process.env['MOX_WEBHOOK_BEARER_TOKEN'],
     masterKey: process.env['QUANT_MAIL_VAULT_KEY'],
     authSecret: process.env['QUANTMAIL_AUTH_SECRET'],
     dbPath: process.env['QUANTMAIL_DB_PATH'],
