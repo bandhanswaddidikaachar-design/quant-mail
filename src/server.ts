@@ -90,6 +90,7 @@ import { createPeopleRoutes } from './people-routes.js';
 import { createFilesRoutes } from './files-routes.js';
 import { createMailRulesRoutes } from './mail-rules.js';
 import { createSearchRoutes } from './search-routes.js';
+import { IdempotencyError, IdempotencyStore, hashIdempotentRequest, normalizeIdempotencyKey } from './idempotency.js';
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -527,6 +528,8 @@ interface SendEmailHttpBody {
   attachments?: MailAttachmentInput[];
   approvalGrantId?: string;
   importance?: unknown;
+  /** Same as the Idempotency-Key header; the header wins when both are sent. */
+  idempotencyKey?: string;
 }
 
 interface CreateDraftHttpBody {
@@ -1586,6 +1589,105 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       return { valid: false, reason: 'MISSING_AUTHORIZATION' };
     }
     return moxWebhookVerifier.verify(rawBuf, req.headers);
+  };
+  // Replay protection for the bearer path. A static bearer token has no per-request nonce, so a
+  // captured request could be re-sent forever. Mox sends no delivery id header we can rely on, so
+  // the replay key is derived from the payload (see bearerReplayKey). Each key is remembered for
+  // 24 h, capped at 10 000 entries (oldest evicted first; eviction can reopen a replay window for
+  // the evicted key). This only stops identical re-delivery: a token holder can still send new
+  // content, which is why the token must stay secret.
+  const BEARER_REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
+  const BEARER_REPLAY_MAX_ENTRIES = 10_000;
+  const bearerReplaySeen = new Map<string, number>();
+  const bearerReplayKey = (route: string, rawBuf: Buffer): string => {
+    const bodyHash = createHash('sha256').update(rawBuf).digest('hex');
+    if (route === 'inbound') {
+      // Inbound mail: the same Message-ID for the same owner is the same delivery.
+      try {
+        const parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
+        const ownerId = typeof parsed['ownerId'] === 'string' ? parsed['ownerId'].trim() : '';
+        let messageId = typeof parsed['messageId'] === 'string' ? extractMessageIds(parsed['messageId'])[0] : undefined;
+        if (!messageId && typeof parsed['rawEmail'] === 'string') {
+          const header = /^message-id:[ \t]*(.*(?:\r?\n[ \t].*)*)/im.exec(parsed['rawEmail'].split(/\r?\n\r?\n/)[0] ?? '');
+          messageId = header?.[1] ? extractMessageIds(header[1])[0] : undefined;
+        }
+        if (ownerId && messageId) return JSON.stringify(['inbound', ownerId, messageId.toLowerCase()]);
+      } catch {
+        // Not JSON: fall through to the body hash; the route rejects the body later anyway.
+      }
+    }
+    // Outgoing delivery events (and inbound bodies without a Message-ID): Mox re-sends the stored
+    // payload byte for byte, while distinct events (e.g. repeated "delayed" attempts) differ in
+    // WebhookQueued/Error, so the whole-body hash never merges two real events.
+    return JSON.stringify([route, bodyHash]);
+  };
+  /** Claims a bearer delivery. Returns a release function, or null when it is a replay. */
+  const claimBearerDelivery = (route: string, rawBuf: Buffer): (() => void) | null => {
+    const nowMs = Date.now();
+    const key = bearerReplayKey(route, rawBuf);
+    const expiresAt = bearerReplaySeen.get(key);
+    if (expiresAt !== undefined && expiresAt > nowMs) return null;
+    bearerReplaySeen.delete(key);
+    if (bearerReplaySeen.size >= BEARER_REPLAY_MAX_ENTRIES) {
+      for (const [k, exp] of bearerReplaySeen) {
+        if (exp <= nowMs) bearerReplaySeen.delete(k);
+      }
+      while (bearerReplaySeen.size >= BEARER_REPLAY_MAX_ENTRIES) {
+        const oldest = bearerReplaySeen.keys().next().value;
+        if (oldest === undefined) break;
+        bearerReplaySeen.delete(oldest);
+      }
+    }
+    bearerReplaySeen.set(key, nowMs + BEARER_REPLAY_TTL_MS);
+    // A delivery that fails to process is forgotten so Mox can retry it.
+    return () => {
+      bearerReplaySeen.delete(key);
+    };
+  };
+  /** Verifies a Mox webhook and, on the bearer path, claims it against replay. */
+  const verifyAndClaimMoxWebhook = (
+    route: string,
+    rawBuf: Buffer,
+    req: IncomingMessage,
+  ): { valid: true; release: () => void } | { valid: false; reason: string | undefined } => {
+    const verification = verifyMoxWebhookRequest(rawBuf, req);
+    if (!verification.valid) return { valid: false, reason: verification.reason };
+    // Signed requests are already replay-checked by moxWebhookVerifier.
+    if (req.headers['x-mox-signature'] !== undefined) return { valid: true, release: () => {} };
+    const release = claimBearerDelivery(route, rawBuf);
+    if (!release) return { valid: false, reason: 'REPLAYED_DELIVERY' };
+    return { valid: true, release };
+  };
+  const idempotency = new IdempotencyStore({ db: sqliteStore?.db });
+  /**
+   * Runs a send under an optional Idempotency-Key. A matching retry gets the stored response
+   * (with `Idempotent-Replayed: true`) and does not send again. Errors store nothing.
+   */
+  const runIdempotentSend = async (
+    res: ServerResponse,
+    params: { ownerId: string; route: string; key: string | undefined; body: unknown },
+    send: () => Promise<{ statusCode: number; body: unknown }>,
+  ): Promise<void> => {
+    if (!params.key) {
+      const result = await send();
+      sendJson(res, result.statusCode, result.body);
+      return;
+    }
+    const claim = idempotency.begin(params.ownerId, params.route, params.key, hashIdempotentRequest(params.body));
+    if (claim.kind === 'replay') {
+      sendJson(res, claim.response.statusCode, claim.response.body, { 'idempotent-replayed': 'true' });
+      return;
+    }
+    let result: { statusCode: number; body: unknown };
+    try {
+      result = await send();
+    } catch (error) {
+      claim.release();
+      throw error;
+    }
+    if (result.statusCode >= 200 && result.statusCode < 300) claim.complete(result);
+    else claim.release();
+    sendJson(res, result.statusCode, result.body);
   };
   const rejectWebhook = (res: ServerResponse, reason: string | undefined): void => {
     if (reason === 'WEBHOOK_SECRET_NOT_CONFIGURED') {
@@ -3382,15 +3484,22 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/webhooks/mox (strict HMAC-SHA256 verified inbound Mox webhook)
       if (method === 'POST' && pathname === '/v1/webhooks/mox') {
         const rawBuf = await readRawBody(req);
-        const verification = verifyMoxWebhookRequest(rawBuf, req);
+        const verification = verifyAndClaimMoxWebhook('inbound', rawBuf, req);
         if (!verification.valid) {
           rejectWebhook(res, verification.reason);
           return;
         }
 
-        const body = parseOwnedBody<IngestEmailInput>(rawBuf);
-        const ingested = inbox.ingestEmail(body);
-        sendJson(res, 201, ingested);
+        let ingested;
+        try {
+          const body = parseOwnedBody<IngestEmailInput>(rawBuf);
+          ingested = inbox.ingestEmail(body);
+        } catch (error) {
+          verification.release();
+          throw error;
+        }
+        // 200 for a Message-ID this owner already has (nothing new stored), 201 for new mail.
+        sendJson(res, ingested.duplicate ? 200 : 201, ingested);
         return;
       }
 
@@ -3399,29 +3508,36 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const rawBuf = await readRawBody(req);
         // Always verified: this route writes suppressions and dispatches customer webhooks
         // for whichever owner the query names, so an unverified request must never reach it.
-        const verification = verifyMoxWebhookRequest(rawBuf, req);
+        const verification = verifyAndClaimMoxWebhook('outgoing', rawBuf, req);
         if (!verification.valid) {
           rejectWebhook(res, verification.reason);
           return;
         }
 
-        const parsed = parseMoxOutgoingWebhook(rawBuf);
-        const ownerId = parsedUrl.searchParams.get('ownerId') || parsed.Extra['ownerId'] || 'system';
+        let parsed;
+        let ownerId: string;
+        try {
+          parsed = parseMoxOutgoingWebhook(rawBuf);
+          ownerId = parsedUrl.searchParams.get('ownerId') || parsed.Extra['ownerId'] || 'system';
 
-        if (parsed.shouldSuppress && parsed.suppressionEntries.length > 0) {
-          for (const entry of parsed.suppressionEntries) {
-            developerApi.addSuppression(ownerId, entry.email, 'HARD_BOUNCE', entry.reason);
+          if (parsed.shouldSuppress && parsed.suppressionEntries.length > 0) {
+            for (const entry of parsed.suppressionEntries) {
+              developerApi.addSuppression(ownerId, entry.email, 'HARD_BOUNCE', entry.reason);
+            }
           }
-        }
 
-        const eventName = parsed.delivered ? 'email.delivered' : parsed.failed ? 'email.bounced' : 'email.sent';
-        await developerApi.dispatchWebhookEvent(ownerId, eventName, {
-          messageId: parsed.messageId,
-          queueMsgId: parsed.queueMsgId,
-          event: parsed.event,
-          error: parsed.error,
-          smtpCode: parsed.smtpCode,
-        });
+          const eventName = parsed.delivered ? 'email.delivered' : parsed.failed ? 'email.bounced' : 'email.sent';
+          await developerApi.dispatchWebhookEvent(ownerId, eventName, {
+            messageId: parsed.messageId,
+            queueMsgId: parsed.queueMsgId,
+            event: parsed.event,
+            error: parsed.error,
+            smtpCode: parsed.smtpCode,
+          });
+        } catch (error) {
+          verification.release();
+          throw error;
+        }
 
         sendJson(res, 200, { ok: true, event: parsed.event, suppressedCount: parsed.suppressionEntries.length });
         return;
@@ -3981,20 +4097,29 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!Array.isArray(body.to) || body.to.length === 0) {
           throw new QuantMailServerError('INVALID_RECIPIENTS', 'At least one "to" recipient is required', 400);
         }
+        // Captured here: the Array.isArray narrowing of body.to does not carry into the closure below.
+        const recipients: string[] = body.to;
 
+        // Idempotency-Key: a matching retry replays the stored response before any other step
+        // (it only returns this owner's own earlier result and sends nothing). Non-2xx results
+        // and thrown errors are not stored, so a failed send can be retried with the same key.
+        const idempotencyKey = normalizeIdempotencyKey(req.headers['idempotency-key'], body.idempotencyKey);
+        await runIdempotentSend(res, { ownerId, route: 'POST /v1/mail/send', key: idempotencyKey, body }, async () => {
         // Gate POST /v1/mail/send: Fail closed 403 APPROVAL_REQUIRED if x-quant-mcp-caller: true or requireApprovalGrant is enabled
         const isMcpCaller = req.headers['x-quant-mcp-caller'] === 'true' || deps.requireApprovalGrant === true;
         if (isMcpCaller || body.approvalGrantId !== undefined) {
           const check = approvalGrants.verifyGrant(body.approvalGrantId, 'mail_send', ownerId);
           if (!check.valid) {
-            sendJson(res, 403, {
-              error: {
-                code: 'APPROVAL_REQUIRED',
-                reason: check.reason,
-                message: `Destructive mail send failed closed (${check.reason}): a verified approvalGrantId is required.`,
+            return {
+              statusCode: 403,
+              body: {
+                error: {
+                  code: 'APPROVAL_REQUIRED',
+                  reason: check.reason,
+                  message: `Destructive mail send failed closed (${check.reason}): a verified approvalGrantId is required.`,
+                },
               },
-            });
-            return;
+            };
           }
         }
 
@@ -4021,7 +4146,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           ownerId,
           accountId: identity.accountId,
           from: identity.from,
-          to: body.to,
+          to: recipients,
           cc: body.cc,
           bcc: body.bcc,
           subject: body.subject ?? '',
@@ -4055,8 +4180,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             });
           }, delay * 1000 + 250);
           dispatchTimer.unref();
-          sendJson(res, 202, pending);
-          return;
+          return { statusCode: 202, body: pending };
         }
 
         const result = await inbox.queueOrSendEmail({ ...sendInput, scheduledAt: body.scheduledAt }, moxClient);
@@ -4065,7 +4189,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           approvalGrants.consumeGrant(body.approvalGrantId);
         }
 
-        sendJson(res, result.status === 'SCHEDULED' ? 202 : 201, result);
+        return { statusCode: result.status === 'SCHEDULED' ? 202 : 201, body: result };
+        });
         return;
       }
 
@@ -4243,12 +4368,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           );
         }
 
-        const result = await developerApi.sendTransactionalEmail(body, moxClient, {
-          ownerId,
-          apiKey: authenticatedApiKey,
-        });
-
-        sendJson(res, 201, result);
+        const idempotencyKey = normalizeIdempotencyKey(req.headers['idempotency-key'], body.idempotencyKey);
+        await runIdempotentSend(res, { ownerId, route: 'POST /v1/emails', key: idempotencyKey, body }, async () => ({
+          statusCode: 201,
+          body: await developerApi.sendTransactionalEmail(body, moxClient, {
+            ownerId,
+            apiKey: authenticatedApiKey,
+          }),
+        }));
         return;
       }
 
@@ -4270,12 +4397,19 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           );
         }
 
-        const results = await developerApi.sendBatchEmails(emailList, moxClient, {
-          ownerId,
-          apiKey: authenticatedApiKey,
-        });
-
-        sendJson(res, 201, { data: results });
+        // The batch body may be a bare array, so the key comes from the Idempotency-Key header
+        // (or `idempotencyKey` when the object form { emails, idempotencyKey } is used).
+        const batchBodyKey = !Array.isArray(body) ? (body as { idempotencyKey?: unknown }).idempotencyKey : undefined;
+        const idempotencyKey = normalizeIdempotencyKey(req.headers['idempotency-key'], batchBodyKey);
+        await runIdempotentSend(res, { ownerId, route: 'POST /v1/emails/batch', key: idempotencyKey, body }, async () => ({
+          statusCode: 201,
+          body: {
+            data: await developerApi.sendBatchEmails(emailList, moxClient, {
+              ownerId,
+              apiKey: authenticatedApiKey,
+            }),
+          },
+        }));
         return;
       }
 
@@ -4568,7 +4702,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         error instanceof InvalidAttachmentError ||
         error instanceof DeveloperApiError ||
         error instanceof TemplateError ||
-        error instanceof SqliteStoreError
+        error instanceof SqliteStoreError ||
+        error instanceof IdempotencyError
       ) {
         sendJson(res, (error as any).statusCode ?? 400, {
           error: {

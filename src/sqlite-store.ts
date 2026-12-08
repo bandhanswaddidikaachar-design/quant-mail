@@ -615,6 +615,20 @@ CREATE TABLE IF NOT EXISTS unsubscribes (
   created_at TEXT NOT NULL,
   PRIMARY KEY (owner_id, email)
 );
+
+-- Idempotency-Key results for send routes (see src/idempotency.ts). Rows expire after 24 h.
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  scope_key TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  route TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  status_code INTEGER NOT NULL,
+  response_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires ON idempotency_keys(expires_at);
 `;
 
 const FTS_SQL = `

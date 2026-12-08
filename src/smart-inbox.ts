@@ -544,6 +544,11 @@ export interface IngestEmailResult {
   phishing: PhishingScanReport;
   /** True when the ingest policy blocked the sender and the mail was routed to SPAM. */
   blockedBySender?: boolean;
+  /**
+   * True when this owner already had a message with the same RFC 5322 Message-ID in the same
+   * direction (sent vs received). Nothing was stored; `message`/`thread` are the existing copy.
+   */
+  duplicate?: boolean;
 }
 
 export interface ThreadQueryFilters {
@@ -1178,10 +1183,13 @@ export class SmartInboxEngine {
     let autoSubmitted = input.autoSubmitted;
     let parsedAttachments: MailAttachment[] | undefined;
     let forwardedByRule = false;
+    // Only a Message-ID the sender supplied can identify a duplicate; a generated one never repeats.
+    let messageIdFromSource = false;
 
     if (input.rawEmail) {
       const parsed = parseRawEmail(input.rawEmail);
       forwardedByRule = (parsed.headers['x-quantmail-forwarded']?.length ?? 0) > 0;
+      messageIdFromSource = extractMessageIds((parsed.headers['message-id'] ?? []).join(' ')).length > 0;
       if (parsed.attachments.length > 0) {
         parsedAttachments = parsed.attachments.map((att) => ({
           id: `att_${randomUUID()}`,
@@ -1217,6 +1225,7 @@ export class SmartInboxEngine {
       body = input.body ?? '';
       htmlBody = input.htmlBody;
       const extractedMid = extractMessageIds(input.messageId)[0];
+      messageIdFromSource = extractedMid !== undefined;
       messageId = extractedMid ?? `<msg-${randomUUID()}@quantmail.in>`;
       inReplyTo = input.inReplyTo ? (extractMessageIds(input.inReplyTo)[0] ?? null) : null;
       references = input.references ? extractMessageIds(input.references.join(' ')) : [];
@@ -1232,6 +1241,22 @@ export class SmartInboxEngine {
 
     const explicitFolder: MailFolder | undefined =
       input.folder && isValidMailFolder(input.folder) ? input.folder : undefined;
+
+    // Inbound dedupe: a webhook retry, an IMAP re-sync, or the same mail arriving over two paths
+    // carries the same Message-ID. Keep one copy per owner and direction, so a message the owner
+    // sent to themself still gets both its SENT and its INBOX copy. Drafts are never deduped.
+    if (messageIdFromSource && explicitFolder !== 'DRAFTS') {
+      const existing = this.findMessageByRfcId(ownerId, accountId, messageId, explicitFolder === 'SENT');
+      if (existing) {
+        return {
+          message: { ...existing.message },
+          thread: this.cloneThread(existing.thread),
+          classification: existing.message.classification,
+          phishing: existing.message.phishing,
+          duplicate: true,
+        };
+      }
+    }
     // Explicit attachments from the caller win; otherwise use what the raw MIME carried.
     const attachments = normalizeAttachments(input.attachments) ?? parsedAttachments;
     const importance: MailImportance | undefined =
@@ -2270,6 +2295,32 @@ export class SmartInboxEngine {
       thread: ingested.thread,
       delivery,
     };
+  }
+
+  /**
+   * Finds this owner's stored message with the given RFC 5322 Message-ID in one direction
+   * (sent = SENT folder, received = any other folder). A permanently deleted thread is gone from
+   * `threads`, so a stale index entry never blocks a re-delivery of mail the owner deleted.
+   */
+  private findMessageByRfcId(
+    ownerId: string,
+    accountId: string,
+    messageId: string,
+    sent: boolean,
+  ): { message: StoredMailMessage; thread: MailThreadSummary } | undefined {
+    const threadId = this.ownerMessageIdToThreadId.get(ownerId)?.get(messageId);
+    if (!threadId) return undefined;
+    const thread = this.threads.get(threadId);
+    if (!thread || thread.ownerId !== ownerId) return undefined;
+    // The index also maps In-Reply-To/References ids, so confirm an actual stored copy.
+    const message = thread.messages.find(
+      (m) =>
+        m.messageId === messageId &&
+        m.accountId === accountId &&
+        m.folder !== 'DRAFTS' &&
+        (m.folder === 'SENT') === sent,
+    );
+    return message ? { message, thread } : undefined;
   }
 
   private resolveOrCreateThreadId(params: {

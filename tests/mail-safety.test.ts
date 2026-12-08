@@ -1,0 +1,407 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  createQuantMailServer,
+  InMemoryMoxClient,
+  signMoxWebhookPayload,
+  SmartInboxEngine,
+  type QuantMailServerInstance,
+} from '../src/index.js';
+import {
+  hashIdempotentRequest,
+  IdempotencyError,
+  IdempotencyStore,
+  normalizeIdempotencyKey,
+} from '../src/idempotency.js';
+
+const BEARER = 'mail-safety-mox-bearer-token-2026';
+const SECRET = 'mail-safety-webhook-secret-2026';
+const ENV_KEYS = ['MOX_WEBHOOK_SECRET', 'MOX_WEBHOOK_BEARER_TOKEN', 'QUANTMAIL_AUTH_SECRET'] as const;
+const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
+const apps: QuantMailServerInstance[] = [];
+
+beforeEach(() => {
+  for (const key of ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) savedEnv[key] = value;
+    delete process.env[key];
+  }
+});
+
+afterEach(async () => {
+  while (apps.length > 0) await apps.pop()?.close();
+  for (const key of ENV_KEYS) {
+    const value = savedEnv[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+    delete savedEnv[key];
+  }
+});
+
+async function boot() {
+  const moxClient = new InMemoryMoxClient();
+  const app = createQuantMailServer({ moxClient, moxWebhookSecret: SECRET, moxWebhookBearerToken: BEARER });
+  apps.push(app);
+  const { url } = await app.listen(0, '127.0.0.1');
+  return { app, url, moxClient };
+}
+
+const json = { 'content-type': 'application/json' };
+const bearer = { ...json, authorization: `Bearer ${BEARER}` };
+const errorOf = async (res: Response) => ((await res.json()) as { error: { code: string; reason?: string } }).error;
+
+// ---------------------------------------------------------------------------
+// Fix 1: Idempotency-Key on send
+// ---------------------------------------------------------------------------
+
+describe('Idempotency-Key on send routes', () => {
+  const sendBody = {
+    ownerId: 'usr_idem',
+    from: 'idem@quantmail.in',
+    to: ['friend@example.com'],
+    subject: 'Only once',
+    body: 'hello',
+  };
+
+  it('sends once and replays the stored response for a retry with the same key', async () => {
+    const { url, moxClient } = await boot();
+    const post = () =>
+      fetch(`${url}/v1/mail/send`, {
+        method: 'POST',
+        headers: { ...json, 'idempotency-key': 'retry-key-1' },
+        body: JSON.stringify(sendBody),
+      });
+    const first = await post();
+    expect(first.status).toBe(201);
+    expect(first.headers.get('idempotent-replayed')).toBeNull();
+    const firstJson = await first.json();
+
+    const retry = await post();
+    expect(retry.status).toBe(201);
+    expect(retry.headers.get('idempotent-replayed')).toBe('true');
+    expect(await retry.json()).toEqual(firstJson);
+    expect(moxClient.deliveries).toHaveLength(1);
+  });
+
+  it('accepts the key in the body and ignores it when hashing', async () => {
+    const { url, moxClient } = await boot();
+    const post = (extra: Record<string, unknown>, headers: Record<string, string> = {}) =>
+      fetch(`${url}/v1/mail/send`, {
+        method: 'POST',
+        headers: { ...json, ...headers },
+        body: JSON.stringify({ ...sendBody, ...extra }),
+      });
+    expect((await post({ idempotencyKey: 'body-key' })).status).toBe(201);
+    // Same request sent with the header instead: same key, same hash after dropping the field.
+    const viaHeader = await post({}, { 'idempotency-key': 'body-key' });
+    expect(viaHeader.status).toBe(201);
+    expect(viaHeader.headers.get('idempotent-replayed')).toBe('true');
+    expect(moxClient.deliveries).toHaveLength(1);
+  });
+
+  it('refuses the same key with a different body (409) and sends nothing more', async () => {
+    const { url, moxClient } = await boot();
+    const post = (subject: string) =>
+      fetch(`${url}/v1/mail/send`, {
+        method: 'POST',
+        headers: { ...json, 'idempotency-key': 'mismatch-key' },
+        body: JSON.stringify({ ...sendBody, subject }),
+      });
+    expect((await post('first')).status).toBe(201);
+    const second = await post('different');
+    expect(second.status).toBe(409);
+    expect((await errorOf(second)).code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect(moxClient.deliveries).toHaveLength(1);
+  });
+
+  it('scopes keys per owner and does not store failed sends', async () => {
+    const { url, moxClient } = await boot();
+    const post = (body: Record<string, unknown>) =>
+      fetch(`${url}/v1/mail/send`, {
+        method: 'POST',
+        headers: { ...json, 'idempotency-key': 'shared-key' },
+        body: JSON.stringify(body),
+      });
+    // A 400 is not stored: the same key then works for the corrected request.
+    const bad = await post({ ...sendBody, to: [] });
+    expect(bad.status).toBe(400);
+    expect((await post(sendBody)).status).toBe(201);
+    // Another owner using the same key string gets its own send.
+    const other = await post({ ...sendBody, ownerId: 'usr_other', from: 'other@quantmail.in' });
+    expect(other.status).toBe(201);
+    expect(other.headers.get('idempotent-replayed')).toBeNull();
+    expect(moxClient.deliveries).toHaveLength(2);
+  });
+
+  it('does not store the 403 approval response, so a retry with a grant can still send', async () => {
+    const { url, moxClient } = await boot();
+    const res = await fetch(`${url}/v1/mail/send`, {
+      method: 'POST',
+      headers: { ...json, 'idempotency-key': 'approval-key', 'x-quant-mcp-caller': 'true' },
+      body: JSON.stringify(sendBody),
+    });
+    expect(res.status).toBe(403);
+    const again = await fetch(`${url}/v1/mail/send`, {
+      method: 'POST',
+      headers: { ...json, 'idempotency-key': 'approval-key', 'x-quant-mcp-caller': 'true' },
+      body: JSON.stringify(sendBody),
+    });
+    expect(again.status).toBe(403);
+    expect(again.headers.get('idempotent-replayed')).toBeNull();
+    expect(moxClient.deliveries).toHaveLength(0);
+  });
+
+  it('rejects a malformed key with 400', async () => {
+    const { url } = await boot();
+    const res = await fetch(`${url}/v1/mail/send`, {
+      method: 'POST',
+      headers: json,
+      body: JSON.stringify({ ...sendBody, idempotencyKey: 'has space' }),
+    });
+    expect(res.status).toBe(400);
+    expect((await errorOf(res)).code).toBe('INVALID_IDEMPOTENCY_KEY');
+  });
+
+  it('dedupes POST /v1/emails and /v1/emails/batch retries', async () => {
+    const { app, url, moxClient } = await boot();
+    const apiKey = app.developerApi.createApiKey('usr_dev', { name: 'idem' }).token;
+    const auth = { ...json, authorization: `Bearer ${apiKey}`, 'idempotency-key': 'dev-key' };
+    const email = { from: 'founder@quantmail.in', to: ['user@example.com'], subject: 'Hi', html: '<p>x</p>' };
+
+    const single = () => fetch(`${url}/v1/emails`, { method: 'POST', headers: auth, body: JSON.stringify(email) });
+    const a = await single();
+    expect(a.status).toBe(201);
+    const b = await single();
+    expect(b.status).toBe(201);
+    expect(b.headers.get('idempotent-replayed')).toBe('true');
+    expect(await b.json()).toEqual(await a.json());
+
+    // Same key string on another route is a separate scope.
+    const batch = () =>
+      fetch(`${url}/v1/emails/batch`, { method: 'POST', headers: auth, body: JSON.stringify([email, email]) });
+    expect((await batch()).status).toBe(201);
+    const batchRetry = await batch();
+    expect(batchRetry.status).toBe(201);
+    expect(batchRetry.headers.get('idempotent-replayed')).toBe('true');
+
+    expect(moxClient.deliveries).toHaveLength(3);
+  });
+});
+
+describe('IdempotencyStore', () => {
+  it('replays, rejects mismatches and in-flight duplicates, and expires after the TTL', () => {
+    let nowMs = 1_000_000;
+    const store = new IdempotencyStore({ ttlMs: 1000, now: () => nowMs });
+    const hash = hashIdempotentRequest({ a: 1, b: 2 });
+    expect(hashIdempotentRequest({ b: 2, a: 1, idempotencyKey: 'k' })).toBe(hash);
+
+    const claim = store.begin('o', 'r', 'k', hash);
+    expect(claim.kind).toBe('claimed');
+    expect(() => store.begin('o', 'r', 'k', hash)).toThrow(
+      expect.objectContaining({ code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS', statusCode: 409 }),
+    );
+    if (claim.kind !== 'claimed') throw new Error('expected claim');
+    claim.complete({ statusCode: 201, body: { id: 1 } });
+    claim.release(); // no-op after complete
+
+    expect(store.begin('o', 'r', 'k', hash)).toEqual({ kind: 'replay', response: { statusCode: 201, body: { id: 1 } } });
+    expect(() => store.begin('o', 'r', 'k', hashIdempotentRequest({ a: 2 }))).toThrow(IdempotencyError);
+
+    nowMs += 1001;
+    expect(store.begin('o', 'r', 'k', hash).kind).toBe('claimed');
+  });
+
+  it('frees a released key for a retry', () => {
+    const store = new IdempotencyStore();
+    const first = store.begin('o', 'r', 'k', 'h');
+    if (first.kind !== 'claimed') throw new Error('expected claim');
+    first.release();
+    expect(store.begin('o', 'r', 'k', 'h').kind).toBe('claimed');
+  });
+
+  it('normalizes keys: header wins, blank means none, junk is refused', () => {
+    expect(normalizeIdempotencyKey('hdr', 'body')).toBe('hdr');
+    expect(normalizeIdempotencyKey(undefined, 'body')).toBe('body');
+    expect(normalizeIdempotencyKey(['first', 'second'])).toBe('first');
+    expect(normalizeIdempotencyKey(undefined, undefined)).toBeUndefined();
+    expect(normalizeIdempotencyKey('')).toBeUndefined();
+    expect(() => normalizeIdempotencyKey('x'.repeat(256))).toThrow(IdempotencyError);
+    expect(() => normalizeIdempotencyKey(undefined, 42)).toThrow(IdempotencyError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fix 2: bearer replay protection on Mox webhooks
+// ---------------------------------------------------------------------------
+
+describe('Mox bearer webhook replay protection', () => {
+  const outgoing = (queued: string) =>
+    JSON.stringify({
+      Version: 0,
+      Event: 'delayed',
+      DSN: false,
+      Suppressing: false,
+      QueueMsgID: 9,
+      FromID: 'from-9',
+      MessageID: '<replay-test@quantmail.in>',
+      Subject: 'Replay test',
+      WebhookQueued: queued,
+      Error: '',
+      Extra: {},
+    });
+
+  it('accepts an outgoing delivery once and refuses an identical replay', async () => {
+    const { url } = await boot();
+    const body = outgoing('2026-12-08T10:00:00Z');
+    const first = await fetch(`${url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body });
+    expect(first.status).toBe(200);
+    const replay = await fetch(`${url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body });
+    expect(replay.status).toBe(401);
+    const err = await errorOf(replay);
+    expect(err.code).toBe('INVALID_WEBHOOK_SIGNATURE');
+    expect(err.reason).toBe('REPLAYED_DELIVERY');
+    // The ownerId query parameter does not open a new replay window.
+    const viaQuery = await fetch(`${url}/v1/webhooks/mox/outgoing?ownerId=usr_x`, {
+      method: 'POST',
+      headers: bearer,
+      body,
+    });
+    expect(viaQuery.status).toBe(401);
+  });
+
+  it('still accepts distinct events for the same queued message', async () => {
+    const { url } = await boot();
+    for (const queued of ['2026-12-08T10:00:00Z', '2026-12-08T10:05:00Z']) {
+      const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body: outgoing(queued) });
+      expect(res.status, queued).toBe(200);
+    }
+  });
+
+  it('refuses an inbound re-delivery of the same Message-ID even with a changed body', async () => {
+    const { url } = await boot();
+    const inbound = (subject: string) =>
+      JSON.stringify({
+        ownerId: 'usr_founder',
+        accountId: 'acc_relay',
+        from: 'Sender <sender@example.org>',
+        to: ['founder@quantmail.in'],
+        subject,
+        body: 'hello',
+        messageId: '<inbound-replay@example.org>',
+      });
+    const first = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: inbound('one') });
+    expect(first.status).toBe(201);
+    const replay = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: inbound('two') });
+    expect(replay.status).toBe(401);
+    expect((await errorOf(replay)).reason).toBe('REPLAYED_DELIVERY');
+  });
+
+  it('releases the claim when processing fails so Mox can retry', async () => {
+    const { url } = await boot();
+    // Valid bearer, but no "from": ingest fails with 400 and the delivery is not remembered.
+    const broken = JSON.stringify({
+      ownerId: 'usr_founder',
+      accountId: 'acc_relay',
+      to: ['founder@quantmail.in'],
+      subject: 'missing from',
+      messageId: '<retry-after-error@example.org>',
+    });
+    const first = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: broken });
+    expect(first.status).toBe(400);
+    const retry = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: broken });
+    expect(retry.status).toBe(400);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Fix 3: inbound Message-ID dedupe
+// ---------------------------------------------------------------------------
+
+describe('inbound Message-ID dedupe', () => {
+  const base = {
+    ownerId: 'usr_dedupe',
+    accountId: 'acc_main',
+    from: 'Alice <alice@example.org>',
+    to: ['dedupe@quantmail.in'],
+    subject: 'Hello',
+    body: 'first copy',
+    messageId: '<dup-1@example.org>',
+  };
+
+  it('stores one copy for a repeated Message-ID and reports the duplicate', () => {
+    const inbox = new SmartInboxEngine();
+    const first = inbox.ingestEmail(base);
+    expect(first.duplicate).toBeUndefined();
+    const second = inbox.ingestEmail({ ...base, body: 'second copy' });
+    expect(second.duplicate).toBe(true);
+    expect(second.message.id).toBe(first.message.id);
+    expect(second.thread.messages).toHaveLength(1);
+    expect(inbox.listThreads({ ownerId: 'usr_dedupe' })).toHaveLength(1);
+  });
+
+  it('dedupes raw RFC 5322 mail by its Message-ID header', () => {
+    const inbox = new SmartInboxEngine();
+    const raw = [
+      'From: Alice <alice@example.org>',
+      'To: dedupe@quantmail.in',
+      'Subject: Raw',
+      'Message-ID: <raw-dup@example.org>',
+      '',
+      'body',
+    ].join('\r\n');
+    inbox.ingestEmail({ ownerId: 'usr_dedupe', accountId: 'acc_main', rawEmail: raw });
+    expect(inbox.ingestEmail({ ownerId: 'usr_dedupe', accountId: 'acc_main', rawEmail: raw }).duplicate).toBe(true);
+  });
+
+  it('keeps mail without a Message-ID, other owners, other accounts, and the sent copy', () => {
+    const inbox = new SmartInboxEngine();
+    const { messageId: _drop, ...noId } = base;
+    const raw = ['From: Alice <alice@example.org>', 'To: dedupe@quantmail.in', 'Subject: No id', '', 'body'].join('\r\n');
+    expect(inbox.ingestEmail(noId).duplicate).toBeUndefined();
+    expect(inbox.ingestEmail(noId).duplicate).toBeUndefined();
+    expect(inbox.ingestEmail({ ownerId: 'usr_dedupe', accountId: 'acc_main', rawEmail: raw }).duplicate).toBeUndefined();
+    expect(inbox.ingestEmail({ ownerId: 'usr_dedupe', accountId: 'acc_main', rawEmail: raw }).duplicate).toBeUndefined();
+
+    inbox.ingestEmail(base);
+    expect(inbox.ingestEmail({ ...base, ownerId: 'usr_someone_else' }).duplicate).toBeUndefined();
+    expect(inbox.ingestEmail({ ...base, accountId: 'acc_second' }).duplicate).toBeUndefined();
+    expect(inbox.ingestEmail({ ...base, folder: 'SENT' }).duplicate).toBeUndefined();
+    expect(inbox.ingestEmail({ ...base, folder: 'SENT' }).duplicate).toBe(true);
+  });
+
+  it('does not treat a reply that references the id as a duplicate', () => {
+    const inbox = new SmartInboxEngine();
+    inbox.ingestEmail(base);
+    const reply = inbox.ingestEmail({
+      ...base,
+      messageId: '<dup-1-reply@example.org>',
+      inReplyTo: '<dup-1@example.org>',
+      references: ['<dup-1@example.org>'],
+    });
+    expect(reply.duplicate).toBeUndefined();
+    expect(reply.thread.messages).toHaveLength(2);
+  });
+
+  it('answers 200 with duplicate=true when a signed webhook re-delivers the same Message-ID', async () => {
+    const { url } = await boot();
+    const body = (n: number) =>
+      JSON.stringify({ ...base, ownerId: 'usr_founder', subject: `copy ${n}`, messageId: '<hook-dup@example.org>' });
+    // Signed requests are replay-checked per signature, not by the bearer cache, so a second
+    // signed delivery with a new timestamp reaches ingest and hits the Message-ID dedupe.
+    const signed = (payload: string, ts: number) => ({
+      ...json,
+      'x-mox-signature': signMoxWebhookPayload(payload, SECRET, { timestampSec: ts }),
+      'x-mox-timestamp': String(ts),
+    });
+    const ts = Math.floor(Date.now() / 1000);
+    const one = body(1);
+    const first = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: signed(one, ts), body: one });
+    expect(first.status).toBe(201);
+    expect(((await first.json()) as { duplicate?: boolean }).duplicate).toBeUndefined();
+    const two = body(2);
+    const second = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: signed(two, ts + 1), body: two });
+    expect(second.status).toBe(200);
+    const secondJson = (await second.json()) as { duplicate?: boolean; thread: { messages: unknown[] } };
+    expect(secondJson.duplicate).toBe(true);
+    expect(secondJson.thread.messages).toHaveLength(1);
+  });
+});

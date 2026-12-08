@@ -171,19 +171,23 @@ describe('createMoxWebhookRequestVerifier', () => {
 // HTTP routes
 // ---------------------------------------------------------------------------
 
-const outgoingBody = JSON.stringify({
-  Version: 0,
-  Event: 'delivered',
-  DSN: false,
-  Suppressing: false,
-  QueueMsgID: 7,
-  FromID: 'from-1',
-  MessageID: '<relay-test@quantmail.in>',
-  Subject: 'Relay test',
-  WebhookQueued: '2026-12-06T10:00:00Z',
-  Error: '',
-  Extra: {},
-});
+// A distinct delivery per queue id: bearer deliveries are replay-checked, so a test that sends
+// several accepted bearer requests to one server needs a different body for each.
+const outgoingBodyFor = (queueMsgId: number): string =>
+  JSON.stringify({
+    Version: 0,
+    Event: 'delivered',
+    DSN: false,
+    Suppressing: false,
+    QueueMsgID: queueMsgId,
+    FromID: 'from-1',
+    MessageID: '<relay-test@quantmail.in>',
+    Subject: 'Relay test',
+    WebhookQueued: '2026-12-06T10:00:00Z',
+    Error: '',
+    Extra: {},
+  });
+const outgoingBody = outgoingBodyFor(7);
 
 describe('webhook and ingest routes', () => {
   it('rejects an unsigned outgoing webhook with 401', async () => {
@@ -393,11 +397,12 @@ describe('Mox webhook Authorization header', () => {
 
   it('matches the Bearer scheme case-insensitively and trims surrounding whitespace', async () => {
     const { url } = await bootApp();
-    for (const authorization of [`bearer ${BEARER}`, `BEARER ${BEARER}`, `  Bearer   ${BEARER}  `]) {
+    const variants = [`bearer ${BEARER}`, `BEARER ${BEARER}`, `  Bearer   ${BEARER}  `];
+    for (const [index, authorization] of variants.entries()) {
       const res = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', authorization },
-        body: outgoingBody,
+        body: outgoingBodyFor(100 + index),
       });
       expect(res.status, authorization).toBe(200);
     }
