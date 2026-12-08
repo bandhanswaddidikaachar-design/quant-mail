@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   extractMessageIds,
   parseEmailAddress,
@@ -19,6 +19,19 @@ export class SmartInboxError extends Error {
     this.code = code;
     this.statusCode = statusCode;
   }
+}
+
+/**
+ * Content hash used in inbound dedupe: sha256 over the subject and the plain-text body, each
+ * with CRLF/CR turned into LF and outer whitespace trimmed. For raw RFC 5322 mail the subject and
+ * body are the values parseRawEmail returns, so the inbox and the webhook replay key hash the same
+ * text. Headers, HTML body and attachments are not part of it.
+ */
+export function mailContentHash(subject: string, body: string): string {
+  const normalize = (text: string): string => text.replace(/\r\n?/g, '\n').trim();
+  return createHash('sha256')
+    .update(JSON.stringify([normalize(subject), normalize(body)]))
+    .digest('hex');
 }
 
 export const MAIL_CATEGORIES = ['PRIMARY', 'SOCIAL', 'PROMOTIONS', 'UPDATES', 'FORUMS'] as const;
@@ -1246,9 +1259,18 @@ export class SmartInboxEngine {
     // carries the same Message-ID. Keep one copy per owner and direction, so a message the owner
     // sent to themself still gets both its SENT and its INBOX copy. Drafts are never deduped.
     // The sender address is part of the match, so a third party who reuses (or guesses) a real
-    // Message-ID cannot suppress delivery of a different sender's mail.
+    // Message-ID cannot suppress delivery of a different sender's mail. The content hash
+    // (mailContentHash: subject + plain-text body) is part of it too, so a reused Message-ID with
+    // different content is stored as new mail instead of being dropped.
     if (messageIdFromSource && explicitFolder !== 'DRAFTS') {
-      const existing = this.findMessageByRfcId(ownerId, accountId, messageId, from.address, explicitFolder === 'SENT');
+      const existing = this.findMessageByRfcId(
+        ownerId,
+        accountId,
+        messageId,
+        from.address,
+        mailContentHash(subject, body),
+        explicitFolder === 'SENT',
+      );
       if (existing) {
         return {
           message: { ...existing.message },
@@ -2300,15 +2322,17 @@ export class SmartInboxEngine {
   }
 
   /**
-   * Finds this owner's stored message with the given RFC 5322 Message-ID in one direction
-   * (sent = SENT folder, received = any other folder). A permanently deleted thread is gone from
-   * `threads`, so a stale index entry never blocks a re-delivery of mail the owner deleted.
+   * Finds this owner's stored message with the given RFC 5322 Message-ID, sender and content hash
+   * in one direction (sent = SENT folder, received = any other folder). A permanently deleted
+   * thread is gone from `threads`, so a stale index entry never blocks a re-delivery of mail the
+   * owner deleted.
    */
   private findMessageByRfcId(
     ownerId: string,
     accountId: string,
     messageId: string,
     fromAddress: string,
+    contentHash: string,
     sent: boolean,
   ): { message: StoredMailMessage; thread: MailThreadSummary } | undefined {
     const threadId = this.ownerMessageIdToThreadId.get(ownerId)?.get(messageId);
@@ -2323,7 +2347,8 @@ export class SmartInboxEngine {
         m.accountId === accountId &&
         (m.from?.address ?? '').trim().toLowerCase() === sender &&
         m.folder !== 'DRAFTS' &&
-        (m.folder === 'SENT') === sent,
+        (m.folder === 'SENT') === sent &&
+        mailContentHash(m.subject, m.body) === contentHash,
     );
     return message ? { message, thread } : undefined;
   }

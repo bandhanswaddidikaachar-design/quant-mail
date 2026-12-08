@@ -18,10 +18,11 @@ import {
   type IdempotencyClaim,
 } from '../src/idempotency.js';
 import { SqliteMailStore } from '../src/sqlite-store.js';
+import { WebhookReplayCache, type WebhookReplayClaim } from '../src/webhook-replay.js';
 
 const BEARER = 'mail-safety-mox-bearer-token-2026';
 const SECRET = 'mail-safety-webhook-secret-2026';
-const ENV_KEYS = ['MOX_WEBHOOK_SECRET', 'MOX_WEBHOOK_BEARER_TOKEN', 'QUANTMAIL_AUTH_SECRET'] as const;
+const ENV_KEYS = ['MOX_WEBHOOK_SECRET', 'MOX_WEBHOOK_BEARER_TOKEN', 'MOX_WEBHOOK_IP_ALLOWLIST', 'QUANTMAIL_AUTH_SECRET'] as const;
 const savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string>> = {};
 const apps: QuantMailServerInstance[] = [];
 
@@ -43,9 +44,9 @@ afterEach(async () => {
   }
 });
 
-async function boot() {
+async function boot(extra: { sqliteStore?: SqliteMailStore; moxWebhookIpAllowlist?: string } = {}) {
   const moxClient = new InMemoryMoxClient();
-  const app = createQuantMailServer({ moxClient, moxWebhookSecret: SECRET, moxWebhookBearerToken: BEARER });
+  const app = createQuantMailServer({ moxClient, moxWebhookSecret: SECRET, moxWebhookBearerToken: BEARER, ...extra });
   apps.push(app);
   const { url } = await app.listen(0, '127.0.0.1');
   return { app, url, moxClient };
@@ -550,7 +551,7 @@ describe('Mox bearer webhook replay protection', () => {
     }
   });
 
-  it('answers an inbound re-delivery of the same Message-ID 200 even with a changed body', async () => {
+  it('answers an inbound re-delivery of the same Message-ID, sender and content 200', async () => {
     const { app, url } = await boot();
     const inbound = (subject: string, extra: Record<string, string> = {}) =>
       JSON.stringify({
@@ -565,27 +566,31 @@ describe('Mox bearer webhook replay protection', () => {
       });
     const first = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: inbound('one') });
     expect(first.status).toBe(201);
-    const replay = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: inbound('two') });
+    // Same content with different JSON formatting and CRLF line endings is still the same delivery.
+    const reformatted = JSON.stringify({ ...JSON.parse(inbound('one')), body: 'hello\r\n' }, null, 2);
+    const replay = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: reformatted });
     expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual(replayedBody);
 
-    // Same Message-ID to another account of the owner, or from another sender, is new mail.
+    // Same Message-ID with different content, to another account, or from another sender is new mail.
+    const changed = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: inbound('two') });
+    expect(changed.status).toBe(201);
     const otherAccount = await fetch(`${url}/v1/webhooks/mox`, {
       method: 'POST',
       headers: bearer,
-      body: inbound('three', { accountId: 'acc_second' }),
+      body: inbound('one', { accountId: 'acc_second' }),
     });
     expect(otherAccount.status).toBe(201);
     const otherSender = await fetch(`${url}/v1/webhooks/mox`, {
       method: 'POST',
       headers: bearer,
-      body: inbound('four', { from: 'Mallory <mallory@evil.example>' }),
+      body: inbound('one', { from: 'Mallory <mallory@evil.example>' }),
     });
     expect(otherSender.status).toBe(201);
-    expect(app.inbox.listThreads({ ownerId: 'usr_founder' }).flatMap((t) => t.messages ?? [])).toHaveLength(3);
+    expect(app.inbox.listThreads({ ownerId: 'usr_founder' }).flatMap((t) => t.messages ?? [])).toHaveLength(4);
   });
 
-  it('keys raw RFC 5322 inbound deliveries by the parsed Message-ID and sender', async () => {
+  it('keys raw RFC 5322 inbound deliveries by the parsed Message-ID, sender and content', async () => {
     const { url } = await boot();
     const raw = (from: string, subject: string) =>
       JSON.stringify({
@@ -597,8 +602,31 @@ describe('Mox bearer webhook replay protection', () => {
       });
     const post = (body: string) => fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body });
     expect((await post(raw('a@example.org', 'one'))).status).toBe(201);
-    expect((await post(raw('a@example.org', 'two'))).status).toBe(200);
-    expect((await post(raw('b@example.org', 'three'))).status).toBe(201);
+    expect((await post(raw('a@example.org', 'one'))).status).toBe(200);
+    expect((await post(raw('a@example.org', 'two'))).status).toBe(201);
+    expect((await post(raw('b@example.org', 'one'))).status).toBe(201);
+  });
+
+  it('dedupes a raw delivery against the same mail sent as JSON fields', async () => {
+    const { url } = await boot();
+    const fields = JSON.stringify({
+      ownerId: 'usr_founder',
+      accountId: 'acc_relay',
+      from: 'a@example.org',
+      to: ['founder@quantmail.in'],
+      subject: 'Same mail',
+      body: 'line one\nline two',
+      messageId: '<two-paths@example.org>',
+    });
+    const raw = JSON.stringify({
+      ownerId: 'usr_founder',
+      accountId: 'acc_relay',
+      rawEmail: ['From: a@example.org', 'To: founder@quantmail.in', 'Subject: Same mail', 'Message-ID: <two-paths@example.org>', '', 'line one', 'line two'].join(
+        '\r\n',
+      ),
+    });
+    expect((await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: fields })).status).toBe(201);
+    expect((await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: raw })).status).toBe(200);
   });
 
   it('releases the claim when processing fails so Mox can retry', async () => {
@@ -615,6 +643,205 @@ describe('Mox bearer webhook replay protection', () => {
     expect(first.status).toBe(400);
     const retry = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: broken });
     expect(retry.status).toBe(400);
+  });
+});
+
+describe('WebhookReplayCache', () => {
+  let dir: string;
+  let stores: SqliteMailStore[] = [];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'qm-replay-'));
+    stores = [];
+  });
+
+  afterEach(() => {
+    for (const store of stores) store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const openStore = () => {
+    const sqlite = new SqliteMailStore({ path: join(dir, 'mail.db') });
+    stores.push(sqlite);
+    return sqlite;
+  };
+  const claimed = (claim: WebhookReplayClaim) => {
+    if (claim.kind !== 'claimed') throw new Error(`expected a claim, got ${claim.kind}`);
+    return claim;
+  };
+
+  for (const mode of ['memory', 'sqlite'] as const) {
+    describe(mode, () => {
+      const open = (options: { leaseMs?: number; now?: () => number } = {}) =>
+        new WebhookReplayCache({ db: mode === 'sqlite' ? openStore().db : undefined, ...options });
+
+      it('claims a key once, reports in_progress while held, and replay after complete', () => {
+        const cache = open();
+        const claim = claimed(cache.claim('k'));
+        expect(cache.claim('k').kind).toBe('in_progress');
+        claim.complete();
+        expect(cache.claim('k').kind).toBe('replay');
+        expect(cache.claim('other').kind).toBe('claimed');
+      });
+
+      it('forgets a released key so the retry is accepted', () => {
+        const cache = open();
+        claimed(cache.claim('k')).release();
+        const retry = claimed(cache.claim('k'));
+        // A late release or complete from a settled claim does nothing.
+        retry.complete();
+        retry.release();
+        expect(cache.claim('k').kind).toBe('replay');
+      });
+
+      it('lets a new request take over a claim whose lease ran out', () => {
+        let nowMs = 1_000;
+        const cache = open({ leaseMs: 100, now: () => nowMs });
+        const stale = claimed(cache.claim('k'));
+        nowMs += 101;
+        const fresh = claimed(cache.claim('k'));
+        // The stale owner no longer holds the key.
+        stale.release();
+        expect(cache.claim('k').kind).toBe('in_progress');
+        fresh.complete();
+        expect(cache.claim('k').kind).toBe('replay');
+      });
+
+      it('accepts the key again after the TTL', () => {
+        let nowMs = 1_000;
+        const cache = new WebhookReplayCache({
+          db: mode === 'sqlite' ? openStore().db : undefined,
+          ttlMs: 1_000,
+          now: () => nowMs,
+        });
+        claimed(cache.claim('k')).complete();
+        nowMs += 1_001;
+        expect(cache.claim('k').kind).toBe('claimed');
+      });
+    });
+  }
+
+  it('shares claims between two handles on one sqlite file and survives a restart', () => {
+    const a = new WebhookReplayCache({ db: openStore().db });
+    const b = new WebhookReplayCache({ db: openStore().db });
+    const claim = claimed(a.claim('k'));
+    expect(b.claim('k').kind).toBe('in_progress');
+    claim.complete();
+    expect(b.claim('k').kind).toBe('replay');
+    stores[0]?.close();
+    stores[1]?.close();
+    stores = [];
+    const restarted = new WebhookReplayCache({ db: openStore().db });
+    expect(restarted.claim('k').kind).toBe('replay');
+  });
+
+  it('fails closed with 503 when the sqlite store is unusable', () => {
+    const sqlite = new SqliteMailStore({ path: join(dir, 'closed.db') });
+    const cache = new WebhookReplayCache({ db: sqlite.db });
+    sqlite.close();
+    expect(() => cache.claim('k')).toThrow(
+      expect.objectContaining({ code: 'WEBHOOK_REPLAY_STORE_UNAVAILABLE', statusCode: 503 }),
+    );
+  });
+});
+
+describe('Mox webhook replay across a restart', () => {
+  let dir: string;
+  let stores: SqliteMailStore[] = [];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'qm-replay-http-'));
+    stores = [];
+  });
+
+  afterEach(() => {
+    for (const store of stores) store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('answers a bearer replay 200 after the server restarts on the same database', async () => {
+    const body = JSON.stringify({
+      Version: 0,
+      Event: 'delayed',
+      DSN: false,
+      Suppressing: false,
+      QueueMsgID: 11,
+      FromID: 'from-11',
+      MessageID: '<restart@quantmail.in>',
+      Subject: 'Restart test',
+      WebhookQueued: '2026-12-08T12:00:00Z',
+      Error: '',
+      Extra: {},
+    });
+    const first = new SqliteMailStore({ path: join(dir, 'mail.db') });
+    stores.push(first);
+    const before = await boot({ sqliteStore: first });
+    expect((await fetch(`${before.url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body })).status).toBe(200);
+
+    const second = new SqliteMailStore({ path: join(dir, 'mail.db') });
+    stores.push(second);
+    const after = await boot({ sqliteStore: second });
+    const replay = await fetch(`${after.url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual({ ok: true, duplicate: true, replayed: true });
+  });
+});
+
+describe('MOX_WEBHOOK_IP_ALLOWLIST', () => {
+  const body = JSON.stringify({
+    Version: 0,
+    Event: 'delayed',
+    DSN: false,
+    Suppressing: false,
+    QueueMsgID: 12,
+    FromID: 'from-12',
+    MessageID: '<allowlist@quantmail.in>',
+    Subject: 'Allowlist test',
+    WebhookQueued: '2026-12-08T13:00:00Z',
+    Error: '',
+    Extra: {},
+  });
+
+  it('rejects a client address outside the allowlist with 403 before checking the token', async () => {
+    const { url } = await boot({ moxWebhookIpAllowlist: '203.0.113.5' });
+    // The test client connects from loopback with no X-Forwarded-For, so its address is 127.0.0.1.
+    for (const path of ['/v1/webhooks/mox/outgoing', '/v1/webhooks/mox']) {
+      const res = await fetch(`${url}${path}`, { method: 'POST', headers: bearer, body });
+      expect(res.status, path).toBe(403);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe('WEBHOOK_IP_NOT_ALLOWED');
+    }
+    const wrongToken = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: { ...json, authorization: 'Bearer wrong-token-wrong-token-wrong' },
+      body,
+    });
+    expect(wrongToken.status).toBe(403);
+  });
+
+  it('uses the last X-Forwarded-For hop from a loopback proxy', async () => {
+    const { url } = await boot({ moxWebhookIpAllowlist: ' 198.51.100.7 , 203.0.113.5' });
+    const allowed = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: { ...bearer, 'x-forwarded-for': '10.0.0.1, 203.0.113.5' },
+      body,
+    });
+    expect(allowed.status).toBe(200);
+    // A spoofed first hop does not count, and CF-Connecting-IP is ignored.
+    const spoofed = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: { ...bearer, 'x-forwarded-for': '203.0.113.5, 10.0.0.1', 'cf-connecting-ip': '203.0.113.5' },
+      body,
+    });
+    expect(spoofed.status).toBe(403);
+  });
+
+  it('reads the allowlist from the environment and is off when unset', async () => {
+    process.env['MOX_WEBHOOK_IP_ALLOWLIST'] = '203.0.113.5';
+    const blocked = await boot();
+    expect((await fetch(`${blocked.url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body })).status).toBe(403);
+    delete process.env['MOX_WEBHOOK_IP_ALLOWLIST'];
+    const open = await boot();
+    expect((await fetch(`${open.url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body })).status).toBe(200);
   });
 });
 
@@ -637,11 +864,20 @@ describe('inbound Message-ID dedupe', () => {
     const inbox = new SmartInboxEngine();
     const first = inbox.ingestEmail(base);
     expect(first.duplicate).toBeUndefined();
-    const second = inbox.ingestEmail({ ...base, body: 'second copy' });
+    // Same content after normalization (CRLF, outer whitespace) is the same mail.
+    const second = inbox.ingestEmail({ ...base, subject: ' Hello ', body: 'first copy\r\n' });
     expect(second.duplicate).toBe(true);
     expect(second.message.id).toBe(first.message.id);
     expect(second.thread.messages).toHaveLength(1);
     expect(inbox.listThreads({ ownerId: 'usr_dedupe' })).toHaveLength(1);
+  });
+
+  it('stores a reused Message-ID with different content as new mail', () => {
+    const inbox = new SmartInboxEngine();
+    inbox.ingestEmail(base);
+    expect(inbox.ingestEmail({ ...base, body: 'second copy' }).duplicate).toBeUndefined();
+    expect(inbox.ingestEmail({ ...base, subject: 'Other subject' }).duplicate).toBeUndefined();
+    expect(inbox.ingestEmail({ ...base, body: 'second copy' }).duplicate).toBe(true);
   });
 
   it('dedupes raw RFC 5322 mail by its Message-ID header', () => {
@@ -687,10 +923,11 @@ describe('inbound Message-ID dedupe', () => {
     expect(reply.thread.messages).toHaveLength(2);
   });
 
-  it('answers 200 with duplicate=true when a signed webhook re-delivers the same Message-ID', async () => {
+  it('answers 200 with duplicate=true when a signed webhook re-delivers the same mail', async () => {
     const { url } = await boot();
+    // Different bytes (indented JSON) but the same Message-ID, sender and content.
     const body = (n: number) =>
-      JSON.stringify({ ...base, ownerId: 'usr_founder', subject: `copy ${n}`, messageId: '<hook-dup@example.org>' });
+      JSON.stringify({ ...base, ownerId: 'usr_founder', messageId: '<hook-dup@example.org>' }, null, n === 1 ? undefined : 2);
     // Signed requests are replay-checked per signature, not by the bearer cache, so a second
     // signed delivery with a new timestamp reaches ingest and hits the Message-ID dedupe.
     const signed = (payload: string, ts: number) => ({

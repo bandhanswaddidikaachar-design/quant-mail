@@ -46,6 +46,7 @@ import {
 import {
   isValidMailCategory,
   isValidMailFolder,
+  mailContentHash,
   parseMailImportance,
   SmartInboxEngine,
   SmartInboxError,
@@ -94,6 +95,7 @@ import { createFilesRoutes } from './files-routes.js';
 import { createMailRulesRoutes } from './mail-rules.js';
 import { createSearchRoutes } from './search-routes.js';
 import { IdempotencyError, IdempotencyStore, hashIdempotentRequest, normalizeIdempotencyKey } from './idempotency.js';
+import { WebhookReplayCache, WebhookReplayError } from './webhook-replay.js';
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -240,6 +242,11 @@ export interface QuantMailServerDeps {
    * `moxWebhookSecret` (the HMAC key) so a leaked bearer cannot sign `/v1/mail/ingest`.
    */
   moxWebhookBearerToken?: string;
+  /**
+   * Comma-separated exact client IPs allowed to call the Mox webhook routes. Unset or empty
+   * means no IP check. Defaults to MOX_WEBHOOK_IP_ALLOWLIST.
+   */
+  moxWebhookIpAllowlist?: string;
   masterKey?: Buffer | string;
   developerApi?: DeveloperApiEngine;
   sqliteStore?: SqliteMailStore;
@@ -704,6 +711,23 @@ function verifySessionToken(token: string, secret: string): { valid: boolean; ow
     }
   }
   return { valid: false };
+}
+
+// The client address for rate limits and the Mox webhook allowlist. In production the socket peer
+// is the local reverse proxy; only then use the last X-Forwarded-For hop, which is the address the
+// proxy itself saw. CF-Connecting-IP is not used: the origin is reachable directly, so a client
+// could forge it.
+function resolveClientIp(req: IncomingMessage): string {
+  const peer = req.socket.remoteAddress ?? 'unknown';
+  if (!/^(127\.|::1$|::ffff:127\.)/.test(peer)) return peer;
+  const xff = req.headers['x-forwarded-for'];
+  const hops = (Array.isArray(xff) ? xff.join(',') : xff ?? '').split(',').map((hop) => hop.trim()).filter(Boolean);
+  return hops[hops.length - 1] ?? peer;
+}
+
+/** Lower-cased, trimmed, with an IPv4-mapped IPv6 prefix (::ffff:) removed. */
+function normalizeClientIp(ip: string): string {
+  return ip.trim().toLowerCase().replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, '');
 }
 
 export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMailServerInstance {
@@ -1595,25 +1619,30 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   };
   // Replay protection for the bearer path. A static bearer token has no per-request nonce, so a
   // captured request could be re-sent forever. Mox sends no delivery id header we can rely on, so
-  // the replay key is derived from the payload (see bearerReplayKey). Each key is remembered for
-  // 24 h, capped at 10 000 entries (oldest evicted first; eviction can reopen a replay window for
-  // the evicted key). This only stops identical re-delivery: a token holder can still send new
-  // content, which is why the token must stay secret.
-  // This map lives in one process. Running several server processes behind one webhook URL lets
-  // a replay that lands on a different process through; inbound mail is still deduped by
-  // Message-ID in the inbox, but outgoing events would be processed again. Move this into the
-  // shared sqlite store before running more than one process.
-  const BEARER_REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
-  const BEARER_REPLAY_MAX_ENTRIES = 10_000;
-  const bearerReplaySeen = new Map<string, number>();
+  // the replay key is derived from the payload (see bearerReplayKey) and claimed in
+  // WebhookReplayCache: in sqlite when a database is configured (survives a restart; assumes one
+  // server process per SQLite file), otherwise in process memory. Keys are kept 24 h. This only
+  // stops identical re-delivery: a token holder can still send new content, which is why the
+  // token must stay secret (and why MOX_WEBHOOK_IP_ALLOWLIST exists).
+  const bearerReplayCache = new WebhookReplayCache({ db: sqliteStore?.db });
+  // Optional allowlist for the Mox webhook routes: comma-separated exact IP addresses. Unset or
+  // empty means off. The client address is resolved like the handle-check limiter does (socket
+  // peer, or the last X-Forwarded-For hop only when the peer is loopback; never CF-Connecting-IP).
+  const moxWebhookIpAllowlist = new Set(
+    (deps.moxWebhookIpAllowlist ?? process.env['MOX_WEBHOOK_IP_ALLOWLIST'] ?? '')
+      .split(',')
+      .map((ip) => normalizeClientIp(ip))
+      .filter(Boolean),
+  );
   // The inbound replay key is built only here. The pending Mox inbound payload fix (the route
   // around the Mox webhook handler) changes the body field names; update the field reads below
   // in this one place when it lands.
   const bearerReplayKey = (route: string, rawBuf: Buffer): string => {
     const bodyHash = createHash('sha256').update(rawBuf).digest('hex');
     if (route === 'inbound') {
-      // Inbound mail: the same Message-ID from the same sender to the same owner account is the
-      // same delivery. This matches the inbox dedupe key, so a different sender reusing a
+      // Inbound mail: the same Message-ID from the same sender to the same owner account, with
+      // the same content hash (mailContentHash: subject + plain-text body), is the same delivery.
+      // This matches the inbox dedupe key, so a different sender, or different content, reusing a
       // Message-ID is not mistaken for a replay. Message-IDs are compared exactly.
       try {
         const parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
@@ -1622,14 +1651,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const accountId = text('accountId');
         let messageId = extractMessageIds(text('messageId') || undefined)[0];
         let sender = parseEmailAddress(text('from'))?.address ?? '';
+        let contentHash = mailContentHash(text('subject'), typeof parsed['body'] === 'string' ? parsed['body'] : '');
         if (typeof parsed['rawEmail'] === 'string' && parsed['rawEmail'].trim()) {
           const raw = parseRawEmail(parsed['rawEmail']);
           // parseRawEmail invents a Message-ID when the header is missing; only use a real one.
           messageId = extractMessageIds((raw.headers['message-id'] ?? []).join(' '))[0];
           sender = raw.from?.address ?? '';
+          contentHash = mailContentHash(raw.subject, raw.body);
         }
         if (ownerId && accountId && messageId) {
-          return JSON.stringify(['inbound', ownerId, accountId, sender.toLowerCase(), messageId]);
+          return JSON.stringify(['inbound', ownerId, accountId, sender.toLowerCase(), messageId, contentHash]);
         }
       } catch {
         // Not JSON or not parseable mail: fall through to the body hash; the route rejects it later.
@@ -1640,48 +1671,33 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     // WebhookQueued/Error, so the whole-body hash never merges two real events.
     return JSON.stringify([route, bodyHash]);
   };
-  /** Claims a bearer delivery. Returns a release function, or null when it is a replay. */
-  const claimBearerDelivery = (route: string, rawBuf: Buffer): (() => void) | null => {
-    const nowMs = Date.now();
-    const key = bearerReplayKey(route, rawBuf);
-    const expiresAt = bearerReplaySeen.get(key);
-    if (expiresAt !== undefined && expiresAt > nowMs) return null;
-    bearerReplaySeen.delete(key);
-    if (bearerReplaySeen.size >= BEARER_REPLAY_MAX_ENTRIES) {
-      for (const [k, exp] of bearerReplaySeen) {
-        if (exp <= nowMs) bearerReplaySeen.delete(k);
-      }
-      while (bearerReplaySeen.size >= BEARER_REPLAY_MAX_ENTRIES) {
-        const oldest = bearerReplaySeen.keys().next().value;
-        if (oldest === undefined) break;
-        bearerReplaySeen.delete(oldest);
-      }
-    }
-    bearerReplaySeen.set(key, nowMs + BEARER_REPLAY_TTL_MS);
-    // A delivery that fails to process is forgotten so Mox can retry it.
-    return () => {
-      bearerReplaySeen.delete(key);
-    };
-  };
-  /**
-   * Verifies a Mox webhook and, on the bearer path, claims it against replay. A replay is
-   * authenticated but already handled: the caller answers 200 so Mox stops retrying it.
-   */
-  const verifyAndClaimMoxWebhook = (
-    route: string,
-    rawBuf: Buffer,
-    req: IncomingMessage,
-  ):
-    | { valid: true; replayed: false; release: () => void }
+  type MoxWebhookClaim =
+    | { valid: true; replayed: false; inProgress: false; complete: () => void; release: () => void }
     | { valid: true; replayed: true }
-    | { valid: false; reason: string | undefined } => {
+    | { valid: true; replayed: false; inProgress: true }
+    | { valid: false; reason: string | undefined };
+  const noopClaim = { complete: () => {}, release: () => {} };
+  /**
+   * Checks the optional IP allowlist, verifies a Mox webhook and, on the bearer path, claims it
+   * against replay. A replay is authenticated but already handled: the caller answers 200 so Mox
+   * stops retrying. A copy that arrives while the first is still being processed gets 409, so Mox
+   * retries it later. The caller must call complete() after processing, or release() on failure
+   * so the Mox retry is accepted.
+   */
+  const verifyAndClaimMoxWebhook = (route: string, rawBuf: Buffer, req: IncomingMessage): MoxWebhookClaim => {
+    if (moxWebhookIpAllowlist.size > 0 && !moxWebhookIpAllowlist.has(normalizeClientIp(resolveClientIp(req)))) {
+      return { valid: false, reason: 'WEBHOOK_IP_NOT_ALLOWED' };
+    }
     const verification = verifyMoxWebhookRequest(rawBuf, req);
     if (!verification.valid) return { valid: false, reason: verification.reason };
     // Signed requests are already replay-checked by moxWebhookVerifier.
-    if (req.headers['x-mox-signature'] !== undefined) return { valid: true, replayed: false, release: () => {} };
-    const release = claimBearerDelivery(route, rawBuf);
-    if (!release) return { valid: true, replayed: true };
-    return { valid: true, replayed: false, release };
+    if (req.headers['x-mox-signature'] !== undefined) {
+      return { valid: true, replayed: false, inProgress: false, ...noopClaim };
+    }
+    const claim = bearerReplayCache.claim(bearerReplayKey(route, rawBuf));
+    if (claim.kind === 'replay') return { valid: true, replayed: true };
+    if (claim.kind === 'in_progress') return { valid: true, replayed: false, inProgress: true };
+    return { valid: true, replayed: false, inProgress: false, complete: claim.complete, release: claim.release };
   };
   const idempotency = new IdempotencyStore({ db: sqliteStore?.db });
   /**
@@ -1734,6 +1750,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     sendJson(res, result.statusCode, result.body);
   };
   const rejectWebhook = (res: ServerResponse, reason: string | undefined): void => {
+    if (reason === 'WEBHOOK_IP_NOT_ALLOWED') {
+      sendJson(res, 403, {
+        error: { code: 'WEBHOOK_IP_NOT_ALLOWED', message: 'This client address may not call the Mox webhook' },
+      });
+      return;
+    }
     if (reason === 'WEBHOOK_SECRET_NOT_CONFIGURED') {
       sendJson(res, 401, {
         error: {
@@ -1782,13 +1804,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   // In production the socket peer is the local reverse proxy, so every caller would share one
   // window. Only then use the last X-Forwarded-For hop, which is the address the proxy itself
   // saw. CF-Connecting-IP is not used: the origin is reachable directly, so a client could forge it.
-  const handleCheckClientKey = (req: IncomingMessage): string => {
-    const peer = req.socket.remoteAddress ?? 'unknown';
-    if (!/^(127\.|::1$|::ffff:127\.)/.test(peer)) return peer;
-    const xff = req.headers['x-forwarded-for'];
-    const hops = (Array.isArray(xff) ? xff.join(',') : xff ?? '').split(',').map((hop) => hop.trim()).filter(Boolean);
-    return hops[hops.length - 1] ?? peer;
-  };
+  const handleCheckClientKey = (req: IncomingMessage): string => resolveClientIp(req);
   // Generic fixed-window limiter for the unauthenticated signup endpoints. State is per process
   // and is lost on restart.
   const createFixedWindowLimiter = (limit: number, windowMs: number) => {
@@ -3537,6 +3553,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           sendJson(res, 200, { ok: true, duplicate: true, replayed: true });
           return;
         }
+        if (verification.inProgress) {
+          sendJson(res, 409, {
+            error: { code: 'WEBHOOK_DELIVERY_IN_PROGRESS', message: 'This delivery is still being processed; retry later' },
+          });
+          return;
+        }
 
         let ingested;
         try {
@@ -3546,6 +3568,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           verification.release();
           throw error;
         }
+        verification.complete();
         // 200 for a Message-ID this owner already has (nothing new stored), 201 for new mail.
         sendJson(res, ingested.duplicate ? 200 : 201, ingested);
         return;
@@ -3563,6 +3586,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         if (verification.replayed) {
           sendJson(res, 200, { ok: true, duplicate: true, replayed: true });
+          return;
+        }
+        if (verification.inProgress) {
+          sendJson(res, 409, {
+            error: { code: 'WEBHOOK_DELIVERY_IN_PROGRESS', message: 'This delivery is still being processed; retry later' },
+          });
           return;
         }
 
@@ -3590,6 +3619,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           verification.release();
           throw error;
         }
+        verification.complete();
 
         sendJson(res, 200, { ok: true, event: parsed.event, suppressedCount: parsed.suppressionEntries.length });
         return;
@@ -4763,7 +4793,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         error instanceof DeveloperApiError ||
         error instanceof TemplateError ||
         error instanceof SqliteStoreError ||
-        error instanceof IdempotencyError
+        error instanceof IdempotencyError ||
+        error instanceof WebhookReplayError
       ) {
         sendJson(res, (error as any).statusCode ?? 400, {
           error: {

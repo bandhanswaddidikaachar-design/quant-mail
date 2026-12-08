@@ -635,6 +635,18 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   expires_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires ON idempotency_keys(expires_at);
+
+-- Replay cache for bearer-authenticated Mox webhooks (see src/webhook-replay.ts). replay_key is a
+-- sha256 of the payload-derived key. state: in_progress (claim_id holds it until lease_until) or
+-- completed. Rows expire after 24 h.
+CREATE TABLE IF NOT EXISTS mox_webhook_replay (
+  replay_key TEXT PRIMARY KEY,
+  state TEXT NOT NULL,
+  claim_id TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mox_webhook_replay_expires ON mox_webhook_replay(expires_at);
 `;
 
 const FTS_SQL = `
