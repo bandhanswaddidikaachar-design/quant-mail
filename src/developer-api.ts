@@ -729,12 +729,21 @@ export class DeveloperApiEngine {
   async sendBatchEmails(
     inputs: ResendEmailInput[],
     moxClient: MoxClientPort,
-    options: { ownerId?: string; apiKey?: ApiKeyRecord } = {},
+    options: {
+      ownerId?: string;
+      apiKey?: ApiKeyRecord;
+      /** Results of items already sent by an earlier attempt; those items are skipped. */
+      startResults?: ResendEmailResult[];
+      /** Called with all results so far after each item is sent, before the next one starts. */
+      onResult?: (results: ResendEmailResult[]) => void;
+    } = {},
   ): Promise<ResendEmailResult[]> {
-    const results: ResendEmailResult[] = [];
-    for (const input of inputs) {
-      const res = await this.sendTransactionalEmail(input, moxClient, options);
+    const { startResults, onResult, ...sendOptions } = options;
+    const results: ResendEmailResult[] = [...(startResults ?? [])].slice(0, inputs.length);
+    for (let index = results.length; index < inputs.length; index += 1) {
+      const res = await this.sendTransactionalEmail(inputs[index] as ResendEmailInput, moxClient, sendOptions);
       results.push(res);
+      onResult?.([...results]);
     }
     return results;
   }

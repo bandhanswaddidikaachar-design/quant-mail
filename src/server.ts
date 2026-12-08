@@ -26,7 +26,9 @@ import {
   extractMessageIds,
   InMemoryMoxClient,
   MoxAdapterError,
+  parseEmailAddress,
   parseMoxOutgoingWebhook,
+  parseRawEmail,
   createMoxWebhookRequestVerifier,
   verifyMoxWebhookGatewayAuth,
   type DomainDnsRecordsInput,
@@ -71,6 +73,7 @@ import {
   renderMtaStsPolicy,
   type ApiKeyRecord,
   type ResendEmailInput,
+  type ResendEmailResult,
 } from './developer-api.js';
 import { TemplateError, type UpdateTemplateInput } from './email-templates.js';
 import {
@@ -1596,24 +1599,40 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   // 24 h, capped at 10 000 entries (oldest evicted first; eviction can reopen a replay window for
   // the evicted key). This only stops identical re-delivery: a token holder can still send new
   // content, which is why the token must stay secret.
+  // This map lives in one process. Running several server processes behind one webhook URL lets
+  // a replay that lands on a different process through; inbound mail is still deduped by
+  // Message-ID in the inbox, but outgoing events would be processed again. Move this into the
+  // shared sqlite store before running more than one process.
   const BEARER_REPLAY_TTL_MS = 24 * 60 * 60 * 1000;
   const BEARER_REPLAY_MAX_ENTRIES = 10_000;
   const bearerReplaySeen = new Map<string, number>();
+  // The inbound replay key is built only here. The pending Mox inbound payload fix (the route
+  // around the Mox webhook handler) changes the body field names; update the field reads below
+  // in this one place when it lands.
   const bearerReplayKey = (route: string, rawBuf: Buffer): string => {
     const bodyHash = createHash('sha256').update(rawBuf).digest('hex');
     if (route === 'inbound') {
-      // Inbound mail: the same Message-ID for the same owner is the same delivery.
+      // Inbound mail: the same Message-ID from the same sender to the same owner account is the
+      // same delivery. This matches the inbox dedupe key, so a different sender reusing a
+      // Message-ID is not mistaken for a replay. Message-IDs are compared exactly.
       try {
         const parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
-        const ownerId = typeof parsed['ownerId'] === 'string' ? parsed['ownerId'].trim() : '';
-        let messageId = typeof parsed['messageId'] === 'string' ? extractMessageIds(parsed['messageId'])[0] : undefined;
-        if (!messageId && typeof parsed['rawEmail'] === 'string') {
-          const header = /^message-id:[ \t]*(.*(?:\r?\n[ \t].*)*)/im.exec(parsed['rawEmail'].split(/\r?\n\r?\n/)[0] ?? '');
-          messageId = header?.[1] ? extractMessageIds(header[1])[0] : undefined;
+        const text = (name: string): string => (typeof parsed[name] === 'string' ? (parsed[name] as string).trim() : '');
+        const ownerId = text('ownerId');
+        const accountId = text('accountId');
+        let messageId = extractMessageIds(text('messageId') || undefined)[0];
+        let sender = parseEmailAddress(text('from'))?.address ?? '';
+        if (typeof parsed['rawEmail'] === 'string' && parsed['rawEmail'].trim()) {
+          const raw = parseRawEmail(parsed['rawEmail']);
+          // parseRawEmail invents a Message-ID when the header is missing; only use a real one.
+          messageId = extractMessageIds((raw.headers['message-id'] ?? []).join(' '))[0];
+          sender = raw.from?.address ?? '';
         }
-        if (ownerId && messageId) return JSON.stringify(['inbound', ownerId, messageId.toLowerCase()]);
+        if (ownerId && accountId && messageId) {
+          return JSON.stringify(['inbound', ownerId, accountId, sender.toLowerCase(), messageId]);
+        }
       } catch {
-        // Not JSON: fall through to the body hash; the route rejects the body later anyway.
+        // Not JSON or not parseable mail: fall through to the body hash; the route rejects it later.
       }
     }
     // Outgoing delivery events (and inbound bodies without a Message-ID): Mox re-sends the stored
@@ -1644,43 +1663,68 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       bearerReplaySeen.delete(key);
     };
   };
-  /** Verifies a Mox webhook and, on the bearer path, claims it against replay. */
+  /**
+   * Verifies a Mox webhook and, on the bearer path, claims it against replay. A replay is
+   * authenticated but already handled: the caller answers 200 so Mox stops retrying it.
+   */
   const verifyAndClaimMoxWebhook = (
     route: string,
     rawBuf: Buffer,
     req: IncomingMessage,
-  ): { valid: true; release: () => void } | { valid: false; reason: string | undefined } => {
+  ):
+    | { valid: true; replayed: false; release: () => void }
+    | { valid: true; replayed: true }
+    | { valid: false; reason: string | undefined } => {
     const verification = verifyMoxWebhookRequest(rawBuf, req);
     if (!verification.valid) return { valid: false, reason: verification.reason };
     // Signed requests are already replay-checked by moxWebhookVerifier.
-    if (req.headers['x-mox-signature'] !== undefined) return { valid: true, release: () => {} };
+    if (req.headers['x-mox-signature'] !== undefined) return { valid: true, replayed: false, release: () => {} };
     const release = claimBearerDelivery(route, rawBuf);
-    if (!release) return { valid: false, reason: 'REPLAYED_DELIVERY' };
-    return { valid: true, release };
+    if (!release) return { valid: true, replayed: true };
+    return { valid: true, replayed: false, release };
   };
   const idempotency = new IdempotencyStore({ db: sqliteStore?.db });
   /**
    * Runs a send under an optional Idempotency-Key. A matching retry gets the stored response
-   * (with `Idempotent-Replayed: true`) and does not send again. Errors store nothing.
+   * (with `Idempotent-Replayed: true`) and does not send again. A send that fails before
+   * recording progress stores nothing; one that recorded progress (batch items already sent)
+   * resumes from it on retry, so those items are not sent twice.
    */
   const runIdempotentSend = async (
     res: ServerResponse,
     params: { ownerId: string; route: string; key: string | undefined; body: unknown },
-    send: () => Promise<{ statusCode: number; body: unknown }>,
+    send: (ctx: { priorProgress: unknown[]; recordProgress: (progress: unknown[]) => void }) => Promise<{
+      statusCode: number;
+      body: unknown;
+    }>,
   ): Promise<void> => {
     if (!params.key) {
-      const result = await send();
+      const result = await send({ priorProgress: [], recordProgress: () => {} });
       sendJson(res, result.statusCode, result.body);
       return;
     }
     const claim = idempotency.begin(params.ownerId, params.route, params.key, hashIdempotentRequest(params.body));
     if (claim.kind === 'replay') {
+      if (claim.response.stored === false) {
+        // The first response was over the storage cap: report the outcome without re-sending.
+        sendJson(
+          res,
+          claim.response.statusCode,
+          {
+            replayed: true,
+            responseStored: false,
+            message: 'This request already succeeded; its response was too large to store for replay',
+          },
+          { 'idempotent-replayed': 'true' },
+        );
+        return;
+      }
       sendJson(res, claim.response.statusCode, claim.response.body, { 'idempotent-replayed': 'true' });
       return;
     }
     let result: { statusCode: number; body: unknown };
     try {
-      result = await send();
+      result = await send({ priorProgress: claim.priorProgress, recordProgress: claim.recordProgress });
     } catch (error) {
       claim.release();
       throw error;
@@ -3489,6 +3533,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           rejectWebhook(res, verification.reason);
           return;
         }
+        if (verification.replayed) {
+          sendJson(res, 200, { ok: true, duplicate: true, replayed: true });
+          return;
+        }
 
         let ingested;
         try {
@@ -3511,6 +3559,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const verification = verifyAndClaimMoxWebhook('outgoing', rawBuf, req);
         if (!verification.valid) {
           rejectWebhook(res, verification.reason);
+          return;
+        }
+        if (verification.replayed) {
+          sendJson(res, 200, { ok: true, duplicate: true, replayed: true });
           return;
         }
 
@@ -4401,15 +4453,23 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         // (or `idempotencyKey` when the object form { emails, idempotencyKey } is used).
         const batchBodyKey = !Array.isArray(body) ? (body as { idempotencyKey?: unknown }).idempotencyKey : undefined;
         const idempotencyKey = normalizeIdempotencyKey(req.headers['idempotency-key'], batchBodyKey);
-        await runIdempotentSend(res, { ownerId, route: 'POST /v1/emails/batch', key: idempotencyKey, body }, async () => ({
-          statusCode: 201,
-          body: {
-            data: await developerApi.sendBatchEmails(emailList, moxClient, {
-              ownerId,
-              apiKey: authenticatedApiKey,
-            }),
-          },
-        }));
+        await runIdempotentSend(
+          res,
+          { ownerId, route: 'POST /v1/emails/batch', key: idempotencyKey, body },
+          async ({ priorProgress, recordProgress }) => ({
+            statusCode: 201,
+            body: {
+              // Each sent item is recorded under the key before the next one starts, so a retry
+              // after a failure at item N sends only items N..end.
+              data: await developerApi.sendBatchEmails(emailList, moxClient, {
+                ownerId,
+                apiKey: authenticatedApiKey,
+                startResults: priorProgress as ResendEmailResult[],
+                onResult: recordProgress,
+              }),
+            },
+          }),
+        );
         return;
       }
 

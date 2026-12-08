@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   createQuantMailServer,
@@ -10,8 +13,11 @@ import {
   hashIdempotentRequest,
   IdempotencyError,
   IdempotencyStore,
+  MAX_STORED_RESPONSE_BYTES,
   normalizeIdempotencyKey,
+  type IdempotencyClaim,
 } from '../src/idempotency.js';
+import { SqliteMailStore } from '../src/sqlite-store.js';
 
 const BEARER = 'mail-safety-mox-bearer-token-2026';
 const SECRET = 'mail-safety-webhook-secret-2026';
@@ -185,6 +191,86 @@ describe('Idempotency-Key on send routes', () => {
 
     expect(moxClient.deliveries).toHaveLength(3);
   });
+
+  describe('batch progress under one key', () => {
+    const email = (n: number) => ({
+      from: 'founder@quantmail.in',
+      to: [`user${n}@example.com`],
+      subject: `Item ${n}`,
+      html: '<p>x</p>',
+    });
+    const items = [0, 1, 2, 3, 4].map(email);
+
+    /** Makes the Nth (1-based) call to sendMessage throw once, then behave normally. */
+    function failOnceAt(moxClient: InMemoryMoxClient, n: number) {
+      const original = moxClient.sendMessage.bind(moxClient);
+      let calls = 0;
+      moxClient.sendMessage = async (request) => {
+        calls += 1;
+        if (calls === n) throw new Error('relay down');
+        return original(request);
+      };
+    }
+
+    const recipients = (moxClient: InMemoryMoxClient) => moxClient.deliveries.map((d) => d.request.to[0]);
+
+    it('a batch that fails at item 3 is resumed by the retry, which sends only items 3..5 once', async () => {
+      const { app, url, moxClient } = await boot();
+      const apiKey = app.developerApi.createApiKey('usr_batch', { name: 'batch' }).token;
+      const headers = { ...json, authorization: `Bearer ${apiKey}`, 'idempotency-key': 'batch-resume' };
+      const post = () => fetch(`${url}/v1/emails/batch`, { method: 'POST', headers, body: JSON.stringify(items) });
+      failOnceAt(moxClient, 3);
+
+      const failed = await post();
+      expect(failed.status).toBeGreaterThanOrEqual(400);
+      expect(recipients(moxClient)).toEqual(['user0@example.com', 'user1@example.com']);
+
+      const retry = await post();
+      expect(retry.status).toBe(201);
+      expect(retry.headers.get('idempotent-replayed')).toBeNull();
+      expect(recipients(moxClient)).toEqual([0, 1, 2, 3, 4].map((n) => `user${n}@example.com`));
+      const retryJson = (await retry.json()) as { data?: unknown[] } | unknown[];
+      const results = Array.isArray(retryJson) ? retryJson : (retryJson.data ?? []);
+      expect(results).toHaveLength(5);
+
+      // A third attempt replays the full result and sends nothing.
+      const again = await post();
+      expect(again.status).toBe(201);
+      expect(again.headers.get('idempotent-replayed')).toBe('true');
+      expect(moxClient.deliveries).toHaveLength(5);
+    });
+
+    it('a retry after a fully successful batch sends nothing', async () => {
+      const { app, url, moxClient } = await boot();
+      const apiKey = app.developerApi.createApiKey('usr_batch2', { name: 'batch' }).token;
+      const headers = { ...json, authorization: `Bearer ${apiKey}`, 'idempotency-key': 'batch-full' };
+      const post = () => fetch(`${url}/v1/emails/batch`, { method: 'POST', headers, body: JSON.stringify(items) });
+      const first = await post();
+      expect(first.status).toBe(201);
+      expect(moxClient.deliveries).toHaveLength(5);
+      const retry = await post();
+      expect(retry.status).toBe(201);
+      expect(retry.headers.get('idempotent-replayed')).toBe('true');
+      expect(await retry.json()).toEqual(await first.json());
+      expect(moxClient.deliveries).toHaveLength(5);
+    });
+
+    it('a changed batch body under the same key is refused after a partial failure', async () => {
+      const { app, url, moxClient } = await boot();
+      const apiKey = app.developerApi.createApiKey('usr_batch3', { name: 'batch' }).token;
+      const headers = { ...json, authorization: `Bearer ${apiKey}`, 'idempotency-key': 'batch-changed' };
+      failOnceAt(moxClient, 2);
+      const failed = await fetch(`${url}/v1/emails/batch`, { method: 'POST', headers, body: JSON.stringify(items) });
+      expect(failed.status).toBeGreaterThanOrEqual(400);
+      const changed = await fetch(`${url}/v1/emails/batch`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(items.slice(0, 4)),
+      });
+      expect(changed.status).toBe(409);
+      expect(moxClient.deliveries).toHaveLength(1);
+    });
+  });
 });
 
 describe('IdempotencyStore', () => {
@@ -203,19 +289,14 @@ describe('IdempotencyStore', () => {
     claim.complete({ statusCode: 201, body: { id: 1 } });
     claim.release(); // no-op after complete
 
-    expect(store.begin('o', 'r', 'k', hash)).toEqual({ kind: 'replay', response: { statusCode: 201, body: { id: 1 } } });
+    expect(store.begin('o', 'r', 'k', hash)).toEqual({
+      kind: 'replay',
+      response: { statusCode: 201, body: { id: 1 }, stored: true },
+    });
     expect(() => store.begin('o', 'r', 'k', hashIdempotentRequest({ a: 2 }))).toThrow(IdempotencyError);
 
     nowMs += 1001;
     expect(store.begin('o', 'r', 'k', hash).kind).toBe('claimed');
-  });
-
-  it('frees a released key for a retry', () => {
-    const store = new IdempotencyStore();
-    const first = store.begin('o', 'r', 'k', 'h');
-    if (first.kind !== 'claimed') throw new Error('expected claim');
-    first.release();
-    expect(store.begin('o', 'r', 'k', 'h').kind).toBe('claimed');
   });
 
   it('normalizes keys: header wins, blank means none, junk is refused', () => {
@@ -224,8 +305,187 @@ describe('IdempotencyStore', () => {
     expect(normalizeIdempotencyKey(['first', 'second'])).toBe('first');
     expect(normalizeIdempotencyKey(undefined, undefined)).toBeUndefined();
     expect(normalizeIdempotencyKey('')).toBeUndefined();
-    expect(() => normalizeIdempotencyKey('x'.repeat(256))).toThrow(IdempotencyError);
+    expect(() => normalizeIdempotencyKey('x'.repeat(257))).toThrow(IdempotencyError);
+    expect(normalizeIdempotencyKey('x'.repeat(256))).toBe('x'.repeat(256));
     expect(() => normalizeIdempotencyKey(undefined, 42)).toThrow(IdempotencyError);
+  });
+
+  it('frees a released key with no progress for a retry', () => {
+    const store = new IdempotencyStore();
+    const first = store.begin('o', 'r', 'k', 'h');
+    if (first.kind !== 'claimed') throw new Error('expected claim');
+    first.release();
+    const again = store.begin('o', 'r', 'k', 'h');
+    expect(again.kind).toBe('claimed');
+    if (again.kind === 'claimed') expect(again.priorProgress).toEqual([]);
+  });
+
+  it('keeps recorded progress across a release and hands it to the next claim', () => {
+    const store = new IdempotencyStore();
+    const first = claimed(store.begin('o', 'r', 'k', 'h'));
+    first.recordProgress(['a']);
+    first.recordProgress(['a', 'b']);
+    first.release();
+    const second = claimed(store.begin('o', 'r', 'k', 'h'));
+    expect(second.priorProgress).toEqual(['a', 'b']);
+    expect(() => store.begin('o', 'r', 'k', 'other-hash')).toThrow(
+      expect.objectContaining({ code: 'IDEMPOTENCY_KEY_REUSED' }),
+    );
+  });
+
+  it('lets a request take over an expired lease and stops the old claimant', () => {
+    let nowMs = 0;
+    const store = new IdempotencyStore({ leaseMs: 100, now: () => nowMs });
+    const stale = claimed(store.begin('o', 'r', 'k', 'h'));
+    stale.recordProgress(['a']);
+    nowMs += 50;
+    expect(() => store.begin('o', 'r', 'k', 'h')).toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS' }));
+    nowMs += 200;
+    const fresh = claimed(store.begin('o', 'r', 'k', 'h'));
+    expect(fresh.priorProgress).toEqual(['a']);
+    expect(() => stale.recordProgress(['a', 'b'])).toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_CLAIM_LOST' }));
+    stale.complete({ statusCode: 201, body: { from: 'stale' } }); // ignored: no longer the owner
+    fresh.complete({ statusCode: 201, body: { from: 'fresh' } });
+    expect(store.begin('o', 'r', 'k', 'h')).toMatchObject({ kind: 'replay', response: { body: { from: 'fresh' } } });
+  });
+
+  it('strips contentBase64 and marks a response over 64 KiB as not stored', () => {
+    const store = new IdempotencyStore();
+    const small = claimed(store.begin('o', 'r', 'small', 'h'));
+    small.complete({ statusCode: 201, body: { attachments: [{ filename: 'a.txt', contentBase64: 'QUJD' }] } });
+    expect(store.begin('o', 'r', 'small', 'h')).toEqual({
+      kind: 'replay',
+      response: { statusCode: 201, body: { attachments: [{ filename: 'a.txt' }] }, stored: true },
+    });
+
+    const big = claimed(store.begin('o', 'r', 'big', 'h'));
+    big.complete({ statusCode: 201, body: { text: 'x'.repeat(MAX_STORED_RESPONSE_BYTES + 1) } });
+    expect(store.begin('o', 'r', 'big', 'h')).toEqual({
+      kind: 'replay',
+      response: { statusCode: 201, body: null, stored: false },
+    });
+  });
+});
+
+function claimed(claim: IdempotencyClaim): Extract<IdempotencyClaim, { kind: 'claimed' }> {
+  if (claim.kind !== 'claimed') throw new Error('expected a claim');
+  return claim;
+}
+
+describe('IdempotencyStore on sqlite (two processes sharing one file)', () => {
+  let dir: string;
+  let stores: SqliteMailStore[] = [];
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'qm-idem-'));
+    stores = [];
+  });
+
+  afterEach(() => {
+    for (const store of stores) store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const open = (options: { leaseMs?: number; now?: () => number } = {}) => {
+    const sqlite = new SqliteMailStore({ path: join(dir, 'mail.db') });
+    stores.push(sqlite);
+    return new IdempotencyStore({ db: sqlite.db, ...options });
+  };
+
+  it('lets only one process claim a key, and replays the completed response to the other', () => {
+    const a = open();
+    const b = open();
+    const claim = claimed(a.begin('o', 'r', 'k', 'h'));
+    expect(() => b.begin('o', 'r', 'k', 'h')).toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS' }));
+    claim.complete({ statusCode: 201, body: { id: 'eml_1' } });
+    expect(b.begin('o', 'r', 'k', 'h')).toEqual({
+      kind: 'replay',
+      response: { statusCode: 201, body: { id: 'eml_1' }, stored: true },
+    });
+    expect(() => b.begin('o', 'r', 'k', 'other')).toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_KEY_REUSED' }));
+  });
+
+  it('survives a restart: a new store on the same file still replays', () => {
+    const first = open();
+    claimed(first.begin('o', 'r', 'k', 'h')).complete({ statusCode: 202, body: { status: 'SCHEDULED' } });
+    const reopened = open();
+    expect(reopened.begin('o', 'r', 'k', 'h')).toMatchObject({ kind: 'replay', response: { statusCode: 202 } });
+  });
+
+  it('resumes partial progress in another process and deletes a key released with none', () => {
+    const a = open();
+    const b = open();
+    const claim = claimed(a.begin('o', 'r', 'k', 'h'));
+    claim.recordProgress([{ id: 1 }, { id: 2 }]);
+    claim.release();
+    const resumed = claimed(b.begin('o', 'r', 'k', 'h'));
+    expect(resumed.priorProgress).toEqual([{ id: 1 }, { id: 2 }]);
+    resumed.complete({ statusCode: 201, body: { data: [1, 2, 3] } });
+
+    const empty = claimed(a.begin('o', 'r', 'fresh', 'h'));
+    empty.release();
+    expect(claimed(b.begin('o', 'r', 'fresh', 'other-hash')).priorProgress).toEqual([]);
+  });
+
+  it('hands an expired lease to one taker and refuses progress from the stale claimant', () => {
+    let nowMs = 1_000_000;
+    const now = () => nowMs;
+    const a = open({ leaseMs: 100, now });
+    const b = open({ leaseMs: 100, now });
+    const stale = claimed(a.begin('o', 'r', 'k', 'h'));
+    stale.recordProgress(['x']);
+    nowMs += 500;
+    const taker = claimed(b.begin('o', 'r', 'k', 'h'));
+    expect(taker.priorProgress).toEqual(['x']);
+    expect(() => a.begin('o', 'r', 'k', 'h')).toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_REQUEST_IN_PROGRESS' }));
+    expect(() => stale.recordProgress(['x', 'y'])).toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_CLAIM_LOST' }));
+  });
+
+  it('records an oversized response as completed but not stored', () => {
+    const a = open();
+    const b = open();
+    claimed(a.begin('o', 'r', 'k', 'h')).complete({
+      statusCode: 201,
+      body: { text: 'x'.repeat(MAX_STORED_RESPONSE_BYTES + 1) },
+    });
+    expect(b.begin('o', 'r', 'k', 'h')).toEqual({
+      kind: 'replay',
+      response: { statusCode: 201, body: null, stored: false },
+    });
+  });
+
+  it('fails closed with 503 when the store cannot be read', () => {
+    const a = open();
+    stores.pop()?.close();
+    expect(() => a.begin('o', 'r', 'k', 'h')).toThrow(expect.objectContaining({ code: 'IDEMPOTENCY_STORE_UNAVAILABLE', statusCode: 503 }));
+  });
+});
+
+describe('oversized response replay over HTTP', () => {
+  it('answers a retry of a send whose response was too large with responseStored=false and does not resend', async () => {
+    const { url, moxClient } = await boot();
+    const post = () =>
+      fetch(`${url}/v1/mail/send`, {
+        method: 'POST',
+        headers: { ...json, 'idempotency-key': 'big-response' },
+        body: JSON.stringify({
+          ownerId: 'usr_big',
+          from: 'big@quantmail.in',
+          to: ['friend@example.com'],
+          subject: 'Large',
+          body: 'y'.repeat(MAX_STORED_RESPONSE_BYTES + 1024),
+        }),
+      });
+    const first = await post();
+    expect(first.status).toBe(201);
+    const firstText = await first.text();
+    const retry = await post();
+    expect(retry.status).toBe(201);
+    expect(retry.headers.get('idempotent-replayed')).toBe('true');
+    if (Buffer.byteLength(firstText, 'utf8') > MAX_STORED_RESPONSE_BYTES) {
+      expect(await retry.json()).toMatchObject({ replayed: true, responseStored: false });
+    }
+    expect(moxClient.deliveries).toHaveLength(1);
   });
 });
 
@@ -249,23 +509,37 @@ describe('Mox bearer webhook replay protection', () => {
       Extra: {},
     });
 
-  it('accepts an outgoing delivery once and refuses an identical replay', async () => {
-    const { url } = await boot();
+  const replayedBody = { ok: true, duplicate: true, replayed: true };
+
+  it('accepts an outgoing delivery once and answers an identical replay 200 without reprocessing', async () => {
+    const { app, url } = await boot();
     const body = outgoing('2026-12-08T10:00:00Z');
     const first = await fetch(`${url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body });
     expect(first.status).toBe(200);
     const replay = await fetch(`${url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body });
-    expect(replay.status).toBe(401);
-    const err = await errorOf(replay);
-    expect(err.code).toBe('INVALID_WEBHOOK_SIGNATURE');
-    expect(err.reason).toBe('REPLAYED_DELIVERY');
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(replayedBody);
     // The ownerId query parameter does not open a new replay window.
     const viaQuery = await fetch(`${url}/v1/webhooks/mox/outgoing?ownerId=usr_x`, {
       method: 'POST',
       headers: bearer,
       body,
     });
-    expect(viaQuery.status).toBe(401);
+    expect(viaQuery.status).toBe(200);
+    expect(await viaQuery.json()).toEqual(replayedBody);
+    expect(app.developerApi.listSuppressions('usr_x')).toHaveLength(0);
+  });
+
+  it('still rejects a replay with a wrong bearer token (401)', async () => {
+    const { url } = await boot();
+    const body = outgoing('2026-12-08T11:00:00Z');
+    expect((await fetch(`${url}/v1/webhooks/mox/outgoing`, { method: 'POST', headers: bearer, body })).status).toBe(200);
+    const forged = await fetch(`${url}/v1/webhooks/mox/outgoing`, {
+      method: 'POST',
+      headers: { ...json, authorization: 'Bearer wrong-token-wrong-token-wrong' },
+      body,
+    });
+    expect(forged.status).toBe(401);
   });
 
   it('still accepts distinct events for the same queued message', async () => {
@@ -276,9 +550,9 @@ describe('Mox bearer webhook replay protection', () => {
     }
   });
 
-  it('refuses an inbound re-delivery of the same Message-ID even with a changed body', async () => {
-    const { url } = await boot();
-    const inbound = (subject: string) =>
+  it('answers an inbound re-delivery of the same Message-ID 200 even with a changed body', async () => {
+    const { app, url } = await boot();
+    const inbound = (subject: string, extra: Record<string, string> = {}) =>
       JSON.stringify({
         ownerId: 'usr_founder',
         accountId: 'acc_relay',
@@ -287,12 +561,44 @@ describe('Mox bearer webhook replay protection', () => {
         subject,
         body: 'hello',
         messageId: '<inbound-replay@example.org>',
+        ...extra,
       });
     const first = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: inbound('one') });
     expect(first.status).toBe(201);
     const replay = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: inbound('two') });
-    expect(replay.status).toBe(401);
-    expect((await errorOf(replay)).reason).toBe('REPLAYED_DELIVERY');
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toEqual(replayedBody);
+
+    // Same Message-ID to another account of the owner, or from another sender, is new mail.
+    const otherAccount = await fetch(`${url}/v1/webhooks/mox`, {
+      method: 'POST',
+      headers: bearer,
+      body: inbound('three', { accountId: 'acc_second' }),
+    });
+    expect(otherAccount.status).toBe(201);
+    const otherSender = await fetch(`${url}/v1/webhooks/mox`, {
+      method: 'POST',
+      headers: bearer,
+      body: inbound('four', { from: 'Mallory <mallory@evil.example>' }),
+    });
+    expect(otherSender.status).toBe(201);
+    expect(app.inbox.listThreads({ ownerId: 'usr_founder' }).flatMap((t) => t.messages ?? [])).toHaveLength(3);
+  });
+
+  it('keys raw RFC 5322 inbound deliveries by the parsed Message-ID and sender', async () => {
+    const { url } = await boot();
+    const raw = (from: string, subject: string) =>
+      JSON.stringify({
+        ownerId: 'usr_founder',
+        accountId: 'acc_relay',
+        rawEmail: [`From: ${from}`, 'To: founder@quantmail.in', `Subject: ${subject}`, 'Message-ID: <raw-replay@example.org>', '', 'x'].join(
+          '\r\n',
+        ),
+      });
+    const post = (body: string) => fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body });
+    expect((await post(raw('a@example.org', 'one'))).status).toBe(201);
+    expect((await post(raw('a@example.org', 'two'))).status).toBe(200);
+    expect((await post(raw('b@example.org', 'three'))).status).toBe(201);
   });
 
   it('releases the claim when processing fails so Mox can retry', async () => {

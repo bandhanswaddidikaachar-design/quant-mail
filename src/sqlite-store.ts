@@ -616,15 +616,21 @@ CREATE TABLE IF NOT EXISTS unsubscribes (
   PRIMARY KEY (owner_id, email)
 );
 
--- Idempotency-Key results for send routes (see src/idempotency.ts). Rows expire after 24 h.
+-- Idempotency-Key claims and results for send routes (see src/idempotency.ts). Rows expire after 24 h.
+-- state: in_progress (claim_id holds it until lease_until), partial (progress_json kept for a resume),
+-- completed (status_code + response_json; response_json is NULL when the body was over the size cap).
 CREATE TABLE IF NOT EXISTS idempotency_keys (
   scope_key TEXT PRIMARY KEY,
   owner_id TEXT NOT NULL,
   route TEXT NOT NULL,
   idempotency_key TEXT NOT NULL,
   request_hash TEXT NOT NULL,
-  status_code INTEGER NOT NULL,
-  response_json TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'in_progress',
+  status_code INTEGER,
+  response_json TEXT,
+  progress_json TEXT NOT NULL DEFAULT '[]',
+  claim_id TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL
 );

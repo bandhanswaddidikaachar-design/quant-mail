@@ -1245,8 +1245,10 @@ export class SmartInboxEngine {
     // Inbound dedupe: a webhook retry, an IMAP re-sync, or the same mail arriving over two paths
     // carries the same Message-ID. Keep one copy per owner and direction, so a message the owner
     // sent to themself still gets both its SENT and its INBOX copy. Drafts are never deduped.
+    // The sender address is part of the match, so a third party who reuses (or guesses) a real
+    // Message-ID cannot suppress delivery of a different sender's mail.
     if (messageIdFromSource && explicitFolder !== 'DRAFTS') {
-      const existing = this.findMessageByRfcId(ownerId, accountId, messageId, explicitFolder === 'SENT');
+      const existing = this.findMessageByRfcId(ownerId, accountId, messageId, from.address, explicitFolder === 'SENT');
       if (existing) {
         return {
           message: { ...existing.message },
@@ -2306,17 +2308,20 @@ export class SmartInboxEngine {
     ownerId: string,
     accountId: string,
     messageId: string,
+    fromAddress: string,
     sent: boolean,
   ): { message: StoredMailMessage; thread: MailThreadSummary } | undefined {
     const threadId = this.ownerMessageIdToThreadId.get(ownerId)?.get(messageId);
     if (!threadId) return undefined;
     const thread = this.threads.get(threadId);
     if (!thread || thread.ownerId !== ownerId) return undefined;
+    const sender = fromAddress.trim().toLowerCase();
     // The index also maps In-Reply-To/References ids, so confirm an actual stored copy.
     const message = thread.messages.find(
       (m) =>
         m.messageId === messageId &&
         m.accountId === accountId &&
+        (m.from?.address ?? '').trim().toLowerCase() === sender &&
         m.folder !== 'DRAFTS' &&
         (m.folder === 'SENT') === sent,
     );
