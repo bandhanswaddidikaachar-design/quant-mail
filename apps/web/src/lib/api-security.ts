@@ -25,12 +25,9 @@ export const CLIENT_LABEL = 'QuantMail web';
 
 /** ApiError plus the server's retry hint for 429 responses. */
 export class ApiSecurityError extends ApiError {
-  readonly retryAfterSeconds?: number;
-
   constructor(message: string, status: number, code: string, retryAfterSeconds?: number) {
-    super(message, status, code);
+    super(message, status, code, retryAfterSeconds);
     this.name = 'ApiSecurityError';
-    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -92,7 +89,7 @@ async function securityRequest<T>(path: string, options: SecurityRequestOptions 
 /** One sentence for a 429, using the server's retry hint. Null for any other error. */
 export function rateLimitMessage(err: unknown): string | null {
   if (!(err instanceof ApiError) || err.status !== 429) return null;
-  const seconds = err instanceof ApiSecurityError ? err.retryAfterSeconds : undefined;
+  const seconds = err.retryAfterSeconds;
   if (typeof seconds === 'number' && seconds > 0) {
     const minutes = Math.max(1, Math.ceil(seconds / 60));
     return `Too many attempts. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`;

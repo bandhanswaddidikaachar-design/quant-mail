@@ -15,7 +15,15 @@ import {
 } from '@/lib/api-security';
 import { errorMessage } from '@/lib/api-settings';
 import { isPasskeyCancelled, isPasskeySupported } from '@/lib/webauthn';
+import ConfirmDialog from './ConfirmDialog';
 import { LoadError, Loading } from './settings/parts';
+
+interface PendingConfirm {
+  title: string;
+  message: string;
+  confirmLabel: string;
+  run: () => Promise<void>;
+}
 
 function shortDate(value: string): string {
   const date = new Date(value);
@@ -47,6 +55,7 @@ export default function SecuritySettings() {
   const [renameValue, setRenameValue] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState<string | null>(null);
+  const [pending, setPending] = useState<PendingConfirm | null>(null);
 
   const loadSessions = useCallback(async () => {
     setSessionsError(null);
@@ -72,8 +81,15 @@ export default function SecuritySettings() {
     void loadPasskeys();
   }, [loadPasskeys, loadSessions]);
 
-  const removeSession = async (session: AccountSession) => {
-    if (!window.confirm(`Sign out of ${session.deviceLabel}?`)) return;
+  const removeSession = (session: AccountSession) =>
+    setPending({
+      title: 'Sign out of this device?',
+      message: `${session.deviceLabel} will be signed out of QuantMail.`,
+      confirmLabel: 'Sign out',
+      run: () => performRemoveSession(session),
+    });
+
+  const performRemoveSession = async (session: AccountSession) => {
     setBusy(`session:${session.id}`);
     setStatus(null);
     setSessionActionError(null);
@@ -107,8 +123,15 @@ export default function SecuritySettings() {
     }
   };
 
-  const removeEverySession = async () => {
-    if (!window.confirm('Sign out of QuantMail on every device, including this one?')) return;
+  const removeEverySession = () =>
+    setPending({
+      title: 'Sign out everywhere?',
+      message: 'You will be signed out of QuantMail on every device, including this one.',
+      confirmLabel: 'Sign out everywhere',
+      run: performRemoveEverySession,
+    });
+
+  const performRemoveEverySession = async () => {
     setBusy('sessions:all');
     setStatus(null);
     setSessionActionError(null);
@@ -144,8 +167,15 @@ export default function SecuritySettings() {
     }
   };
 
-  const removePasskey = async (passkey: Passkey) => {
-    if (!window.confirm(`Remove ${passkey.name}? You will no longer be able to sign in with it.`)) return;
+  const removePasskey = (passkey: Passkey) =>
+    setPending({
+      title: 'Remove this passkey?',
+      message: `You will no longer be able to sign in with ${passkey.name}.`,
+      confirmLabel: 'Remove',
+      run: () => performRemovePasskey(passkey),
+    });
+
+  const performRemovePasskey = async (passkey: Passkey) => {
     setBusy(`passkey:remove:${passkey.id}`);
     setStatus(null);
     setPasskeyActionError(null);
@@ -213,7 +243,8 @@ export default function SecuritySettings() {
                     type="button"
                     className="qs-btn sm"
                     disabled={busy !== null}
-                    onClick={() => void removeSession(session)}
+                    aria-label={`Sign out of ${session.deviceLabel}, last active ${lastActive(session.lastSeenAt)}`}
+                    onClick={() => removeSession(session)}
                   >
                     Sign out
                   </button>
@@ -234,7 +265,7 @@ export default function SecuritySettings() {
               type="button"
               className="qs-btn danger solid"
               disabled={busy !== null}
-              onClick={() => void removeEverySession()}
+              onClick={removeEverySession}
             >
               Sign out everywhere
             </button>
@@ -323,6 +354,7 @@ export default function SecuritySettings() {
                     type="button"
                     className="qs-btn sm"
                     disabled={busy !== null}
+                    aria-label={`Rename passkey ${passkey.name}`}
                     onClick={() => {
                       setRenamingId(passkey.id);
                       setRenameValue(passkey.name);
@@ -335,7 +367,8 @@ export default function SecuritySettings() {
                     type="button"
                     className="qs-btn sm danger"
                     disabled={busy !== null}
-                    onClick={() => void removePasskey(passkey)}
+                    aria-label={`Remove passkey ${passkey.name}`}
+                    onClick={() => removePasskey(passkey)}
                   >
                     Remove
                   </button>
@@ -353,6 +386,21 @@ export default function SecuritySettings() {
           </div>
         </>
       )}
+
+      {pending ? (
+        <ConfirmDialog
+          title={pending.title}
+          message={pending.message}
+          confirmLabel={pending.confirmLabel}
+          danger
+          onCancel={() => setPending(null)}
+          onConfirm={() => {
+            const run = pending.run;
+            setPending(null);
+            return run();
+          }}
+        />
+      ) : null}
     </>
   );
 }
