@@ -3,6 +3,7 @@
  * Seamlessly connects to local development, Android emulator, iOS simulator, or production endpoints.
  */
 
+import { Platform } from 'react-native';
 import {
   Account,
   AccountCreateInput,
@@ -33,17 +34,37 @@ export const DEFAULT_API_BASE_URL = 'https://api.quantmail.in';
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(message: string, status: number, code: string) {
+  /** Set on 429 responses (error.retryAfterSeconds or the Retry-After header). */
+  readonly retryAfterSeconds?: number;
+  constructor(message: string, status: number, code: string, retryAfterSeconds?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
 export function isApiError(err: unknown): err is ApiError {
   return err instanceof ApiError;
 }
+
+/** A public auth endpoint never turns a 401 into a global sign-out (a wrong code must stay local). */
+const PUBLIC_AUTH_ENDPOINTS = new Set([
+  '/v1/auth/login',
+  '/v1/auth/password/forgot',
+  '/v1/auth/password/reset',
+  '/v1/auth/signup/start',
+  '/v1/auth/signup/verify',
+  '/v1/auth/signup/complete',
+  '/v1/auth/check-handle',
+  '/v1/auth/passkeys/login/options',
+  '/v1/auth/passkeys/login/verify',
+]);
+
+/** Sent on every request so the server can label sessions per app/platform. */
+const CLIENT_LABEL =
+  Platform.OS === 'ios' ? 'QuantMail for iOS' : Platform.OS === 'android' ? 'QuantMail for Android' : 'QuantMail web';
 
 export interface ApiClientConfig {
   baseUrl?: string;
@@ -222,6 +243,7 @@ export class ApiClient {
     const headers: Record<string, string> = {
       'Accept': 'application/json',
       'Content-Type': 'application/json',
+      'x-quantmail-client': CLIENT_LABEL,
       ...(this.ownerId ? { 'x-quant-owner-id': this.ownerId } : {}),
       ...(effectiveToken ? { 'Authorization': `Bearer ${effectiveToken}` } : {}),
       ...(options.headers || {}),
@@ -240,9 +262,10 @@ export class ApiClient {
 
       if (!response.ok) {
         let errBody: {
-          error?: string | { code?: string; message?: string };
+          error?: string | { code?: string; message?: string; retryAfterSeconds?: number };
           message?: string;
           code?: string;
+          retryAfterSeconds?: number;
         } = {};
         try {
           errBody = await response.json();
@@ -256,12 +279,22 @@ export class ApiClient {
           (typeof errBody.error === 'string' ? errBody.error : undefined) ||
           `HTTP ${response.status} ${response.statusText}`;
         const code = nested?.code || errBody.code || `HTTP_${response.status}`;
+        const headerRetry = Number(response.headers.get('retry-after'));
+        const retryAfterSeconds =
+          typeof nested?.retryAfterSeconds === 'number'
+            ? nested.retryAfterSeconds
+            : typeof errBody.retryAfterSeconds === 'number'
+              ? errBody.retryAfterSeconds
+              : Number.isFinite(headerRetry) && headerRetry > 0
+                ? headerRetry
+                : undefined;
         // A rejected session token ends the session everywhere: clearing storage notifies
-        // the root navigator, which returns to sign-in. Login failures carry no token.
-        if (response.status === 401 && sessionToken && endpoint !== '/v1/auth/login') {
+        // the root navigator, which returns to sign-in. Public auth endpoints (login, forgot/
+        // reset password, ...) never carry a usable token, so their failures stay local.
+        if (response.status === 401 && sessionToken && !PUBLIC_AUTH_ENDPOINTS.has(endpoint)) {
           await this.clearSession();
         }
-        throw new ApiError(message, response.status, code);
+        throw new ApiError(message, response.status, code, retryAfterSeconds);
       }
 
       if (response.status === 204) {
@@ -686,6 +719,26 @@ export class ApiClient {
     const res = await this.request<AuthSessionResponse & { accounts?: Account[] }>('/v1/auth/login', {
       method: 'POST',
       body: { identifier: identifier.trim().toLowerCase(), password },
+    });
+    return this.persistSession(res, res.accounts ?? []);
+  }
+
+  /**
+   * Completes a code-based password reset. The server returns a fresh session, so the user
+   * lands signed in exactly like login (every other session is revoked by the server).
+   */
+  async resetPassword(params: {
+    identifier: string;
+    code: string;
+    newPassword: string;
+  }): Promise<AuthSessionResponse> {
+    const res = await this.request<AuthSessionResponse & { accounts?: Account[] }>('/v1/auth/password/reset', {
+      method: 'POST',
+      body: {
+        identifier: params.identifier.trim().toLowerCase(),
+        code: params.code.trim(),
+        newPassword: params.newPassword,
+      },
     });
     return this.persistSession(res, res.accounts ?? []);
   }

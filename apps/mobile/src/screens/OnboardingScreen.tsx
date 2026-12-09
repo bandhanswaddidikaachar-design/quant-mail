@@ -11,6 +11,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
   BackHandler,
   KeyboardAvoidingView,
   Platform,
@@ -24,6 +25,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, Mail } from 'lucide-react-native';
 import { ApiError, apiClient, AuthSessionResponse } from '../lib/api-client';
 import { errorText } from '../lib/api-settings';
+import { forgotPassword, rateLimitText, resetPassword } from '../lib/api-security';
 import { isValidEmail } from '../lib/mail-utils';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
@@ -32,6 +34,8 @@ type Step =
   | 'welcome'
   | 'signin-id'
   | 'signin-password'
+  | 'reset-id'
+  | 'reset-code'
   | 'su-handle'
   | 'su-email'
   | 'su-code'
@@ -47,6 +51,8 @@ const HANDLE_RE = /^[a-z0-9](?:[a-z0-9._-]{1,28}[a-z0-9])$/;
 const PREVIOUS: Partial<Record<Step, Step>> = {
   'signin-id': 'welcome',
   'signin-password': 'signin-id',
+  'reset-id': 'signin-password',
+  'reset-code': 'reset-id',
   'su-handle': 'welcome',
   'su-email': 'su-handle',
   'su-code': 'su-email',
@@ -57,7 +63,10 @@ const PREVIOUS: Partial<Record<Step, Step>> = {
 const HELP: Record<Step, string> = {
   welcome: 'Create a free @quantmail.in address, or sign in if you already have one.',
   'signin-id': 'Enter your QuantMail address (name@quantmail.in), your username, or the email you signed up with.',
-  'signin-password': 'Passwords are case sensitive. Password reset is not available yet.',
+  'signin-password': 'Passwords are case sensitive.',
+  'reset-id':
+    'Enter your QuantMail address, your username, or the email you signed up with. We will send a code if an account matches.',
+  'reset-code': 'The code expires after 15 minutes. Check your spam folder if it does not arrive.',
   'su-handle':
     'Your address can use 3 to 30 lowercase letters, numbers, dots, dashes or underscores. It must start and end with a letter or number.',
   'su-email': 'We send a one-time code to this email to confirm you are a real person. It becomes your recovery email.',
@@ -76,8 +85,9 @@ function normalizeHandle(value: string): string {
 
 function serverMessage(err: unknown): string {
   if (err instanceof FlowError) return err.message;
+  const rateLimited = rateLimitText(err);
+  if (rateLimited) return rateLimited;
   if (err instanceof ApiError) {
-    if (err.status === 429) return 'Too many attempts. Wait a moment and try again.';
     if (err.code === 'INVALID_VERIFICATION_CODE') return 'That code is incorrect or has expired.';
     if (err.code === 'INVALID_EMAIL') return 'Enter a valid email address.';
     if (err.status >= 500) return 'QuantMail had a problem. Try again in a moment.';
@@ -97,6 +107,11 @@ export function OnboardingScreen(): React.ReactNode {
 
   const [identifier, setIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+
+  const [resetId, setResetId] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [resetConfirm, setResetConfirm] = useState('');
 
   const [handle, setHandle] = useState('');
   const [recoveryEmail, setRecoveryEmail] = useState('');
@@ -155,6 +170,9 @@ export function OnboardingScreen(): React.ReactNode {
   const signinChip = identifier.includes('@')
     ? identifier.trim().toLowerCase()
     : `${normalizeHandle(identifier)}@${QUANT_DOMAIN}`;
+  const resetChip = resetId.includes('@')
+    ? resetId.trim().toLowerCase()
+    : `${normalizeHandle(resetId)}@${QUANT_DOMAIN}`;
 
   const submitSigninId = () => {
     if (!identifier.trim()) {
@@ -176,6 +194,56 @@ export function OnboardingScreen(): React.ReactNode {
         }
         throw err;
       }
+    });
+
+  // --------------------------------------------------------------------------
+  // Forgot password (code to the recovery email, then a new password)
+  // --------------------------------------------------------------------------
+
+  const startReset = () => {
+    setResetId(identifier.trim());
+    setResetCode('');
+    setResetNewPassword('');
+    setResetConfirm('');
+    setResendIn(0);
+    go('reset-id');
+  };
+
+  const sendResetCode = () =>
+    run(async () => {
+      const id = resetId.trim();
+      if (!id) throw new FlowError('Enter your QuantMail address, username or email.');
+      await forgotPassword(id);
+      setResetCode('');
+      setResendIn(RESEND_SECONDS);
+      if (step !== 'reset-code') go('reset-code');
+    });
+
+  const submitReset = () =>
+    run(async () => {
+      const id = resetId.trim();
+      if (!id) throw new FlowError('Enter your QuantMail address, username or email.');
+      if (resetCode.length !== 6) throw new FlowError('Enter the 6-digit code.');
+      if (resetNewPassword.length < MIN_PASSWORD_LENGTH) {
+        throw new FlowError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
+      }
+      if (resetNewPassword !== resetConfirm) throw new FlowError('The passwords do not match.');
+      try {
+        // Stores the returned session, so the app switches to the mailbox on success.
+        await resetPassword({ identifier: id, code: resetCode, newPassword: resetNewPassword });
+      } catch (err) {
+        if (err instanceof ApiError) {
+          if (err.code === 'INVALID_CODE') throw new FlowError('That code is wrong or has expired.');
+          if (err.code === 'WEAK_PASSWORD') {
+            throw new FlowError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
+          }
+        }
+        throw err;
+      }
+      setResetCode('');
+      setResetNewPassword('');
+      setResetConfirm('');
+      Alert.alert('Password changed', 'You were signed out of your other devices.');
     });
 
   const submitHandle = () =>
@@ -257,9 +325,11 @@ export function OnboardingScreen(): React.ReactNode {
   const chip =
     step === 'signin-password'
       ? signinChip
-      : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
-        ? newAddress
-        : null;
+      : step === 'reset-id' || step === 'reset-code'
+        ? resetChip
+        : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
+          ? newAddress
+          : null;
 
   const reveal = (
     <TouchableOpacity
@@ -276,7 +346,7 @@ export function OnboardingScreen(): React.ReactNode {
   return (
     <KeyboardAvoidingView
       style={styles.root}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
     >
       <View style={[styles.topbar, { paddingTop: insets.top + spacing.xs }]}>
         <TouchableOpacity
@@ -371,8 +441,103 @@ export function OnboardingScreen(): React.ReactNode {
               trailing={reveal}
               onSubmitEditing={() => void submitSigninPassword()}
             />
+            <View style={styles.forgotRow}>
+              <TouchableOpacity
+                onPress={startReset}
+                accessibilityRole="button"
+                accessibilityLabel="Forgot password?"
+                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              >
+                <Text style={styles.link}>Forgot password?</Text>
+              </TouchableOpacity>
+            </View>
             <ErrorLine message={error} />
             <Primary label="Sign in" busy={busy} onPress={() => void submitSigninPassword()} />
+          </>
+        ) : null}
+
+        {step === 'reset-id' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Reset your password
+            </Text>
+            <Text style={styles.helper}>
+              We'll email a 6-digit code to the recovery email on your account.
+            </Text>
+            <Field
+              label="Email or username"
+              value={resetId}
+              onChangeText={setResetId}
+              keyboardType="email-address"
+              textContentType="username"
+              autoComplete="username"
+              onSubmitEditing={() => void sendResetCode()}
+            />
+            <ErrorLine message={error} />
+            <Primary label="Send code" busy={busy} onPress={() => void sendResetCode()} />
+          </>
+        ) : null}
+
+        {step === 'reset-code' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Enter code
+            </Text>
+            <Text style={styles.helper}>If an account exists, we sent a code. It expires in 15 minutes.</Text>
+            <Field
+              label="Code"
+              value={resetCode}
+              onChangeText={(value) => setResetCode(value.replace(/\D/g, '').slice(0, 6))}
+              keyboardType="number-pad"
+              textContentType="oneTimeCode"
+              autoComplete="sms-otp"
+              maxLength={6}
+              code
+              autoFocus
+              onSubmitEditing={() => void submitReset()}
+            />
+            <Field
+              label="New password"
+              value={resetNewPassword}
+              onChangeText={setResetNewPassword}
+              secureTextEntry={!showPassword}
+              textContentType="newPassword"
+              autoComplete="password-new"
+              autoFocus={false}
+              trailing={reveal}
+            />
+            <Text style={styles.small}>At least {MIN_PASSWORD_LENGTH} characters.</Text>
+            <Field
+              label="Confirm new password"
+              value={resetConfirm}
+              onChangeText={setResetConfirm}
+              secureTextEntry={!showPassword}
+              textContentType="newPassword"
+              autoComplete="password-new"
+              autoFocus={false}
+              onSubmitEditing={() => void submitReset()}
+            />
+            <ErrorLine message={error} />
+            <View style={styles.linkRow}>
+              {resendIn > 0 ? (
+                <Text style={styles.muted}>Resend code in {resendIn}s</Text>
+              ) : (
+                <TouchableOpacity
+                  onPress={() => void sendResetCode()}
+                  disabled={busy}
+                  accessibilityRole="button"
+                  accessibilityLabel="Resend code"
+                >
+                  <Text style={styles.link}>Resend code</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+            <Primary
+              label="Reset password"
+              busy={busy}
+              disabled={resetCode.length !== 6}
+              onPress={() => void submitReset()}
+            />
           </>
         ) : null}
 
@@ -719,6 +884,7 @@ const useStyles = makeStyles((c) => ({
   trailing: { paddingLeft: spacing.sm },
   error: { color: c.danger, fontSize: typography.fontSizes.sm, lineHeight: 19, marginBottom: spacing.md },
   linkRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', marginBottom: spacing.lg },
+  forgotRow: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: -spacing.sm, marginBottom: spacing.base },
   link: { color: c.accent, fontSize: typography.fontSizes.base, fontWeight: typography.fontWeights.medium },
   muted: { color: c.muted, fontSize: typography.fontSizes.base },
   small: { color: c.muted, fontSize: typography.fontSizes.sm, marginTop: -spacing.sm, marginBottom: spacing.base },

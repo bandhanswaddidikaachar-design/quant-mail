@@ -83,6 +83,8 @@ import {
   type ThemeMode,
   type ThemePrefs,
 } from '@/lib/api-settings';
+import { revokeOtherSessions } from '@/lib/api-security';
+import SecuritySettings from './SecuritySettings';
 import RulesPage from './settings/RulesPage';
 import SharedCalendarsPage from './settings/SharedCalendarsPage';
 import CalendarEventsPage from './settings/CalendarEventsPage';
@@ -97,6 +99,7 @@ type GroupKey = 'account' | 'general' | 'mail' | 'calendar' | 'people';
 export type SettingsPage =
   | 'account-profile'
   | 'account-security'
+  | 'account-login-security'
   | 'account-accounts'
   | 'general-language'
   | 'general-appearance'
@@ -138,6 +141,7 @@ interface PageDef {
 const PAGES: PageDef[] = [
   { key: 'account-profile', group: 'account', label: 'Your account', icon: User, keywords: 'profile name address email recovery sign out' },
   { key: 'account-security', group: 'account', label: 'Password', icon: Lock, keywords: 'security change password sign in' },
+  { key: 'account-login-security', group: 'account', label: 'Security', icon: Shield, keywords: 'security sessions devices passkeys sign out' },
   { key: 'account-accounts', group: 'account', label: 'Mail accounts', icon: Mail, keywords: 'connected accounts add account mailbox' },
   { key: 'general-language', group: 'general', label: 'Language and time', icon: Globe, keywords: 'language time zone region locale' },
   { key: 'general-appearance', group: 'general', label: 'Appearance', icon: Palette, keywords: 'theme light dark system density roomy compact cozy comfortable' },
@@ -473,6 +477,7 @@ export default function SettingsModal({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [signOutOtherDevices, setSignOutOtherDevices] = useState(true);
   const [passwordError, setPasswordError] = useState<string | null>(null);
 
   const [busy, setBusy] = useState<string | null>(null);
@@ -542,6 +547,7 @@ export default function SettingsModal({
     setCurrentPassword('');
     setNewPassword('');
     setConfirmPassword('');
+    setSignOutOtherDevices(true);
     setPasswordError(null);
     setSignatureDirty(false);
     setAutoDirty(false);
@@ -644,16 +650,29 @@ export default function SettingsModal({
     setBusy('password');
     try {
       await changePassword(currentPassword, newPassword);
+      let revokeFailed = false;
+      if (signOutOtherDevices) {
+        try {
+          await revokeOtherSessions();
+        } catch {
+          revokeFailed = true;
+        }
+      }
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
-      showToast('Password changed');
+      showToast(
+        revokeFailed
+          ? 'Your password was changed, but other devices could not be signed out. Try again from Security.'
+          : 'Password changed',
+        revokeFailed ? 'error' : 'ok',
+      );
     } catch (err) {
       setPasswordError(errorMessage(err, 'Couldn’t change your password.'));
     } finally {
       setBusy(null);
     }
-  }, [confirmPassword, currentPassword, newPassword, showToast]);
+  }, [confirmPassword, currentPassword, newPassword, showToast, signOutOtherDevices]);
 
   const addLabel = useCallback(async () => {
     const name = newLabel.trim();
@@ -899,6 +918,15 @@ export default function SettingsModal({
           onChange={(event) => setConfirmPassword(event.target.value)}
         />
       </label>
+      <label className="qs-inline">
+        <input
+          type="checkbox"
+          checked={signOutOtherDevices}
+          disabled={busy === 'password'}
+          onChange={(event) => setSignOutOtherDevices(event.target.checked)}
+        />
+        <span>Sign out of other devices</span>
+      </label>
       {passwordError ? (
         <div className="qs-field-error" role="alert">
           {passwordError}
@@ -916,6 +944,8 @@ export default function SettingsModal({
       </div>
     </form>
   );
+
+  const renderSecuritySettings = () => <SecuritySettings />;
 
   const renderAccounts = () => (
     <>
@@ -1736,6 +1766,7 @@ export default function SettingsModal({
   const body: Record<SettingsPage, () => ReactNode> = {
     'account-profile': renderProfile,
     'account-security': renderSecurity,
+    'account-login-security': renderSecuritySettings,
     'account-accounts': renderAccounts,
     'general-language': renderLanguage,
     'general-appearance': renderAppearance,

@@ -35,6 +35,7 @@ import {
   Search,
   Server,
   Shield,
+  ShieldCheck,
   Sliders,
   SquarePen,
   Tag,
@@ -87,10 +88,11 @@ import { AutoRepliesScreen } from './settings/AutoRepliesScreen';
 import { CalendarPrefsScreen } from './settings/CalendarPrefsScreen';
 import { AppearanceScreen } from './settings/AppearanceScreen';
 import { ChangePasswordScreen } from './settings/ChangePasswordScreen';
+import { SecurityScreen } from './settings/SecurityScreen';
 import { saveErrorText } from './settings/SubScreenShell';
 
 /** Sub-screens rendered inside this screen (the navigator has no routes for them). */
-type PageName = 'signature' | 'autoReply' | 'calendar' | 'appearance' | 'password' | null;
+type PageName = 'signature' | 'autoReply' | 'calendar' | 'appearance' | 'password' | 'security' | null;
 
 type SheetName =
   | 'swipe'
@@ -446,7 +448,8 @@ export const SettingsScreen: React.FC = () => {
   if (page === 'autoReply') return <AutoRepliesScreen {...pageProps} />;
   if (page === 'calendar') return <CalendarPrefsScreen {...pageProps} />;
   if (page === 'appearance') return <AppearanceScreen {...pageProps} />;
-  if (page === 'password') return <ChangePasswordScreen onBack={closePage} />;
+    if (page === 'password') return <ChangePasswordScreen onBack={closePage} />;
+    if (page === 'security') return <SecurityScreen onBack={closePage} />;
 
   interface Item {
     id: string;
@@ -713,6 +716,20 @@ export const SettingsScreen: React.FC = () => {
   ];
 
   const privacyItems: Item[] = [
+    {
+      id: 'security',
+      keys: ['security', 'sessions', 'devices', 'sign out everywhere', 'passkeys', 'passkey'],
+      render: (isLast) => (
+        <SettingsRow
+          icon={<ShieldCheck size={18} color={iconColor} />}
+          label="Security"
+          subtitle="Signed-in devices and passkeys"
+          onPress={() => setPage('security')}
+          showChevron
+          isLast={isLast}
+        />
+      ),
+    },
     {
       id: 'password',
       keys: ['change password', 'password', 'security'],
