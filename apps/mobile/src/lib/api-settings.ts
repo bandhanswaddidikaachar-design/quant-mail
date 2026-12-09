@@ -82,6 +82,7 @@ export interface Prefs {
 }
 
 const PREFS_CACHE_KEY = 'quantmail:prefs';
+export { PREFS_CACHE_KEY };
 const THEME_CACHE_KEY = 'quantmail:theme_prefs';
 const PREFS_MAX_BYTES = 32 * 1024;
 

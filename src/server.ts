@@ -93,6 +93,9 @@ import {
 } from './sqlite-store.js';
 import { UserDataError, UserDataStore, type DevicePlatform, type UserPrefs, type ViewFilters } from './user-data-store.js';
 import { RouteError, domainDbPath, type DomainRoutes, type RouteContext } from './route-context.js';
+import { AuthSecurityStore } from './auth-security-store.js';
+import { createAuthSecurity, isSessionRevokedInStore } from './auth-security.js';
+import { parseOriginList } from './webauthn.js';
 import { createCalendarRoutes, type CalendarNotifier } from './calendar-routes.js';
 import { createPeopleRoutes } from './people-routes.js';
 import { createFilesRoutes } from './files-routes.js';
@@ -762,8 +765,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     ownsUserData = true;
   }
   const userDataStore: UserDataStore = userData;
+  const authSecurityStore = new AuthSecurityStore(
+    domainDbPath('auth-security.sqlite', dbPath, process.env['QUANTMAIL_DATA_DIR'], join, dirname),
+  );
   const isSessionTokenRevoked = (token: string): boolean =>
-    userDataStore.isTokenRevoked(sessionTokenRevocationKey(token).id);
+    userDataStore.isTokenRevoked(sessionTokenRevocationKey(token).id) || isSessionRevokedInStore(authSecurityStore, token);
 
   const platformDkimDomain = process.env['QUANTMAIL_DKIM_DOMAIN']?.trim().toLowerCase();
   const platformDkimSelector = process.env['QUANTMAIL_DKIM_SELECTOR']?.trim();
@@ -2002,6 +2008,36 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     };
   };
 
+  const authSecurity = createAuthSecurity({
+    store: authSecurityStore,
+    secret: jwtSecret,
+    getUserById,
+    getUserByEmail,
+    getUserByHandle,
+    setPassword: async (userId, newPassword) => {
+      const newHash = await hashPasswordAsync(newPassword);
+      if (sqliteStore) sqliteStore.updateUserPassword(userId, newHash);
+      const cached = inMemoryUsers.get(userId);
+      if (cached) cached.passwordHash = newHash;
+    },
+    issueLogin: (user) => {
+      const token = createSessionToken(user, jwtSecret);
+      const full = getUserById(user.id) ?? user;
+      return { token, body: { token, user: sanitizeUser(full), accounts: accountSync.listAccounts(user.id) } };
+    },
+    sendMail: (message) => moxClient.sendMessage(message),
+    mailFrom: process.env['QUANTMAIL_OTP_FROM'] ?? 'QuantMail <no-reply@quantmail.in>',
+    clientKey: handleCheckClientKey,
+    readBody: async (req, maxBytes) => parseJsonBuffer<unknown>(await readRawBody(req, maxBytes)),
+    sendJson,
+    sendNoContent: (res) => res.writeHead(204, SECURITY_HEADERS).end(),
+    webauthn: {
+      origins: parseOriginList(process.env['QUANTMAIL_WEBAUTHN_ORIGINS']),
+      ...(process.env['QUANTMAIL_WEBAUTHN_RP_ID']?.trim() ? { rpId: process.env['QUANTMAIL_WEBAUTHN_RP_ID'].trim() } : {}),
+      allowLocalhost: process.env['NODE_ENV'] !== 'production',
+    },
+  });
+
   const mailUiHtml = renderQuantMailHtml();
 
   // Background Scheduler interval (15s)
@@ -2709,6 +2745,21 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // Auth REST API (/v1/auth/*)
       // =========================================================================
 
+      // Sessions, password reset and passkeys (src/auth-security.ts)
+      if (
+        await authSecurity.handle({
+          method,
+          pathname,
+          req,
+          res,
+          ownerId: authenticatedOwnerId,
+          apiKey: Boolean(authenticatedApiKey),
+          sessionToken: authenticatedSessionToken,
+        })
+      ) {
+        return;
+      }
+
       // POST /v1/auth/signup/start
       if (method === 'POST' && pathname === '/v1/auth/signup/start') {
         const rawBuf = await readRawBody(req);
@@ -2989,6 +3040,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
 
         const sessionToken = createSessionToken(user, jwtSecret);
+        authSecurity.recordSession(sessionToken, req);
         sendJson(res, 200, {
           token: sessionToken,
           user: sanitizeUser(user),
@@ -3007,10 +3059,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!identifier || !password) {
           throw new QuantMailServerError('INVALID_CREDENTIALS', 'Identifier and password are required', 400);
         }
+        if (!authSecurity.guardLogin(identifier, req, res)) return;
 
         const user: SqliteUserRecord | null = findUserByIdentifier(identifier);
 
         if (!user || !(await verifyPasswordAsync(password, user.passwordHash))) {
+          authSecurity.recordLoginFailure(identifier, req);
           sendJson(res, 401, {
             error: {
               code: 'INVALID_CREDENTIALS',
@@ -3020,8 +3074,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           return;
         }
 
+        authSecurity.recordLoginSuccess(identifier);
         const accounts = accountSync.listAccounts(user.id);
         const sessionToken = createSessionToken(user, jwtSecret);
+        authSecurity.recordSession(sessionToken, req);
         sendJson(res, 200, {
           token: sessionToken,
           user: sanitizeUser(user),
@@ -3101,6 +3157,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         const { id, expiresAt } = sessionTokenRevocationKey(authenticatedSessionToken);
         userDataStore.revokeToken(id, expiresAt);
+        authSecurity.onLogout(authenticatedSessionToken);
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -4843,6 +4900,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     if (ownsUserData) {
       userDataStore.close();
     }
+    authSecurityStore.close();
     if (retryStore) {
       // Stop the retry timers first; queued entries stay on disk for the next start.
       if (moxClient instanceof SovereignMailEngine) moxClient.close();

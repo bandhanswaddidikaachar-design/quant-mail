@@ -224,4 +224,9 @@ declare module 'lucide-react-native' {
   export const CircleHelp: any;
   export const Eye: any;
   export const EyeOff: any;
+  export const KeyRound: any;
+  export const Laptop: any;
+  export const LogOut: any;
+  export const Monitor: any;
+  export const Smartphone: any;
 }

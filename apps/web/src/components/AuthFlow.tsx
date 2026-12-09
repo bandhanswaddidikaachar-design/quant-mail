@@ -22,11 +22,15 @@ import {
   startSignup,
   verifySignup,
 } from '@/lib/api-settings';
+import { forgotPassword, rateLimitMessage, resetPassword, signInWithPasskey } from '@/lib/api-security';
+import { isConditionalMediationAvailable, isPasskeyCancelled, isPasskeySupported } from '@/lib/webauthn';
 
 type Step =
   | 'welcome'
   | 'signin-id'
   | 'signin-password'
+  | 'forgot-id'
+  | 'reset-password'
   | 'su-handle'
   | 'su-email'
   | 'su-code'
@@ -37,6 +41,8 @@ type Step =
 const PREVIOUS: Partial<Record<Step, Step>> = {
   'signin-id': 'welcome',
   'signin-password': 'signin-id',
+  'forgot-id': 'signin-password',
+  'reset-password': 'forgot-id',
   'su-handle': 'welcome',
   'su-email': 'su-handle',
   'su-code': 'su-email',
@@ -47,7 +53,9 @@ const PREVIOUS: Partial<Record<Step, Step>> = {
 const HELP: Record<Step, string> = {
   welcome: 'Create a free @quantmail.in address, or sign in if you already have one.',
   'signin-id': 'Enter your QuantMail address (name@quantmail.in), your username, or the email you signed up with.',
-  'signin-password': 'Passwords are case sensitive. If you forgot it, create a new account for now; password reset is not available yet.',
+  'signin-password': 'Passwords are case sensitive. You can reset your password or sign in with a passkey.',
+  'forgot-id': 'Enter your QuantMail address, username or recovery email. We will send a code if an account exists.',
+  'reset-password': 'The code expires after 15 minutes. Choose a password you do not use anywhere else.',
   'su-handle': 'Your address can use 3 to 30 lowercase letters, numbers, dots, dashes or underscores. It must start and end with a letter or number.',
   'su-email': 'We send a one-time code to this email to confirm you are a real person. It becomes your recovery email.',
   'su-code': 'The code expires after 15 minutes. Check your spam folder, or go back and use a different email.',
@@ -75,6 +83,17 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
 
   const [identifier, setIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  /** Ties the emailed code to the request that sent it; only the newest request's code works. */
+  const [resetRequestId, setResetRequestId] = useState('');
+  const [replacementPassword, setReplacementPassword] = useState('');
+  const [confirmReplacementPassword, setConfirmReplacementPassword] = useState('');
+  const [passkeySupported, setPasskeySupported] = useState(false);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const conditionalPasskeyRef = useRef<AbortController | null>(null);
+  const modalPasskeyRef = useRef(false);
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  onAuthenticatedRef.current = onAuthenticated;
 
   const [handle, setHandle] = useState('');
   const [recoveryEmail, setRecoveryEmail] = useState('');
@@ -86,6 +105,42 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [resendIn, setResendIn] = useState(0);
   const [session, setSession] = useState<AuthSession | null>(null);
+
+  const finishAuthentication = (result: AuthSession) => {
+    setLoginPassword('');
+    if (!window.location.hash) window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#mail`);
+    onAuthenticatedRef.current(result);
+  };
+
+  useEffect(() => {
+    setPasskeySupported(isPasskeySupported());
+  }, []);
+
+  useEffect(() => {
+    if (step !== 'signin-id' || !passkeySupported) return;
+    let active = true;
+
+    const startConditionalPasskey = async () => {
+      if (!(await isConditionalMediationAvailable()) || !active || modalPasskeyRef.current) return;
+      const controller = new AbortController();
+      conditionalPasskeyRef.current = controller;
+      try {
+        const result = await signInWithPasskey({ conditional: true, signal: controller.signal });
+        if (active && result) finishAuthentication(result);
+      } catch {
+        // Autofill stays quiet when no credential is available or the request is interrupted.
+      } finally {
+        if (conditionalPasskeyRef.current === controller) conditionalPasskeyRef.current = null;
+      }
+    };
+
+    void startConditionalPasskey();
+    return () => {
+      active = false;
+      conditionalPasskeyRef.current?.abort();
+      conditionalPasskeyRef.current = null;
+    };
+  }, [passkeySupported, step]);
 
   useEffect(() => {
     if (resendIn <= 0) return;
@@ -113,7 +168,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       await task();
     } catch (err) {
       // FlowError text is written for this page; server errors go through the shared mapper.
-      setError(err instanceof FlowError ? err.message : errorMessage(err));
+      setError(err instanceof FlowError ? err.message : (rateLimitMessage(err) ?? errorMessage(err)));
     } finally {
       setBusy(false);
     }
@@ -136,9 +191,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       if (!loginPassword) throw new FlowError('Enter your password.');
       try {
         const result = await login(identifier.trim().toLowerCase(), loginPassword);
-        setLoginPassword('');
-        if (!window.location.hash) window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}#mail`);
-        onAuthenticated(result);
+        finishAuthentication(result);
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
           throw new FlowError('Your account or password is incorrect.');
@@ -146,6 +199,69 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         throw err;
       }
     });
+
+  const sendRecoveryCode = () =>
+    run(async () => {
+      if (!identifier.trim()) throw new FlowError('Enter your QuantMail address, username or email.');
+      const { resetId } = await forgotPassword(identifier);
+      setResetRequestId(resetId);
+      setResetCode('');
+      if (step !== 'reset-password') {
+        setReplacementPassword('');
+        setConfirmReplacementPassword('');
+        go('reset-password');
+      }
+    });
+
+  const submitPasswordReset = () =>
+    run(async () => {
+      if (resetCode.length !== 6) throw new FlowError('Enter the 6-digit code.');
+      if (replacementPassword.length < MIN_PASSWORD_LENGTH) {
+        throw new FlowError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
+      }
+      if (replacementPassword !== confirmReplacementPassword) throw new FlowError('The new passwords don’t match.');
+      try {
+        const result = await resetPassword({
+          identifier,
+          resetId: resetRequestId,
+          code: resetCode,
+          newPassword: replacementPassword,
+        });
+        setResetCode('');
+        setResetRequestId('');
+        setReplacementPassword('');
+        setConfirmReplacementPassword('');
+        finishAuthentication(result);
+      } catch (err) {
+        const limited = rateLimitMessage(err);
+        if (limited) throw new FlowError(limited);
+        if (err instanceof ApiError && err.code === 'INVALID_CODE') {
+          throw new FlowError('That code is wrong or has expired.');
+        }
+        if (err instanceof ApiError && err.code === 'WEAK_PASSWORD') {
+          throw new FlowError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
+        }
+        throw err;
+      }
+    });
+
+  const submitModalPasskey = async () => {
+    if (passkeyBusy) return;
+    modalPasskeyRef.current = true;
+    conditionalPasskeyRef.current?.abort();
+    conditionalPasskeyRef.current = null;
+    setPasskeyBusy(true);
+    setError(null);
+    try {
+      const result = await signInWithPasskey();
+      if (result) finishAuthentication(result);
+    } catch (err) {
+      if (!isPasskeyCancelled(err)) setError("That passkey didn't work. Try again or use your password.");
+    } finally {
+      modalPasskeyRef.current = false;
+      setPasskeyBusy(false);
+    }
+  };
 
   const submitHandle = () =>
     run(async () => {
@@ -230,7 +346,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
     });
 
   const chip =
-    step === 'signin-password'
+    step === 'signin-password' || step === 'reset-password'
       ? signinChip
       : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
         ? newAddress
@@ -244,6 +360,12 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         break;
       case 'signin-password':
         void submitSigninPassword();
+        break;
+      case 'forgot-id':
+        void sendRecoveryCode();
+        break;
+      case 'reset-password':
+        void submitPasswordReset();
         break;
       case 'su-handle':
         void submitHandle();
@@ -336,18 +458,30 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 label="Email or username"
                 value={identifier}
                 onChange={setIdentifier}
-                autoComplete="username"
+                autoComplete="username webauthn"
                 inputMode="email"
                 autoFocus
               />
               <ErrorLine message={error} />
               <p className="auth-link-row">
-                No account?{' '}
+                New to QuantMail?{' '}
                 <button type="button" className="auth-link" onClick={() => go('su-handle')}>
-                  Create one!
+                  Create an account
                 </button>
               </p>
               <Primary busy={busy}>Next</Primary>
+              {passkeySupported ? (
+                <div className="auth-actions-stack">
+                  <button
+                    type="button"
+                    className="auth-secondary"
+                    disabled={busy || passkeyBusy}
+                    onClick={() => void submitModalPasskey()}
+                  >
+                    Sign in with a passkey
+                  </button>
+                </div>
+              ) : null}
             </>
           ) : null}
 
@@ -365,8 +499,84 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 autoFocus
                 trailing={<RevealButton shown={showPassword} onToggle={() => setShowPassword((v) => !v)} />}
               />
+              <p className="auth-link-row">
+                <button type="button" className="auth-link" onClick={() => go('forgot-id')} disabled={busy}>
+                  Forgot password?
+                </button>
+              </p>
               <ErrorLine message={error} />
               <Primary busy={busy}>Sign in</Primary>
+            </>
+          ) : null}
+
+          {step === 'forgot-id' ? (
+            <>
+              <h1 className="auth-h1">Forgot password?</h1>
+              <p className="auth-helper">Enter your QuantMail address, username or recovery email.</p>
+              <Field
+                label="Email or username"
+                value={identifier}
+                onChange={setIdentifier}
+                autoComplete="username"
+                inputMode="email"
+                autoFocus
+              />
+              <ErrorLine message={error} />
+              <p className="auth-link-row">
+                <button type="button" className="auth-link" onClick={() => go('signin-id')} disabled={busy}>
+                  Back to sign in
+                </button>
+              </p>
+              <Primary busy={busy}>Send code</Primary>
+            </>
+          ) : null}
+
+          {step === 'reset-password' ? (
+            <>
+              <h1 className="auth-h1">Reset password</h1>
+              <p className="auth-helper">
+                If an account exists for that address, we sent a 6-digit code. It expires in 15 minutes. If you
+                ask for a new code, use the one in the newest email.
+              </p>
+              <input type="text" name="username" value={signinChip} autoComplete="username" readOnly hidden aria-hidden tabIndex={-1} />
+              <Field
+                label="6-digit code"
+                value={resetCode}
+                onChange={(value) => setResetCode(value.replace(/\D/g, '').slice(0, 6))}
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                autoFocus
+                className="auth-code"
+              />
+              <Field
+                label="New password"
+                value={replacementPassword}
+                onChange={setReplacementPassword}
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="new-password"
+                trailing={<RevealButton shown={showPassword} onToggle={() => setShowPassword((v) => !v)} />}
+              />
+              <Field
+                label="Confirm new password"
+                value={confirmReplacementPassword}
+                onChange={setConfirmReplacementPassword}
+                type="password"
+                autoComplete="new-password"
+              />
+              <p className="auth-muted auth-small">At least {MIN_PASSWORD_LENGTH} characters.</p>
+              <ErrorLine message={error} />
+              <p className="auth-link-row">
+                <button type="button" className="auth-link" onClick={() => void sendRecoveryCode()} disabled={busy}>
+                  Resend code
+                </button>{' '}
+                <button type="button" className="auth-link" onClick={() => go('signin-id')} disabled={busy}>
+                  Back to sign in
+                </button>
+              </p>
+              <Primary busy={busy} disabled={resetCode.length !== 6 || !replacementPassword || !confirmReplacementPassword}>
+                Reset password
+              </Primary>
             </>
           ) : null}
 
@@ -382,6 +592,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 autoFocus
                 suffix={`@${QUANT_DOMAIN}`}
               />
+              <p className="auth-muted auth-small">{HELP['su-handle']}</p>
               <ErrorLine message={error} />
               <p className="auth-link-row">
                 Already have an account?{' '}
@@ -505,13 +716,14 @@ interface FieldProps {
   type?: string;
   autoComplete?: string;
   inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'];
+  maxLength?: number;
   autoFocus?: boolean;
   suffix?: string;
   trailing?: React.ReactNode;
   className?: string;
 }
 
-function Field({ label, value, onChange, type = 'text', autoComplete, inputMode, autoFocus, suffix, trailing, className }: FieldProps) {
+function Field({ label, value, onChange, type = 'text', autoComplete, inputMode, maxLength, autoFocus, suffix, trailing, className }: FieldProps) {
   const id = useId();
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -529,6 +741,7 @@ function Field({ label, value, onChange, type = 'text', autoComplete, inputMode,
           onChange={(event) => onChange(event.target.value)}
           autoComplete={autoComplete}
           inputMode={inputMode}
+          maxLength={maxLength}
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}

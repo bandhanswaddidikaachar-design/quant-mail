@@ -307,12 +307,15 @@ export interface RewriteResult {
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Set on 429 responses from `error.retryAfterSeconds` or the Retry-After header. */
+  readonly retryAfterSeconds?: number;
 
-  constructor(message: string, status: number, code = 'REQUEST_FAILED') {
+  constructor(message: string, status: number, code = 'REQUEST_FAILED', retryAfterSeconds?: number) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -545,17 +548,23 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
   }
 
   if (!response.ok) {
-    const envelope = parsed as { error?: { code?: string; message?: string } } | undefined;
+    const envelope = parsed as { error?: { code?: string; message?: string; retryAfterSeconds?: number } } | undefined;
     // A stored token the server no longer accepts (expired, revoked, forged) must not
     // leave the UI on a stale mailbox. Drop it and let the app reopen sign-in.
     if (response.status === 401 && currentToken && typeof window !== 'undefined') {
       clearSession();
       window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
     }
+    let retryAfter = envelope?.error?.retryAfterSeconds;
+    if (typeof retryAfter !== 'number') {
+      const header = Number(response.headers.get('retry-after'));
+      retryAfter = Number.isFinite(header) && header > 0 ? header : undefined;
+    }
     throw new ApiError(
       envelope?.error?.message ?? `Request failed with status ${response.status}`,
       response.status,
       envelope?.error?.code ?? 'REQUEST_FAILED',
+      retryAfter,
     );
   }
 

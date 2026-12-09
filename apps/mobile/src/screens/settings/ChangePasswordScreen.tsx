@@ -1,24 +1,28 @@
 /** Change password -> POST /v1/auth/password (204). Wrong current password answers 403 INVALID_CREDENTIALS. */
 
 import React, { useState } from 'react';
-import { Text, TextInput, TouchableOpacity } from 'react-native';
-import { useTheme } from '../../theme/ThemeProvider';
-import { InlineState } from '../../components/settings/SettingsPrimitives';
+import { Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { makeStyles, useTheme } from '../../theme/ThemeProvider';
+import { spacing } from '../../theme/spacing';
+import { InlineState, ObsidianSwitch } from '../../components/settings/SettingsPrimitives';
 import { changePassword, errorText } from '../../lib/api-settings';
 import { isApiError } from '../../lib/api-client';
+import { revokeOtherSessions } from '../../lib/api-security';
 import { SubScreenShell, useFieldStyles } from './SubScreenShell';
 
 const MIN_PASSWORD_LENGTH = 8;
 
 export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.ReactNode {
   const f = useFieldStyles();
+  const styles = useStyles();
   const { colors } = useTheme();
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState(false);
+  const [done, setDone] = useState<string | null>(null);
+  const [signOutOthers, setSignOutOthers] = useState(true);
 
   const submit = async () => {
     if (saving) return;
@@ -33,7 +37,17 @@ export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.
       setCurrent('');
       setNext('');
       setConfirm('');
-      setDone(true);
+      let message = 'Your password has been changed.';
+      if (signOutOthers) {
+        // The password change already succeeded; a failure here only changes the message.
+        try {
+          const revoked = await revokeOtherSessions();
+          if (revoked > 0) message = `Your password has been changed and ${revoked} other device${revoked === 1 ? ' was' : 's were'} signed out.`;
+        } catch {
+          message = 'Your password has been changed, but other devices could not be signed out. Try again from Settings > Security.';
+        }
+      }
+      setDone(message);
     } catch (err) {
       if (isApiError(err) && (err.status === 403 || err.code === 'INVALID_CREDENTIALS')) {
         setError('Your current password is incorrect.');
@@ -56,7 +70,7 @@ export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.
         value={current}
         onChangeText={(t: string) => {
           setCurrent(t);
-          setDone(false);
+          setDone(null);
         }}
         secureTextEntry
         autoCapitalize="none"
@@ -90,6 +104,13 @@ export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.
         placeholderTextColor={colors.muted}
         accessibilityLabel="Confirm new password"
       />
+      <View style={styles.switchRow}>
+        <View style={styles.switchText}>
+          <Text style={f.label}>Sign out of other devices</Text>
+          <Text style={f.help}>Recommended if you think someone else knows your password.</Text>
+        </View>
+        <ObsidianSwitch value={signOutOthers} onValueChange={setSignOutOthers} accessibilityLabel="Sign out of other devices" />
+      </View>
       <TouchableOpacity
         style={[f.primaryButton, !canSubmit && f.primaryButtonDisabled]}
         onPress={submit}
@@ -99,7 +120,23 @@ export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.
       >
         <Text style={f.primaryButtonText}>{saving ? 'Changing…' : 'Change password'}</Text>
       </TouchableOpacity>
-      {done ? <Text style={f.notice}>Your password has been changed.</Text> : null}
+      {done ? (
+        <Text style={f.notice} accessibilityLiveRegion="polite">
+          {done}
+        </Text>
+      ) : null}
     </SubScreenShell>
   );
 }
+
+const useStyles = makeStyles(() => ({
+  switchRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    marginTop: spacing.md,
+  },
+  switchText: {
+    flex: 1,
+  },
+}));

@@ -742,7 +742,7 @@
 .qs-crumb { margin: 0 0 2px; color: var(--muted); font-size: 12px; }
 
 .qs-form { display: flex; flex-direction: column; gap: 14px; max-width: 420px; padding-top: 12px; }
-.qs-actions { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
+.qs-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .qs-time { width: 120px; }
 .qs-grid .qs-field.full { grid-column: 1 / -1; }
 .qs-textarea { width: 100%; }
