@@ -243,6 +243,8 @@ describe('Quant ID OIDC provider', () => {
     expect(doc['revocation_endpoint']).toBe(`${issuer}/token/revocation`);
     expect(doc['code_challenge_methods_supported']).toEqual(['S256']);
     expect(doc['id_token_signing_alg_values_supported']).toContain('ES256');
+    expect(doc['response_types_supported']).toEqual(['code']);
+    expect(doc['grant_types_supported']).not.toContain('implicit');
 
     const jwks = (await (await fetch(String(doc['jwks_uri']))).json()) as { keys: Record<string, unknown>[] };
     expect(jwks.keys.length).toBeGreaterThan(0);
@@ -258,6 +260,30 @@ describe('Quant ID OIDC provider', () => {
     await expectAuthError(base, publicAuthParams(null), 'invalid_request');
     const { verifier } = pkcePair();
     await expectAuthError(base, publicAuthParams(verifier, 'plain'), 'invalid_request');
+  }, 30_000);
+
+  it('rejects the implicit and hybrid response types (id_token, code id_token)', async () => {
+    const base = await startServer();
+    const { challenge } = pkcePair();
+    for (const responseType of ['id_token', 'code id_token']) {
+      const res = await fetch(
+        `${base}/oidc/auth?${new URLSearchParams({ ...publicAuthParams(challenge), response_type: responseType, nonce: 'n-1' }).toString()}`,
+        { redirect: 'manual' },
+      );
+      const location = res.headers.get('location');
+      if (location?.startsWith(PUBLIC_REDIRECT)) {
+        // Errors for front-channel response types may come back in the fragment.
+        const target = new URL(location);
+        const params = new URLSearchParams(target.hash.slice(1));
+        const error = target.searchParams.get('error') ?? params.get('error');
+        expect(error, responseType).toBe('unsupported_response_type');
+        expect(target.searchParams.has('id_token') || params.has('id_token'), responseType).toBe(false);
+        expect(target.searchParams.has('code') || params.has('code'), responseType).toBe(false);
+      } else {
+        expect(res.status, responseType).toBe(400);
+        expect(await res.text(), responseType).toContain('unsupported_response_type');
+      }
+    }
   }, 30_000);
 
   it('issues a single-audience ES256 JWT for a resource and rejects code reuse', async () => {
@@ -544,6 +570,15 @@ describe('Quant ID config and adapter', () => {
       resolveQuantIdConfig({ dev: true, clients: [{ client_id: 'pub', redirect_uris: [PUBLIC_REDIRECT], pkceExempt: true }] }, {}),
     ).toThrow(/public clients cannot be exempt from PKCE/);
     expect(resolveQuantIdConfig(undefined, {})).toBeNull();
+  });
+
+  it('refuses a client configured for the implicit grant', () => {
+    expect(() =>
+      resolveQuantIdConfig(
+        { dev: true, clients: [{ client_id: 'imp', redirect_uris: [PUBLIC_REDIRECT], grant_types: ['implicit'] }] },
+        {},
+      ),
+    ).toThrow(/client imp has unsupported grant_types/);
   });
 
   it('applies production rules unless dev mode is explicitly enabled (S2)', () => {
