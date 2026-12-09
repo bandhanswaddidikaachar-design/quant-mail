@@ -66,14 +66,18 @@ describe('AuthSecurityStore', () => {
     s.close();
   });
 
-  it('stores reset codes with attempts', () => {
+  it('stores reset requests separately with their own attempts', () => {
     const s = new AuthSecurityStore();
-    s.putResetCode('a', 'hash1', 900);
-    expect(s.incrementResetAttempts('a')).toBe(1);
-    s.putResetCode('a', 'hash2', 1000);
-    expect(s.getResetCode('a')).toEqual({ codeHash: 'hash2', expiresAt: 1000, attempts: 0 });
-    s.deleteResetCode('a');
-    expect(s.getResetCode('a')).toBeUndefined();
+    s.putResetRequest({ id: 'r1', ownerId: 'a', codeHash: 'hash1', expiresAt: 900 });
+    s.putResetRequest({ id: 'r2', ownerId: 'a', codeHash: 'hash2', expiresAt: 1000 });
+    expect(s.incrementResetAttempts('r1')).toBe(1);
+    expect(s.getResetRequest('r2')).toEqual({ id: 'r2', ownerId: 'a', codeHash: 'hash2', expiresAt: 1000, attempts: 0 });
+    s.deleteResetRequest('r1');
+    expect(s.getResetRequest('r1')).toBeUndefined();
+    s.putResetRequest({ id: 'r3', ownerId: 'b', codeHash: 'hash3', expiresAt: 1000 });
+    s.deleteResetRequestsForOwner('a');
+    expect(s.getResetRequest('r2')).toBeUndefined();
+    expect(s.getResetRequest('r3')?.ownerId).toBe('b');
     s.close();
   });
 
@@ -126,11 +130,11 @@ describe('AuthSecurityStore', () => {
   it('prunes expired rows', () => {
     const s = new AuthSecurityStore();
     s.putChallenge({ id: 'c', kind: 'register', challenge: 'x', ownerId: 'a', origin: 'o', rpId: 'r', expiresAt: 10 });
-    s.putResetCode('a', 'h', 10);
+    s.putResetRequest({ id: 'r', ownerId: 'a', codeHash: 'h', expiresAt: 10 });
     s.hitCounter('k', 10, 0);
     s.pruneExpired(20);
     expect(s.takeChallenge('c', 0)).toBeUndefined();
-    expect(s.getResetCode('a')).toBeUndefined();
+    expect(s.getResetRequest('r')).toBeUndefined();
     expect(s.peekCounter('k', 0).count).toBe(0);
     s.close();
   });

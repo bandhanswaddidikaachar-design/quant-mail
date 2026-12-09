@@ -110,6 +110,8 @@ export function OnboardingScreen(): React.ReactNode {
 
   const [resetId, setResetId] = useState('');
   const [resetCode, setResetCode] = useState('');
+  /** Ties the emailed code to the request that sent it; only the newest request's code works. */
+  const [resetRequestId, setResetRequestId] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirm, setResetConfirm] = useState('');
 
@@ -213,7 +215,8 @@ export function OnboardingScreen(): React.ReactNode {
     run(async () => {
       const id = resetId.trim();
       if (!id) throw new FlowError('Enter your QuantMail address, username or email.');
-      await forgotPassword(id);
+      const { resetId: requestId } = await forgotPassword(id);
+      setResetRequestId(requestId ?? '');
       setResetCode('');
       setResendIn(RESEND_SECONDS);
       if (step !== 'reset-code') go('reset-code');
@@ -230,7 +233,7 @@ export function OnboardingScreen(): React.ReactNode {
       if (resetNewPassword !== resetConfirm) throw new FlowError('The passwords do not match.');
       try {
         // Stores the returned session, so the app switches to the mailbox on success.
-        await resetPassword({ identifier: id, code: resetCode, newPassword: resetNewPassword });
+        await resetPassword({ identifier: id, resetId: resetRequestId, code: resetCode, newPassword: resetNewPassword });
       } catch (err) {
         if (err instanceof ApiError) {
           if (err.code === 'INVALID_CODE') throw new FlowError('That code is wrong or has expired.');
@@ -241,6 +244,7 @@ export function OnboardingScreen(): React.ReactNode {
         throw err;
       }
       setResetCode('');
+      setResetRequestId('');
       setResetNewPassword('');
       setResetConfirm('');
       Alert.alert('Password changed', 'You were signed out of your other devices.');
@@ -483,7 +487,10 @@ export function OnboardingScreen(): React.ReactNode {
             <Text style={styles.h1} accessibilityRole="header">
               Enter code
             </Text>
-            <Text style={styles.helper}>If an account exists, we sent a code. It expires in 15 minutes.</Text>
+            <Text style={styles.helper}>
+              If an account exists, we sent a code. It expires in 15 minutes. If you ask for a new code, use the one in the
+              newest email.
+            </Text>
             <Field
               label="Code"
               value={resetCode}

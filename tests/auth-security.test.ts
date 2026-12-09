@@ -23,6 +23,12 @@ interface ErrorBody {
   error: { code: string; message: string; retryAfterSeconds?: number };
 }
 
+interface ForgotBody {
+  ok: boolean;
+  expiresInMinutes: number;
+  resetId: string;
+}
+
 const servers: QuantMailServerInstance[] = [];
 
 afterEach(async () => {
@@ -201,28 +207,38 @@ describe('password reset', () => {
     const known = await post(`${url}/v1/auth/password/forgot`, { identifier: '@Rosa' });
     expect(unknown.status).toBe(200);
     expect(known.status).toBe(200);
-    // Same body whether or not the account exists, and the code is never in the response.
-    const knownBody = await known.json();
-    expect(await unknown.json()).toEqual(knownBody);
-    expect(knownBody).toEqual({ ok: true, expiresInMinutes: 15 });
+    // Same shape whether or not the account exists, and the code is never in the response.
+    const knownBody = (await known.json()) as ForgotBody;
+    const unknownBody = (await unknown.json()) as ForgotBody;
+    expect(Object.keys(unknownBody).sort()).toEqual(Object.keys(knownBody).sort());
+    expect(knownBody).toMatchObject({ ok: true, expiresInMinutes: 15 });
+    expect(knownBody.resetId).toMatch(/^[A-Za-z0-9_-]{24}$/);
+    expect(unknownBody.resetId).toMatch(/^[A-Za-z0-9_-]{24}$/);
+    const { resetId } = knownBody;
 
     await flush();
     const code = resetCodeFrom(mox);
     const mail = mox.deliveries.at(-1)!.request;
     expect(mail.to).toEqual([account.user.email]);
+    expect(JSON.stringify(knownBody)).not.toContain(code);
 
     const wrong = await post(`${url}/v1/auth/password/reset`, {
       identifier: 'rosa',
+      resetId,
       code: code === '000000' ? '111111' : '000000',
       newPassword: 'a-brand-new-password',
     });
     expect(wrong.status).toBe(400);
     expect(((await wrong.json()) as ErrorBody).error.code).toBe('INVALID_CODE');
 
-    const weak = await post(`${url}/v1/auth/password/reset`, { identifier: 'rosa', code, newPassword: 'short' });
+    const weak = await post(`${url}/v1/auth/password/reset`, { identifier: 'rosa', resetId, code, newPassword: 'short' });
     expect(((await weak.json()) as ErrorBody).error.code).toBe('WEAK_PASSWORD');
 
-    const reset = await post(`${url}/v1/auth/password/reset`, { identifier: 'rosa', code, newPassword: 'a-brand-new-password' });
+    // The right code without its request id does not work.
+    const noId = await post(`${url}/v1/auth/password/reset`, { identifier: 'rosa', code, newPassword: 'a-brand-new-password' });
+    expect(((await noId.json()) as ErrorBody).error.code).toBe('INVALID_CODE');
+
+    const reset = await post(`${url}/v1/auth/password/reset`, { identifier: 'rosa', resetId, code, newPassword: 'a-brand-new-password' });
     expect(reset.status).toBe(200);
     const resetBody = (await reset.json()) as LoginBody;
     expect(resetBody.user.id).toBe(account.user.id);
@@ -232,24 +248,76 @@ describe('password reset', () => {
     expect((await fetch(`${url}/v1/auth/me`, { headers: bearer(resetBody.token) })).status).toBe(200);
 
     // The code is single use, and only the new password signs in.
-    const reuse = await post(`${url}/v1/auth/password/reset`, { identifier: 'rosa', code, newPassword: 'another-password-1' });
+    const reuse = await post(`${url}/v1/auth/password/reset`, { identifier: 'rosa', resetId, code, newPassword: 'another-password-1' });
     expect(((await reuse.json()) as ErrorBody).error.code).toBe('INVALID_CODE');
     expect((await login(url, 'rosa', PASSWORD)).status).toBe(401);
     expect((await login(url, 'rosa', 'a-brand-new-password')).status).toBe(200);
   });
 
-  it('burns the code after five wrong guesses', async () => {
+  it('burns the code after five wrong guesses on its own request', async () => {
     const { url, mox } = await start();
     await signUp(url, 'tomas');
-    await post(`${url}/v1/auth/password/forgot`, { identifier: 'tomas' });
+    const { resetId } = (await (await post(`${url}/v1/auth/password/forgot`, { identifier: 'tomas' })).json()) as ForgotBody;
     await flush();
     const code = resetCodeFrom(mox);
     const wrongCode = code === '123456' ? '654321' : '123456';
     for (let i = 0; i < 5; i += 1) {
-      await post(`${url}/v1/auth/password/reset`, { identifier: 'tomas', code: wrongCode, newPassword: 'new-password-1' });
+      await post(`${url}/v1/auth/password/reset`, { identifier: 'tomas', resetId, code: wrongCode, newPassword: 'new-password-1' });
     }
-    const late = await post(`${url}/v1/auth/password/reset`, { identifier: 'tomas', code, newPassword: 'new-password-1' });
+    const late = await post(`${url}/v1/auth/password/reset`, { identifier: 'tomas', resetId, code, newPassword: 'new-password-1' });
     expect(((await late.json()) as ErrorBody).error.code).toBe('INVALID_CODE');
+  });
+
+  it("a stranger's guesses and requests cannot burn the owner's code", async () => {
+    const { url, mox } = await start();
+    await signUp(url, 'una');
+    const { resetId } = (await (await post(`${url}/v1/auth/password/forgot`, { identifier: 'una' })).json()) as ForgotBody;
+    await flush();
+    const code = resetCodeFrom(mox);
+    const wrongCode = code === '123456' ? '654321' : '123456';
+
+    // The attacker asks for their own code (they never see it) and guesses against it,
+    // and also guesses with made-up request ids and with no request id at all.
+    const attacker = { 'x-forwarded-for': '203.0.113.9' };
+    const own = (await (await post(`${url}/v1/auth/password/forgot`, { identifier: 'una' }, attacker)).json()) as ForgotBody;
+    for (const id of [own.resetId, 'A'.repeat(24), undefined]) {
+      for (let i = 0; i < 5; i += 1) {
+        await post(`${url}/v1/auth/password/reset`, { identifier: 'una', resetId: id, code: wrongCode, newPassword: 'evil-password-1' }, attacker);
+      }
+    }
+
+    // The owner's first code still works.
+    const reset = await post(`${url}/v1/auth/password/reset`, { identifier: 'una', resetId, code, newPassword: 'new-password-1' });
+    expect(reset.status).toBe(200);
+    expect((await login(url, 'una', 'new-password-1')).status).toBe(200);
+  });
+
+  it('rejects a request id used with another account', async () => {
+    const { url, mox } = await start();
+    await signUp(url, 'vera');
+    await signUp(url, 'walt');
+    const { resetId } = (await (await post(`${url}/v1/auth/password/forgot`, { identifier: 'vera' })).json()) as ForgotBody;
+    await flush();
+    const code = resetCodeFrom(mox);
+    const swapped = await post(`${url}/v1/auth/password/reset`, { identifier: 'walt', resetId, code, newPassword: 'new-password-1' });
+    expect(((await swapped.json()) as ErrorBody).error.code).toBe('INVALID_CODE');
+    expect((await login(url, 'walt', PASSWORD)).status).toBe(200);
+  });
+
+  it('a successful reset cancels every other outstanding code', async () => {
+    const { url, mox } = await start();
+    await signUp(url, 'xena');
+    const first = (await (await post(`${url}/v1/auth/password/forgot`, { identifier: 'xena' })).json()) as ForgotBody;
+    await flush();
+    const firstCode = resetCodeFrom(mox);
+    const second = (await (await post(`${url}/v1/auth/password/forgot`, { identifier: 'xena' })).json()) as ForgotBody;
+    await flush();
+    const secondCode = resetCodeFrom(mox);
+
+    const ok = await post(`${url}/v1/auth/password/reset`, { identifier: 'xena', resetId: second.resetId, code: secondCode, newPassword: 'new-password-1' });
+    expect(ok.status).toBe(200);
+    const stale = await post(`${url}/v1/auth/password/reset`, { identifier: 'xena', resetId: first.resetId, code: firstCode, newPassword: 'new-password-2' });
+    expect(((await stale.json()) as ErrorBody).error.code).toBe('INVALID_CODE');
   });
 
   it('limits reset emails per account', async () => {
@@ -260,6 +328,24 @@ describe('password reset', () => {
     expect(statuses).toEqual([200, 200, 200, 429]);
     await flush();
     expect(mox.deliveries.filter((d) => d.request.subject.includes('password reset')).length).toBe(3);
+  });
+
+  it("one client spamming an account's reset does not block the owner", async () => {
+    const { url, mox } = await start();
+    await signUp(url, 'yuri');
+    const attacker = { 'x-forwarded-for': '198.51.100.7' };
+    const statuses: number[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      statuses.push((await post(`${url}/v1/auth/password/forgot`, { identifier: 'yuri' }, attacker)).status);
+    }
+    expect(statuses.filter((s) => s === 200).length).toBe(3);
+
+    const owner = await post(`${url}/v1/auth/password/forgot`, { identifier: 'yuri' });
+    expect(owner.status).toBe(200);
+    const { resetId } = (await owner.json()) as ForgotBody;
+    await flush();
+    const reset = await post(`${url}/v1/auth/password/reset`, { identifier: 'yuri', resetId, code: resetCodeFrom(mox), newPassword: 'new-password-1' });
+    expect(reset.status).toBe(200);
   });
 });
 

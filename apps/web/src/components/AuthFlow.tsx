@@ -84,6 +84,8 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   const [identifier, setIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [resetCode, setResetCode] = useState('');
+  /** Ties the emailed code to the request that sent it; only the newest request's code works. */
+  const [resetRequestId, setResetRequestId] = useState('');
   const [replacementPassword, setReplacementPassword] = useState('');
   const [confirmReplacementPassword, setConfirmReplacementPassword] = useState('');
   const [passkeySupported, setPasskeySupported] = useState(false);
@@ -201,7 +203,8 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   const sendRecoveryCode = () =>
     run(async () => {
       if (!identifier.trim()) throw new FlowError('Enter your QuantMail address, username or email.');
-      await forgotPassword(identifier);
+      const { resetId } = await forgotPassword(identifier);
+      setResetRequestId(resetId);
       setResetCode('');
       if (step !== 'reset-password') {
         setReplacementPassword('');
@@ -218,8 +221,14 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       }
       if (replacementPassword !== confirmReplacementPassword) throw new FlowError('The new passwords don’t match.');
       try {
-        const result = await resetPassword({ identifier, code: resetCode, newPassword: replacementPassword });
+        const result = await resetPassword({
+          identifier,
+          resetId: resetRequestId,
+          code: resetCode,
+          newPassword: replacementPassword,
+        });
         setResetCode('');
+        setResetRequestId('');
         setReplacementPassword('');
         setConfirmReplacementPassword('');
         finishAuthentication(result);
@@ -526,7 +535,8 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
             <>
               <h1 className="auth-h1">Reset password</h1>
               <p className="auth-helper">
-                If an account exists for that address, we sent a 6-digit code. It expires in 15 minutes.
+                If an account exists for that address, we sent a 6-digit code. It expires in 15 minutes. If you
+                ask for a new code, use the one in the newest email.
               </p>
               <input type="text" name="username" value={signinChip} autoComplete="username" readOnly hidden aria-hidden tabIndex={-1} />
               <Field

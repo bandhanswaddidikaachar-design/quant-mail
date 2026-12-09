@@ -35,7 +35,10 @@ const MAX_PASSWORD_LENGTH = 1024;
 const LIMITS = {
   loginIdentifier: [10, 15 * 60],
   loginClient: [50, 15 * 60],
-  forgotIdentifier: [3, 60 * 60],
+  /** Reset emails per account from one client. */
+  forgotIdentifierClient: [3, 60 * 60],
+  /** Reset emails per account from all clients: caps mail flooding without letting one client lock the owner out. */
+  forgotIdentifier: [10, 60 * 60],
   forgotClient: [20, 10 * 60],
   resetClient: [30, 10 * 60],
   passkeyLoginClient: [60, 10 * 60],
@@ -276,7 +279,7 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
   const identifierKey = (identifier: string): string =>
     digest(`id:${identifier.trim().toLowerCase().replace(/^@/, '').replace(/@quantmail\.in$/, '').slice(0, 320)}`).slice(0, 32);
   const clientKey = (req: IncomingMessage): string => createHash('sha256').update(deps.clientKey(req)).digest('base64url').slice(0, 32);
-  const resetHash = (ownerId: string, code: string): string => digest(`${ownerId}:${code}`);
+  const resetHash = (requestId: string, ownerId: string, code: string): string => digest(`reset:${requestId}:${ownerId}:${code}`);
 
   const sendError = (res: ServerResponse, status: number, code: string, message: string): void =>
     deps.sendJson(res, status, { error: { code, message } });
@@ -371,16 +374,30 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
       sendError(res, 400, 'INVALID_REQUEST', 'Enter your email or handle');
       return;
     }
-    const clientRetry = hit(`forgot:c:${clientKey(req)}`, LIMITS.forgotClient);
-    const idRetry = hit(`forgot:i:${identifierKey(identifier)}`, LIMITS.forgotIdentifier);
-    if (clientRetry !== null || idRetry !== null) {
-      sendLimited(res, 'RATE_LIMITED', Math.max(clientRetry ?? 0, idRetry ?? 0));
+    const client = clientKey(req);
+    const account = identifierKey(identifier);
+    // Checked in order and stop at the first block, so a client already over its own limits
+    // never adds to the account-wide counter that the owner shares.
+    const retry =
+      hit(`forgot:c:${client}`, LIMITS.forgotClient) ??
+      hit(`forgot:ic:${account}:${client}`, LIMITS.forgotIdentifierClient) ??
+      hit(`forgot:i:${account}`, LIMITS.forgotIdentifier);
+    if (retry !== null) {
+      sendLimited(res, 'RATE_LIMITED', retry);
       return;
     }
+    // The request id is returned for unknown accounts too, so the response never reveals whether
+    // the account exists. Only a request id that belongs to a stored row can ever verify.
+    const resetId = randomBytes(18).toString('base64url');
     const user = findUser(identifier);
     if (user) {
       const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
-      store.putResetCode(user.id, resetHash(user.id, code), now() + RESET_CODE_TTL_SECONDS);
+      store.putResetRequest({
+        id: resetId,
+        ownerId: user.id,
+        codeHash: resetHash(resetId, user.id, code),
+        expiresAt: now() + RESET_CODE_TTL_SECONDS,
+      });
       const message = {
         from: deps.mailFrom,
         to: [user.email],
@@ -396,7 +413,7 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
           console.error('[quant-mail-auth] Password reset email failed:', err instanceof Error ? err.message : String(err)),
         );
     }
-    deps.sendJson(res, 200, { ok: true, expiresInMinutes: RESET_CODE_TTL_SECONDS / 60 });
+    deps.sendJson(res, 200, { ok: true, expiresInMinutes: RESET_CODE_TTL_SECONDS / 60, resetId });
   };
 
   const handleReset = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -407,10 +424,11 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     }
     const body = await readObject(req);
     const identifier = typeof body['identifier'] === 'string' ? body['identifier'].trim() : '';
+    const resetId = typeof body['resetId'] === 'string' ? body['resetId'].trim() : '';
     const code = typeof body['code'] === 'string' ? body['code'].trim() : '';
     const newPassword = typeof body['newPassword'] === 'string' ? body['newPassword'] : '';
     if (!identifier || !newPassword) {
-      sendError(res, 400, 'INVALID_REQUEST', 'identifier, code and newPassword are required');
+      sendError(res, 400, 'INVALID_REQUEST', 'identifier, resetId, code and newPassword are required');
       return;
     }
     if (newPassword.length < MIN_PASSWORD_LENGTH) {
@@ -422,30 +440,30 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
       return;
     }
     const invalidCode = (): void => sendError(res, 400, 'INVALID_CODE', 'That code is wrong or has expired');
-    if (!/^\d{6}$/.test(code)) {
+    if (!/^\d{6}$/.test(code) || !/^[A-Za-z0-9_-]{16,64}$/.test(resetId)) {
       invalidCode();
       return;
     }
-    const user = findUser(identifier);
-    const record = user ? store.getResetCode(user.id) : undefined;
-    if (!user || !record) {
+    const record = store.getResetRequest(resetId);
+    const user = record ? findUser(identifier) : null;
+    if (!record || !user || user.id !== record.ownerId) {
       invalidCode();
       return;
     }
     if (record.expiresAt <= now() || record.attempts >= RESET_CODE_MAX_ATTEMPTS) {
-      store.deleteResetCode(user.id);
+      store.deleteResetRequest(resetId);
       invalidCode();
       return;
     }
     const expected = Buffer.from(record.codeHash);
-    const actual = Buffer.from(resetHash(user.id, code));
+    const actual = Buffer.from(resetHash(resetId, user.id, code));
     if (expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
-      if (store.incrementResetAttempts(user.id) >= RESET_CODE_MAX_ATTEMPTS) store.deleteResetCode(user.id);
+      if (store.incrementResetAttempts(resetId) >= RESET_CODE_MAX_ATTEMPTS) store.deleteResetRequest(resetId);
       invalidCode();
       return;
     }
 
-    store.deleteResetCode(user.id);
+    store.deleteResetRequestsForOwner(user.id);
     deps.setPassword(user.id, newPassword);
     // Sign out every existing session, including tokens issued before the registry existed.
     const t = now();

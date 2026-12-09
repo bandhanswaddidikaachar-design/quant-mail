@@ -16,6 +16,8 @@ import { storage } from './storage';
 export interface ForgotPasswordResult {
   ok: boolean;
   expiresInMinutes?: number;
+  /** Ties the emailed code to this request; send it back with the code. */
+  resetId?: string;
 }
 
 /**
@@ -31,6 +33,7 @@ export async function forgotPassword(identifier: string): Promise<ForgotPassword
 
 export interface ResetPasswordInput {
   identifier: string;
+  resetId: string;
   code: string;
   newPassword: string;
 }

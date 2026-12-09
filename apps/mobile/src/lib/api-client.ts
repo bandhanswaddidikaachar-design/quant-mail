@@ -729,6 +729,7 @@ export class ApiClient {
    */
   async resetPassword(params: {
     identifier: string;
+    resetId: string;
     code: string;
     newPassword: string;
   }): Promise<AuthSessionResponse> {
@@ -736,6 +737,7 @@ export class ApiClient {
       method: 'POST',
       body: {
         identifier: params.identifier.trim().toLowerCase(),
+        resetId: params.resetId,
         code: params.code.trim(),
         newPassword: params.newPassword,
       },

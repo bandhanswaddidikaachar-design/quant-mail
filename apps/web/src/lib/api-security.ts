@@ -134,19 +134,30 @@ function toSession(raw: RawLoginResult | undefined): AuthSession {
 /* Password recovery                                                   */
 /* ------------------------------------------------------------------ */
 
-/** Always resolves the same way whether or not the account exists. */
-export async function forgotPassword(identifier: string): Promise<{ expiresInMinutes: number }> {
+/**
+ * Always resolves the same way whether or not the account exists. `resetId` ties the emailed
+ * code to this request and must be sent back with it.
+ */
+export async function forgotPassword(identifier: string): Promise<{ expiresInMinutes: number; resetId: string }> {
   const id = identifier.trim();
   if (!id) throw new ApiSecurityError('Enter your QuantMail address or recovery email', 400, 'INVALID_IDENTIFIER');
-  const data = await securityRequest<{ expiresInMinutes?: number }>('/v1/auth/password/forgot', {
+  const data = await securityRequest<{ expiresInMinutes?: number; resetId?: string }>('/v1/auth/password/forgot', {
     method: 'POST',
     body: { identifier: id },
   });
-  return { expiresInMinutes: typeof data?.expiresInMinutes === 'number' ? data.expiresInMinutes : 15 };
+  return {
+    expiresInMinutes: typeof data?.expiresInMinutes === 'number' ? data.expiresInMinutes : 15,
+    resetId: typeof data?.resetId === 'string' ? data.resetId : '',
+  };
 }
 
 /** Resets the password with the emailed code and signs this browser in. Other sessions are signed out. */
-export async function resetPassword(input: { identifier: string; code: string; newPassword: string }): Promise<AuthSession> {
+export async function resetPassword(input: {
+  identifier: string;
+  resetId: string;
+  code: string;
+  newPassword: string;
+}): Promise<AuthSession> {
   const code = input.code.replace(/\D/g, '');
   if (code.length !== 6) throw new ApiSecurityError('Enter the 6-digit code', 400, 'INVALID_CODE');
   if (input.newPassword.length < MIN_PASSWORD_LENGTH) {
@@ -154,7 +165,7 @@ export async function resetPassword(input: { identifier: string; code: string; n
   }
   const data = await securityRequest<RawLoginResult>('/v1/auth/password/reset', {
     method: 'POST',
-    body: { identifier: input.identifier.trim(), code, newPassword: input.newPassword },
+    body: { identifier: input.identifier.trim(), resetId: input.resetId, code, newPassword: input.newPassword },
   });
   const session = toSession(data);
   persistSession(session);

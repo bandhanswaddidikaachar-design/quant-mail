@@ -43,6 +43,14 @@ export interface ChallengeRecord {
   expiresAt: number;
 }
 
+export interface ResetRequestRecord {
+  /** random request id returned to whoever asked for the code */
+  id: string;
+  ownerId: string;
+  codeHash: string;
+  expiresAt: number;
+}
+
 export class AuthSecurityStoreError extends Error {
   constructor(
     readonly code: 'PASSKEY_EXISTS',
@@ -120,12 +128,14 @@ CREATE TABLE IF NOT EXISTS as_counters (
   count INTEGER NOT NULL,
   reset_at INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS as_reset_codes (
-  owner_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS as_reset_requests (
+  id TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
   code_hash TEXT NOT NULL,
   expires_at INTEGER NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX IF NOT EXISTS as_reset_requests_owner ON as_reset_requests(owner_id);
 CREATE TABLE IF NOT EXISTS as_webauthn_users (
   owner_id TEXT PRIMARY KEY,
   user_handle TEXT NOT NULL UNIQUE
@@ -293,28 +303,46 @@ export class AuthSecurityStore {
   // Password reset codes
   // -------------------------------------------------------------------------
 
-  putResetCode(ownerId: string, codeHash: string, expiresAt: number): void {
+  /**
+   * Each forgot-password request gets its own row, keyed by a random request id that only the
+   * requester holds. Wrong guesses count against that row alone, so a stranger who knows the
+   * victim's email cannot burn the code the victim is about to type.
+   */
+  putResetRequest(r: ResetRequestRecord): void {
     this.run(
-      `INSERT INTO as_reset_codes (owner_id, code_hash, expires_at, attempts) VALUES (?, ?, ?, 0)
-       ON CONFLICT(owner_id) DO UPDATE SET code_hash = excluded.code_hash, expires_at = excluded.expires_at, attempts = 0`,
-      ownerId,
-      codeHash,
-      expiresAt,
+      'INSERT INTO as_reset_requests (id, owner_id, code_hash, expires_at, attempts) VALUES (?, ?, ?, ?, 0)',
+      r.id,
+      r.ownerId,
+      r.codeHash,
+      r.expiresAt,
     );
   }
 
-  getResetCode(ownerId: string): { codeHash: string; expiresAt: number; attempts: number } | undefined {
-    const row = this.get('SELECT code_hash, expires_at, attempts FROM as_reset_codes WHERE owner_id = ?', ownerId);
-    return row ? { codeHash: str(row['code_hash']), expiresAt: num(row['expires_at']), attempts: num(row['attempts']) } : undefined;
+  getResetRequest(id: string): (ResetRequestRecord & { attempts: number }) | undefined {
+    const row = this.get('SELECT id, owner_id, code_hash, expires_at, attempts FROM as_reset_requests WHERE id = ?', id);
+    return row
+      ? {
+          id: str(row['id']),
+          ownerId: str(row['owner_id']),
+          codeHash: str(row['code_hash']),
+          expiresAt: num(row['expires_at']),
+          attempts: num(row['attempts']),
+        }
+      : undefined;
   }
 
-  incrementResetAttempts(ownerId: string): number {
-    this.run('UPDATE as_reset_codes SET attempts = attempts + 1 WHERE owner_id = ?', ownerId);
-    return this.getResetCode(ownerId)?.attempts ?? 0;
+  incrementResetAttempts(id: string): number {
+    this.run('UPDATE as_reset_requests SET attempts = attempts + 1 WHERE id = ?', id);
+    return this.getResetRequest(id)?.attempts ?? 0;
   }
 
-  deleteResetCode(ownerId: string): void {
-    this.run('DELETE FROM as_reset_codes WHERE owner_id = ?', ownerId);
+  deleteResetRequest(id: string): void {
+    this.run('DELETE FROM as_reset_requests WHERE id = ?', id);
+  }
+
+  /** Drops every outstanding reset request for the owner (after a successful reset). */
+  deleteResetRequestsForOwner(ownerId: string): void {
+    this.run('DELETE FROM as_reset_requests WHERE owner_id = ?', ownerId);
   }
 
   // -------------------------------------------------------------------------
@@ -420,7 +448,7 @@ export class AuthSecurityStore {
 
   pruneExpired(now: number): void {
     this.run('DELETE FROM as_challenges WHERE expires_at <= ?', now);
-    this.run('DELETE FROM as_reset_codes WHERE expires_at <= ?', now);
+    this.run('DELETE FROM as_reset_requests WHERE expires_at <= ?', now);
     this.run('DELETE FROM as_counters WHERE reset_at <= ?', now);
     this.run('DELETE FROM as_sessions WHERE expires_at <= ?', now - 86400);
   }
