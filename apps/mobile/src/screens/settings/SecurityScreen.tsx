@@ -145,7 +145,7 @@ export function SecurityScreen({ onBack }: { onBack: () => void }): React.ReactN
         text: 'Sign out everywhere',
         style: 'destructive',
         // Clears the local session; the auth listener returns the app to sign-in.
-        onPress: () => void run('everywhere', async () => void (await signOutEverywhere()), 'Could not sign out everywhere.'),
+        onPress: () => void run('everywhere', () => signOutEverywhere(), 'Could not sign out everywhere.'),
       },
     ]);
   };

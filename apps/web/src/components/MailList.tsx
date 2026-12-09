@@ -1063,7 +1063,7 @@ export default function MailList({
                         : 'quiet';
   const emptyCopy: Record<typeof emptyKind, { title: string; text: string }> = {
     filters: { title: 'No mail matches these filters', text: 'Remove a filter to widen the results.' },
-    search: { title: 'No matching mail', text: 'Try a different search term or clear the focus filter.' },
+    search: { title: 'No matching mail', text: 'Try a different search term or clear any active filters.' },
     trash: { title: 'Trash is empty', text: 'Deleted threads appear here before they are removed.' },
     spam: { title: 'No spam', text: 'Suspicious mail QuantMail quarantines will show up here.' },
     label: { title: 'Nothing here yet', text: 'Threads you label or that match this view will appear here.' },
@@ -1492,7 +1492,7 @@ export default function MailList({
 
       <div className="list-scroll" role="list" aria-label="Threads">
         {error ? (
-          <div className="center-state">
+          <div className="center-state" role="alert">
             <ShieldAlert size={22} aria-hidden />
             <span>{error}</span>
             <button type="button" className="btn sm ghost" onClick={onRefresh}>
@@ -1508,7 +1508,7 @@ export default function MailList({
           : null}
 
         {!error && !loading && displayThreads.length === 0 ? (
-          <div className={`empty-state empty-${emptyKind}`}>
+          <div className={`empty-state empty-${emptyKind}`} role="status" aria-live="polite">
             <span className="empty-art" aria-hidden>
               {emptyKind === 'filters' || emptyKind === 'search' ? (
                 <SearchX size={34} strokeWidth={1.5} />

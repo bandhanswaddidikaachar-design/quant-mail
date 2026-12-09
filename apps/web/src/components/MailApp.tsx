@@ -1404,6 +1404,9 @@ export default function MailApp() {
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
+      // Settings is modal and handles its own keys; inbox shortcuts must not act behind it.
+      if (settingsOpen) return;
+
       const mod = event.metaKey || event.ctrlKey;
 
       if (mod && (event.key === 'k' || event.key === 'K')) {

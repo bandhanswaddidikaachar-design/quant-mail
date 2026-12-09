@@ -3062,8 +3062,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!authSecurity.guardLogin(identifier, req, res)) return;
 
         const user: SqliteUserRecord | null = findUserByIdentifier(identifier);
+        const passwordOk = await verifyPasswordAsync(password, user?.passwordHash ?? DUMMY_PASSWORD_HASH);
 
-        if (!user || !(await verifyPasswordAsync(password, user.passwordHash))) {
+        if (!user || !passwordOk) {
           authSecurity.recordLoginFailure(identifier, req);
           sendJson(res, 401, {
             error: {

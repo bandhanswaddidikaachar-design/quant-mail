@@ -652,19 +652,21 @@ export default function ThreadView({
             <span className="label">Delete</span>
           </button>
           <span className="act-spacer" />
-          <select
-            className="act-select"
-            value={category || thread.category}
-            aria-label="Train Smart Inbox category"
-            onChange={(event) => onCategory(event.target.value as MailCategory)}
-            title="Train Smart Inbox category"
-          >
-            {MAIL_CATEGORIES.map((item) => (
-              <option key={item} value={item}>
-                {item.charAt(0) + item.slice(1).toLowerCase()}
-              </option>
-            ))}
-          </select>
+          <div className="act-select-wrap">
+            <select
+              className="act-select"
+              value={category || thread.category}
+              aria-label="Train Smart Inbox category"
+              onChange={(event) => onCategory(event.target.value as MailCategory)}
+              title="Train Smart Inbox category"
+            >
+              {MAIL_CATEGORIES.map((item) => (
+                <option key={item} value={item}>
+                  {item.charAt(0) + item.slice(1).toLowerCase()}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       </div>
 

@@ -84,7 +84,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   const [identifier, setIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [resetCode, setResetCode] = useState('');
-  /** Ties the emailed code to the request that sent it; only the newest request's code works. */
+  /** Identifies the reset request; earlier codes remain valid until their own expiry or a successful reset. */
   const [resetRequestId, setResetRequestId] = useState('');
   const [replacementPassword, setReplacementPassword] = useState('');
   const [confirmReplacementPassword, setConfirmReplacementPassword] = useState('');
@@ -206,6 +206,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       const { resetId } = await forgotPassword(identifier);
       setResetRequestId(resetId);
       setResetCode('');
+      setResendIn(RESEND_SECONDS);
       if (step !== 'reset-password') {
         setReplacementPassword('');
         setConfirmReplacementPassword('');
@@ -535,8 +536,8 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
             <>
               <h1 className="auth-h1">Reset password</h1>
               <p className="auth-helper">
-                If an account exists for that address, we sent a 6-digit code. It expires in 15 minutes. If you
-                ask for a new code, use the one in the newest email.
+                Use the 6-digit code from the email you requested. Earlier codes also remain valid for 15 minutes
+                until one succeeds.
               </p>
               <input type="text" name="username" value={signinChip} autoComplete="username" readOnly hidden aria-hidden tabIndex={-1} />
               <Field
@@ -567,9 +568,13 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
               <p className="auth-muted auth-small">At least {MIN_PASSWORD_LENGTH} characters.</p>
               <ErrorLine message={error} />
               <p className="auth-link-row">
-                <button type="button" className="auth-link" onClick={() => void sendRecoveryCode()} disabled={busy}>
-                  Resend code
-                </button>{' '}
+                {resendIn > 0 ? (
+                  <span className="auth-muted">Resend code in {resendIn}s</span>
+                ) : (
+                  <button type="button" className="auth-link" onClick={() => void sendRecoveryCode()} disabled={busy}>
+                    Resend code
+                  </button>
+                )}{' '}
                 <button type="button" className="auth-link" onClick={() => go('signin-id')} disabled={busy}>
                   Back to sign in
                 </button>

@@ -20,8 +20,8 @@ export default function SearchSettingsPage({
 }: {
   search: SearchPrefs;
   saving: boolean;
-  /** Receives the full search prefs object. */
-  onSave: (next: SearchPrefs) => void;
+  /** Receives the full search prefs object; resolves true when the save succeeded. */
+  onSave: (next: SearchPrefs) => boolean | Promise<boolean>;
   showToast: (text: string, kind?: 'ok' | 'error') => void;
 }) {
   const [count, setCount] = useState(() => readSearchHistory().length);
@@ -55,11 +55,14 @@ export default function SearchSettingsPage({
           checked={search.saveHistory}
           disabled={saving}
           onChange={(next) => {
-            save({ saveHistory: next });
-            if (!next) {
-              clearSearchHistory();
-              setCount(0);
-            }
+            void (async () => {
+              const ok = await save({ saveHistory: next });
+              // Only wipe stored history once the server has turned the feature off.
+              if (!next && ok) {
+                clearSearchHistory();
+                setCount(0);
+              }
+            })();
           }}
         />
       </Row>

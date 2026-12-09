@@ -4,8 +4,8 @@
  *
  * server.ts keeps only one-line hooks into this module. Token revocation has two layers:
  *  - per session: a row in `as_sessions` keyed by the token's `jti`, revoked individually;
- *  - per account: `sessions_valid_after`, which kills every token whose `iat` is older,
- *    including tokens that were issued before this registry existed.
+ *  - per account: `sessions_valid_after`, which kills unregistered legacy tokens whose `iat`
+ *    is at or before the cutoff; live registered rows remain authoritative.
  */
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -157,14 +157,18 @@ export function isSessionRevokedInStore(store: AuthSecurityStore, token: string,
   const claims = readTokenClaims(token);
   if (!claims.ownerId) return false;
   const validAfter = store.getSessionsValidAfter(claims.ownerId);
-  if (validAfter > 0 && (claims.iat === undefined || claims.iat < validAfter)) return true;
-  if (!claims.jti) return false;
-  const row = store.getSession(claims.jti);
-  if (row) {
-    if (row.revokedAt !== null || row.ownerId !== claims.ownerId) return true;
-    store.touchSession(row.id, now);
-    return false;
+  if (claims.jti) {
+    const row = store.getSession(claims.jti);
+    if (row) {
+      if (row.revokedAt !== null || row.ownerId !== claims.ownerId) return true;
+      store.touchSession(row.id, now);
+      return false;
+    }
   }
+  // Only unregistered legacy tokens fall back to the account cutoff. A newly registered session
+  // issued in the cutoff's own second is governed by its live row, not rejected by its equal iat.
+  if (validAfter > 0 && (claims.iat === undefined || claims.iat <= validAfter)) return true;
+  if (!claims.jti) return false;
   store.recordSession({
     id: claims.jti,
     ownerId: claims.ownerId,
@@ -412,6 +416,9 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
         .catch((err: unknown) =>
           console.error('[quant-mail-auth] Password reset email failed:', err instanceof Error ? err.message : String(err)),
         );
+    } else {
+      // Unknown accounts perform the same HMAC work without creating a usable reset request.
+      resetHash(resetId, 'unknown', '000000');
     }
     deps.sendJson(res, 200, { ok: true, expiresInMinutes: RESET_CODE_TTL_SECONDS / 60, resetId });
   };
@@ -447,6 +454,8 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     const record = store.getResetRequest(resetId);
     const user = record ? findUser(identifier) : null;
     if (!record || !user || user.id !== record.ownerId) {
+      // Do not skip the code HMAC when the request id or account is unknown or mismatched.
+      resetHash(resetId, user?.id ?? 'unknown', code);
       invalidCode();
       return;
     }

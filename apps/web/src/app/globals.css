@@ -2934,20 +2934,33 @@ a:hover {
     padding: 12px 12px 24px;
   }
   .actionbar {
-    gap: 0;
+    gap: 2px;
     padding: 0 6px 6px;
-    overflow-x: auto;
-    flex-wrap: nowrap;
-    scrollbar-width: none;
-  }
-  .actionbar::-webkit-scrollbar {
-    display: none;
+    flex-wrap: wrap;
+    overflow-x: hidden;
   }
   .act {
+    flex: 0 0 auto;
+    min-width: 30px;
     padding: 0 8px;
   }
   .act span.label {
-    display: none;
+    display: inline;
+  }
+  .act-spacer {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .act-select-wrap {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .act-select {
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 
