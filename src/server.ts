@@ -2014,8 +2014,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     getUserById,
     getUserByEmail,
     getUserByHandle,
-    setPassword: (userId, newPassword) => {
-      const newHash = hashPassword(newPassword);
+    setPassword: async (userId, newPassword) => {
+      const newHash = await hashPasswordAsync(newPassword);
       if (sqliteStore) sqliteStore.updateUserPassword(userId, newHash);
       const cached = inMemoryUsers.get(userId);
       if (cached) cached.passwordHash = newHash;

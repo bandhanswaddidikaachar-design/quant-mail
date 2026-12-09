@@ -72,7 +72,7 @@ export interface AuthSecurityDeps {
   getUserByEmail(email: string): AuthSecurityUser | null;
   getUserByHandle(handle: string): AuthSecurityUser | null;
   /** Hashes and stores a new password for the user. */
-  setPassword(userId: string, newPassword: string): void;
+  setPassword(userId: string, newPassword: string): void | Promise<void>;
   /** Issues a session token and the login response body (`{token, user, accounts}`). */
   issueLogin(user: AuthSecurityUser): { token: string; body: Record<string, unknown> };
   sendMail(message: { from: string; to: string[]; subject: string; text: string }): Promise<unknown>;
@@ -464,7 +464,7 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     }
 
     store.deleteResetRequestsForOwner(user.id);
-    deps.setPassword(user.id, newPassword);
+    await deps.setPassword(user.id, newPassword);
     // Sign out every existing session, including tokens issued before the registry existed.
     const t = now();
     store.setSessionsValidAfter(user.id, t);
