@@ -4,6 +4,7 @@ import {
   randomBytes,
   randomInt,
   randomUUID,
+  scrypt,
   scryptSync,
   timingSafeEqual,
 } from 'node:crypto';
@@ -21,6 +22,13 @@ import {
 import { createSubmissionServer, submissionConfigFromEnv } from './smtp-submission.js';
 import { SqliteRetryStore } from './delivery-queue-store.js';
 import { DirectMxController, parseDirectMxMode } from './direct-mx.js';
+import {
+  isQuantIdPath,
+  resolveQuantIdConfig,
+  type QuantIdAccount,
+  type QuantIdHandler,
+  type QuantIdOptions,
+} from './quant-id/config.js';
 import {
   evaluateDomainDnsRecords,
   extractMessageIds,
@@ -251,6 +259,11 @@ export interface QuantMailServerDeps {
   requireAuth?: boolean;
   requireApprovalGrant?: boolean;
   smtpInbound?: { enabled?: boolean };
+  /**
+   * Quant ID OIDC provider at /oidc (ADR-024). Off unless this is an options object or
+   * QUANTID_ENABLED=1; `false` forces it off.
+   */
+  quantId?: QuantIdOptions | false;
 }
 
 export interface QuantMailServerInstance {
@@ -556,12 +569,6 @@ interface AiAssistHttpBody {
   style?: 'formal' | 'concise' | 'friendly' | 'elaborate';
 }
 
-function hashPassword(password: string): string {
-  const salt = randomBytes(16).toString('hex');
-  const hash = scryptSync(password, salt, 64).toString('hex');
-  return `scrypt:${salt}:${hash}`;
-}
-
 function verifyPassword(password: string, storedHash: string): boolean {
   if (storedHash.startsWith('scrypt:')) {
     const parts = storedHash.split(':');
@@ -580,6 +587,33 @@ function verifyPassword(password: string, storedHash: string): boolean {
   const actual = createHash('sha256').update(password).digest('hex');
   return actual.length === storedHash.length && timingSafeEqual(Buffer.from(actual), Buffer.from(storedHash));
 }
+
+// Async scrypt runs on the libuv thread pool, so a burst of logins does not block the event loop.
+const scryptAsync = (password: string, salt: string): Promise<Buffer> =>
+  new Promise((resolve, reject) => {
+    scrypt(password, salt, 64, (error, key) => (error ? reject(error) : resolve(key)));
+  });
+
+async function hashPasswordAsync(password: string): Promise<string> {
+  const salt = randomBytes(16).toString('hex');
+  const hash = (await scryptAsync(password, salt)).toString('hex');
+  return `scrypt:${salt}:${hash}`;
+}
+
+async function verifyPasswordAsync(password: string, storedHash: string): Promise<boolean> {
+  if (storedHash.startsWith('scrypt:')) {
+    const parts = storedHash.split(':');
+    if (parts.length === 3) {
+      const expected = parts[2]!;
+      const actual = (await scryptAsync(password, parts[1]!)).toString('hex');
+      return actual.length === expected.length && timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+    }
+  }
+  return verifyPassword(password, storedHash);
+}
+
+/** Hash checked for unknown users so a miss costs the same scrypt as a hit. */
+const DUMMY_PASSWORD_HASH = `scrypt:${'0'.repeat(32)}:${'0'.repeat(128)}`;
 
 function createSessionToken(
   user: { id: string; email: string; handle: string },
@@ -701,6 +735,8 @@ function verifySessionToken(token: string, secret: string): { valid: boolean; ow
 }
 
 export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMailServerInstance {
+  // Resolved first so an unsafe Quant ID config fails at startup before any store is opened.
+  const quantIdConfig = resolveQuantIdConfig(deps.quantId);
   const dbPath = deps.dbPath ?? process.env['QUANTMAIL_DB_PATH'];
   let sqliteStore: SqliteMailStore | undefined = deps.sqliteStore;
   let ownsSqliteStore = false;
@@ -1856,6 +1892,23 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     return null;
   };
 
+  /** Look up a user by email or handle, the same way for /v1/auth/login and Quant ID. */
+  const findUserByIdentifier = (identifier: string): SqliteUserRecord | null => {
+    let user: SqliteUserRecord | null = null;
+    if (identifier.includes('@') && !identifier.startsWith('@')) {
+      user = getUserByEmail(identifier);
+      if (!user && identifier.endsWith('@quantmail.in')) {
+        user = getUserByHandle(identifier.replace('@quantmail.in', ''));
+      }
+    } else {
+      user = getUserByHandle(identifier);
+      if (!user) {
+        user = getUserByEmail(identifier);
+      }
+    }
+    return user;
+  };
+
   const createUser = (user: SqliteUserRecord): SqliteUserRecord => {
     let created = user;
     if (sqliteStore) {
@@ -2350,6 +2403,44 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     return false;
   };
 
+  // Quant ID (OIDC at /oidc). Loaded on the first /oidc request so oidc-provider is never
+  // imported while the flag is off. A failed load is not cached; the next request retries.
+  const toQuantIdAccount = (user: SqliteUserRecord): QuantIdAccount => ({
+    id: user.id,
+    email: user.email,
+    handle: user.handle,
+    displayName: user.displayName,
+  });
+  let quantIdHandlerPromise: Promise<QuantIdHandler> | null = null;
+  const getQuantIdHandler = (): Promise<QuantIdHandler> | null => {
+    if (!quantIdConfig) return null;
+    if (!quantIdHandlerPromise) {
+      const config = quantIdConfig;
+      quantIdHandlerPromise = import('./quant-id/index.js')
+        .then((mod) =>
+          mod.createQuantIdHandler(config, {
+            async authenticate(identifier, password) {
+              const user = findUserByIdentifier(identifier.trim());
+              const ok = await verifyPasswordAsync(password, user?.passwordHash ?? DUMMY_PASSWORD_HASH);
+              return user && ok ? toQuantIdAccount(user) : null;
+            },
+            accountIdFor(identifier) {
+              return findUserByIdentifier(identifier.trim())?.id ?? null;
+            },
+            findAccount(id) {
+              const user = getUserById(id);
+              return user ? toQuantIdAccount(user) : null;
+            },
+          }),
+        )
+        .catch((error: unknown) => {
+          quantIdHandlerPromise = null;
+          throw error;
+        });
+    }
+    return quantIdHandlerPromise;
+  };
+
   const server = createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
@@ -2358,6 +2449,24 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     const pathname = rawPath.startsWith('/api/v1/') ? rawPath.replace('/api/v1/', '/v1/') : rawPath;
 
     try {
+      // Quant ID handles its own sessions and client auth, so it runs before the auth gate and
+      // before any body is read. With the flag off this falls through to the normal 404.
+      if (isQuantIdPath(rawPath)) {
+        const quantId = getQuantIdHandler();
+        if (quantId) {
+          let handler: QuantIdHandler;
+          try {
+            handler = await quantId;
+          } catch (error) {
+            console.error('[quant-id] failed to start', error);
+            sendJson(res, 503, { error: { code: 'QUANT_ID_UNAVAILABLE', message: 'Quant ID is unavailable' } });
+            return;
+          }
+          await handler.handle(req, res, rawPath);
+          return;
+        }
+      }
+
       // GET / or /index.html — QuantMail web client
       if ((method === 'GET' || method === 'HEAD') && (pathname === '/' || pathname === '' || pathname === '/index.html')) {
         if (method === 'HEAD') {
@@ -2763,7 +2872,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           id: userId,
           email: verifiedEmail,
           handle: cleanHandle,
-          passwordHash: hashPassword(password),
+          passwordHash: await hashPasswordAsync(password),
           displayName: displayName || cleanHandle,
           avatarUrl: null,
           createdAt: now,
@@ -2899,20 +3008,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_CREDENTIALS', 'Identifier and password are required', 400);
         }
 
-        let user: SqliteUserRecord | null = null;
-        if (identifier.includes('@') && !identifier.startsWith('@')) {
-          user = getUserByEmail(identifier);
-          if (!user && identifier.endsWith('@quantmail.in')) {
-            user = getUserByHandle(identifier.replace('@quantmail.in', ''));
-          }
-        } else {
-          user = getUserByHandle(identifier);
-          if (!user) {
-            user = getUserByEmail(identifier);
-          }
-        }
+        const user: SqliteUserRecord | null = findUserByIdentifier(identifier);
 
-        if (!user || !verifyPassword(password, user.passwordHash)) {
+        if (!user || !(await verifyPasswordAsync(password, user.passwordHash))) {
           sendJson(res, 401, {
             error: {
               code: 'INVALID_CREDENTIALS',
@@ -2954,18 +3052,40 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('INVALID_REQUEST', 'newPassword is too long', 400);
         }
         const user = getUserById(authenticatedOwnerId);
-        if (!user || !verifyPassword(currentPassword, user.passwordHash)) {
+        if (!user || !(await verifyPasswordAsync(currentPassword, user.passwordHash))) {
           sendJson(res, 403, {
             error: { code: 'INVALID_CREDENTIALS', message: 'Current password is incorrect' },
           });
           return;
         }
-        const newHash = hashPassword(newPassword);
+        // A password change ends every Quant ID grant, session and refresh token of the account.
+        // Load the handler first (sessions stored before this process started must be covered),
+        // so a Quant ID that cannot start leaves the password unchanged instead of half-applied.
+        let quantIdHandler: QuantIdHandler | null = null;
+        const quantIdLoad = getQuantIdHandler();
+        if (quantIdLoad) {
+          try {
+            quantIdHandler = await quantIdLoad;
+          } catch (error) {
+            console.error('[quant-id] failed to start', error);
+            sendJson(res, 503, { error: { code: 'QUANT_ID_UNAVAILABLE', message: 'Quant ID is unavailable' } });
+            return;
+          }
+        }
+        const newHash = await hashPasswordAsync(newPassword);
         if (sqliteStore) {
           sqliteStore.updateUserPassword(user.id, newHash);
         }
         const cached = inMemoryUsers.get(user.id);
         if (cached) cached.passwordHash = newHash;
+        if (quantIdHandler) {
+          try {
+            quantIdHandler.revokeAccount(user.id);
+          } catch (error) {
+            // The new password is already stored; report success and leave the failure in the log.
+            console.error('[quant-id] revoking sign-ins after a password change failed', error);
+          }
+        }
         res.writeHead(204);
         res.end();
         return;
@@ -4701,6 +4821,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
   const close = async (): Promise<void> => {
     clearInterval(timer);
+    if (quantIdHandlerPromise) {
+      try {
+        await (await quantIdHandlerPromise).close();
+      } catch {
+        // failed to start or already closed
+      }
+      quantIdHandlerPromise = null;
+    }
     if (inboundServer) {
       await inboundServer.close();
       inboundServer = null;
