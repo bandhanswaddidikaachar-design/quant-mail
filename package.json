@@ -12,6 +12,9 @@
     "test": "vitest run",
     "start": "node dist/src/server.js"
   },
+  "dependencies": {
+    "oidc-provider": "9.16.1"
+  },
   "devDependencies": {
     "@types/node": "22.19.19",
     "typescript": "5.9.3",
@@ -19,5 +22,11 @@
   },
   "engines": {
     "node": ">=22.0.0"
+  },
+  "packageManager": "pnpm@10.28.1",
+  "pnpm": {
+    "overrides": {
+      "oidc-provider>jose": "6.3.0"
+    }
   }
 }

@@ -27,3 +27,11 @@ Independent Sovereign Email (Mox Mail Server + Mail-0/Zero Unified AI Inbox + Gm
 | `MOX_WEBHOOK_BEARER_TOKEN` | Static token Mox sends as `Authorization: Bearer <token>` (Mox does not sign webhooks). Never used as an HMAC key. | Bearer path disabled (`INVALID_WEBHOOK_SIGNATURE`, reason `NO_GATEWAY_AUTH_CONFIGURED`). |
 
 Use different random values for the two variables. If neither is set, every webhook request fails closed with `401 WEBHOOK_SECRET_NOT_CONFIGURED`. A request that carries `x-mox-signature` is always held to the HMAC check, even with a valid bearer token.
+
+## Quant ID (OIDC provider)
+
+With `QUANTID_ENABLED=true` the server also runs an OpenID Connect provider under `/oidc` (issuer `https://id.quantmail.in/oidc` in production). It is off by default, and `/oidc` returns 404 while it is off.
+
+Production rules apply unless `QUANTID_DEV=1` is set: an https issuer, `QUANTID_KEY_SECRET`, `QUANTID_COOKIE_KEYS`, a file-backed `QUANTID_DB_PATH`, `QUANTID_TRUST_PROXY=true`, and a secret of at least 32 characters for every confidential client. A missing value stops startup. `QUANTID_DEV=1` is refused when `NODE_ENV=production`.
+
+Run one process per Quant ID SQLite file. Setup, rotation and limits are in [`deploy/quant-id.md`](deploy/quant-id.md); variables are listed in [`deploy/quant-id.env.example`](deploy/quant-id.env.example).
