@@ -714,18 +714,27 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
 
     // Next email from deals@partner-cloud.com via HMAC-signed Mox webhook lands in PRIMARY automatically!
     const webhookBody = JSON.stringify({
-      ownerId: 'usr_founder',
-      accountId: createdAccount.accountId,
-      rawEmail: [
-        'From: VIP Deals <deals@partner-cloud.com>',
-        'To: founder@quantmail.in',
-        'Subject: 60% OFF Flash Sale — Round 2',
-        'Message-ID: <promo-2@partner-cloud.com>',
-        'Date: Thu, 19 Nov 2026 19:55:00 +0000',
-        'List-Unsubscribe: <mailto:unsub@partner-cloud.com>',
-        '',
-        'Exclusive deal for QuantOS.',
-      ].join('\r\n'),
+      Version: 0,
+      From: [{ Name: 'VIP Deals', Address: 'deals@partner-cloud.com' }],
+      To: [{ Address: 'founder@quantmail.in' }],
+      CC: [],
+      Subject: '60% OFF Flash Sale — Round 2',
+      MessageID: '<promo-2@partner-cloud.com>',
+      Date: 'Thu, 19 Nov 2026 19:55:00 +0000',
+      Text: 'Exclusive deal for QuantOS.',
+      HTML: '',
+      Structure: { ContentType: 'text/plain', Parts: [] },
+      Meta: {
+        MsgID: 2,
+        MailFrom: 'deals@partner-cloud.com',
+        MailFromValidated: true,
+        MsgFromValidated: true,
+        RcptTo: 'founder@quantmail.in',
+        DKIMVerifiedDomains: [],
+        RemoteIP: '192.0.2.1',
+        MailboxName: 'INBOX',
+        Automated: false,
+      },
     });
 
     // Bad HMAC signature fails closed with 401
