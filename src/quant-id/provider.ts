@@ -6,6 +6,8 @@
  * - Resource indicators (RFC 8707): an access token for a resource is a JWT (ES256) with a single
  *   audience. A request without `resource` gets an opaque token that only works for userinfo.
  * - Introspection and revocation are enabled.
+ * - Only the `code` response type is enabled, so the implicit grant (`id_token`, `code id_token`)
+ *   is unavailable. Grants are limited to authorization_code and refresh_token (config.ts).
  */
 import type { DatabaseSync } from 'node:sqlite';
 import Provider, { errors } from 'oidc-provider';
@@ -101,6 +103,9 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
     jwks: structuredClone(jwks),
     cookies: { keys: [...config.cookieKeys] },
     clientDefaults: { id_token_signed_response_alg: 'ES256' },
+    // oidc-provider defaults to ['code id_token', 'code', 'id_token', 'none'], which enables the
+    // implicit grant and front-channel id_token delivery. Only Authorization Code (+ PKCE) is allowed.
+    responseTypes: ['code'],
     pkce: {
       required: (_ctx: unknown, client: ClientLike) => clients.get(client.clientId)?.pkceExempt !== true,
     },
