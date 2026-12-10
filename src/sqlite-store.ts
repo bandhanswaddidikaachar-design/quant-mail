@@ -615,6 +615,38 @@ CREATE TABLE IF NOT EXISTS unsubscribes (
   created_at TEXT NOT NULL,
   PRIMARY KEY (owner_id, email)
 );
+
+-- Idempotency-Key claims and results for send routes (see src/idempotency.ts). Rows expire after 24 h.
+-- state: in_progress (claim_id holds it until lease_until), partial (progress_json kept for a resume),
+-- completed (status_code + response_json; response_json is NULL when the body was over the size cap).
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  scope_key TEXT PRIMARY KEY,
+  owner_id TEXT NOT NULL,
+  route TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'in_progress',
+  status_code INTEGER,
+  response_json TEXT,
+  progress_json TEXT NOT NULL DEFAULT '[]',
+  claim_id TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires ON idempotency_keys(expires_at);
+
+-- Replay cache for bearer-authenticated Mox webhooks (see src/webhook-replay.ts). replay_key is a
+-- sha256 of the payload-derived key. state: in_progress (claim_id holds it until lease_until) or
+-- completed. Rows expire after 24 h.
+CREATE TABLE IF NOT EXISTS mox_webhook_replay (
+  replay_key TEXT PRIMARY KEY,
+  state TEXT NOT NULL,
+  claim_id TEXT,
+  lease_until INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mox_webhook_replay_expires ON mox_webhook_replay(expires_at);
 `;
 
 const FTS_SQL = `
