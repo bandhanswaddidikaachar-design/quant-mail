@@ -35,6 +35,7 @@ import {
   InMemoryMoxClient,
   MoxAdapterError,
   parseEmailAddress,
+  parseMoxIncomingWebhook,
   parseMoxOutgoingWebhook,
   parseRawEmail,
   createMoxWebhookRequestVerifier,
@@ -1629,6 +1630,26 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     }
     return undefined;
   };
+  /**
+   * Resolves the mailbox an inbound Mox delivery is addressed to. Mox does not send an owner or
+   * account id; Meta.RcptTo is the envelope recipient, so the server-side account row is the only
+   * authority for who may receive the message. Body owner fields are never consulted.
+   */
+  const findAccountForRecipient = (recipient: string): RedactedMailAccount | undefined => {
+    const email = recipient.trim().toLowerCase();
+    if (!email) return undefined;
+    const live = accountSync.listAccounts().find((account) => account.email.toLowerCase() === email);
+    if (live) return live;
+    if (sqliteStore) {
+      try {
+        const row = sqliteStore.listAllAccounts().find((account) => account.email.toLowerCase() === email);
+        if (row) return restoreAccountFromRecord(row);
+      } catch (error) {
+        logPersistError(`recipient lookup for ${email}`, error);
+      }
+    }
+    return undefined;
+  };
   const approvalGrants = deps.approvalGrants ?? new ApprovalGrantStore();
   // Trim where read: a trailing newline from an env file must not change the key, and a
   // whitespace-only value counts as not configured (fail closed).
@@ -1676,36 +1697,24 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       .map((ip) => normalizeClientIp(ip))
       .filter(Boolean),
   );
-  // The inbound replay key is built only here. The pending Mox inbound payload fix (the route
-  // around the Mox webhook handler) changes the body field names; update the field reads below
-  // in this one place when it lands.
+  // The inbound replay key is derived from the real Mox envelope/payload, not from caller-supplied
+  // owner fields: the route ignores the body's owner and maps Meta.RcptTo to a mailbox instead.
   const bearerReplayKey = (route: string, rawBuf: Buffer): string => {
     const bodyHash = createHash('sha256').update(rawBuf).digest('hex');
     if (route === 'inbound') {
-      // Inbound mail: the same Message-ID from the same sender to the same owner account, with
-      // the same content hash (mailContentHash: subject + plain-text body), is the same delivery.
-      // This matches the inbox dedupe key, so a different sender, or different content, reusing a
-      // Message-ID is not mistaken for a replay. Message-IDs are compared exactly.
+      // A Mox retry carries the same recipient, Message-ID, sender and content. Including all of
+      // them keeps distinct deliveries of the same Message-ID from collapsing into one replay.
       try {
-        const parsed = JSON.parse(rawBuf.toString('utf8')) as Record<string, unknown>;
-        const text = (name: string): string => (typeof parsed[name] === 'string' ? (parsed[name] as string).trim() : '');
-        const ownerId = text('ownerId');
-        const accountId = text('accountId');
-        let messageId = extractMessageIds(text('messageId') || undefined)[0];
-        let sender = parseEmailAddress(text('from'))?.address ?? '';
-        let contentHash = mailContentHash(text('subject'), typeof parsed['body'] === 'string' ? parsed['body'] : '');
-        if (typeof parsed['rawEmail'] === 'string' && parsed['rawEmail'].trim()) {
-          const raw = parseRawEmail(parsed['rawEmail']);
-          // parseRawEmail invents a Message-ID when the header is missing; only use a real one.
-          messageId = extractMessageIds((raw.headers['message-id'] ?? []).join(' '))[0];
-          sender = raw.from?.address ?? '';
-          contentHash = mailContentHash(raw.subject, raw.body);
-        }
-        if (ownerId && accountId && messageId) {
-          return JSON.stringify(['inbound', ownerId, accountId, sender.toLowerCase(), messageId, contentHash]);
+        const parsed = parseMoxIncomingWebhook(rawBuf);
+        const recipient = parsed.Meta.RcptTo.trim().toLowerCase();
+        const messageId = extractMessageIds(parsed.MessageID || undefined)[0];
+        const sender = parsed.From[0]?.Address ?? '';
+        if (recipient && messageId) {
+          const contentHash = mailContentHash(parsed.Subject, parsed.Text);
+          return JSON.stringify(['inbound', recipient, sender.toLowerCase(), messageId, contentHash]);
         }
       } catch {
-        // Not JSON or not parseable mail: fall through to the body hash; the route rejects it later.
+        // Not a Mox payload: fall through to the body hash; the route rejects it later.
       }
     }
     // Outgoing delivery events (and inbound bodies without a Message-ID): Mox re-sends the stored
@@ -3718,7 +3727,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
-      // POST /v1/webhooks/mox (strict HMAC-SHA256 verified inbound Mox webhook)
+      // POST /v1/webhooks/mox (HMAC or bearer verified inbound Mox webhook)
       if (method === 'POST' && pathname === '/v1/webhooks/mox') {
         const rawBuf = await readRawBody(req);
         const verification = verifyAndClaimMoxWebhook('inbound', rawBuf, req);
@@ -3739,8 +3748,36 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
         let ingested;
         try {
-          const body = parseOwnedBody<IngestEmailInput>(rawBuf);
-          ingested = inbox.ingestEmail(body);
+          const parsed = parseMoxIncomingWebhook(rawBuf);
+          // Real Mox deliveries carry no ownerId/accountId. The envelope recipient is the only
+          // routing input; any owner/account fields in the JSON body are deliberately ignored.
+          const recipient = parsed.Meta.RcptTo;
+          const account = findAccountForRecipient(recipient);
+          if (!account) {
+            verification.release();
+            console.error(`[quant-mail] mox inbound: unknown recipient ${recipient.trim().toLowerCase() || '(missing)'}`);
+            sendJson(res, 404, {
+              error: { code: 'UNKNOWN_RECIPIENT', message: 'No mailbox matches the recipient of this delivery' },
+            });
+            return;
+          }
+          const formatAddress = (entry: { Name?: string; Address: string }): string =>
+            entry.Name ? `${entry.Name} <${entry.Address}>` : entry.Address;
+          ingested = inbox.ingestEmail({
+            ownerId: account.ownerId,
+            accountId: account.accountId,
+            from: parsed.From[0] ? formatAddress(parsed.From[0]) : undefined,
+            to: parsed.To.map((entry) => entry.Address),
+            cc: parsed.CC.map((entry) => entry.Address),
+            replyTo: parsed.ReplyTo.map((entry) => entry.Address),
+            subject: parsed.Subject,
+            body: parsed.Text,
+            htmlBody: parsed.HTML || undefined,
+            messageId: parsed.MessageID || undefined,
+            inReplyTo: parsed.InReplyTo || undefined,
+            references: parsed.References,
+            date: parsed.Date,
+          });
         } catch (error) {
           verification.release();
           throw error;

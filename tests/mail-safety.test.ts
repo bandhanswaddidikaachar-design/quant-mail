@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createQuantMailServer,
   InMemoryMoxClient,
@@ -48,6 +48,18 @@ async function boot(extra: { sqliteStore?: SqliteMailStore; moxWebhookIpAllowlis
   const moxClient = new InMemoryMoxClient();
   const app = createQuantMailServer({ moxClient, moxWebhookSecret: SECRET, moxWebhookBearerToken: BEARER, ...extra });
   apps.push(app);
+  for (const account of [
+    { accountId: 'acc_relay', email: 'founder@quantmail.in' },
+    { accountId: 'acc_second', email: 'second@quantmail.in' },
+  ]) {
+    app.accountSync.connectAccount({
+      ownerId: 'usr_founder',
+      accountId: account.accountId,
+      provider: 'QUANT_MOX',
+      email: account.email,
+      credentials: { moxApiKey: 'qm_mox_test' },
+    });
+  }
   const { url } = await app.listen(0, '127.0.0.1');
   return { app, url, moxClient };
 }
@@ -55,6 +67,94 @@ async function boot(extra: { sqliteStore?: SqliteMailStore; moxWebhookIpAllowlis
 const json = { 'content-type': 'application/json' };
 const bearer = { ...json, authorization: `Bearer ${BEARER}` };
 const errorOf = async (res: Response) => ((await res.json()) as { error: { code: string; reason?: string } }).error;
+
+/** A real `webhook.Incoming` body; `ownerId`/`accountId` are intentionally not part of it. */
+const moxIncoming = (overrides: Record<string, unknown> = {}, metaOverrides: Record<string, unknown> = {}): string =>
+  JSON.stringify({
+    Version: 0,
+    From: [{ Name: 'Sender', Address: 'sender@example.org' }],
+    To: [{ Name: 'Founder', Address: 'founder@quantmail.in' }],
+    CC: [],
+    Subject: 'Mox inbound',
+    MessageID: '<mox-inbound@example.org>',
+    Text: 'hello',
+    HTML: '',
+    Structure: { ContentType: 'text/plain', Parts: [] },
+    Meta: {
+      MsgID: 1,
+      MailFrom: 'sender@example.org',
+      MailFromValidated: true,
+      MsgFromValidated: true,
+      RcptTo: 'founder@quantmail.in',
+      DKIMVerifiedDomains: [],
+      RemoteIP: '192.0.2.1',
+      MailboxName: 'INBOX',
+      Automated: false,
+      ...metaOverrides,
+    },
+    ...overrides,
+  });
+
+describe('Mox inbound recipient mapping', () => {
+  it('accepts a realistic Incoming payload and stores it in the recipient owner\'s INBOX', async () => {
+    const { app, url } = await boot();
+    const res = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: moxIncoming() });
+    expect(res.status).toBe(201);
+    const messages = app.inbox.listThreads({ ownerId: 'usr_founder', folder: 'INBOX' }).flatMap((thread) => thread.messages);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      ownerId: 'usr_founder',
+      accountId: 'acc_relay',
+      folder: 'INBOX',
+      messageId: '<mox-inbound@example.org>',
+      subject: 'Mox inbound',
+      body: 'hello',
+      from: { name: 'Sender', address: 'sender@example.org' },
+    });
+  });
+
+  it('ignores body owner/account fields and delivers only to the RcptTo owner', async () => {
+    const { app, url } = await boot();
+    app.accountSync.connectAccount({
+      ownerId: 'usr_b',
+      accountId: 'acc_b',
+      provider: 'QUANT_MOX',
+      email: 'b@quantmail.in',
+      credentials: { moxApiKey: 'qm_mox_test_b' },
+    });
+    const body = moxIncoming({
+      ownerId: 'usr_b',
+      accountId: 'acc_b',
+      MessageID: '<owner-spoof@example.org>',
+    });
+    const res = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body });
+    expect(res.status).toBe(201);
+    const founderMessages = app.inbox.listThreads({ ownerId: 'usr_founder' }).flatMap((thread) => thread.messages);
+    expect(founderMessages).toHaveLength(1);
+    expect(founderMessages[0]).toMatchObject({ ownerId: 'usr_founder', accountId: 'acc_relay', folder: 'INBOX' });
+    expect(app.inbox.listThreads({ ownerId: 'usr_b' })).toHaveLength(0);
+  });
+
+  it('rejects an unknown envelope recipient with 404 and logs no message body', async () => {
+    const { app, url } = await boot();
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const body = moxIncoming(
+        { Text: 'do not log this message body', MessageID: '<unknown-recipient@example.org>' },
+        { RcptTo: 'unknown@quantmail.in' },
+      );
+      const res = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body });
+      expect(res.status).toBe(404);
+      expect((await errorOf(res)).code).toBe('UNKNOWN_RECIPIENT');
+      const logged = consoleError.mock.calls.flat().join(' ');
+      expect(logged).toContain('unknown@quantmail.in');
+      expect(logged).not.toContain('do not log this message body');
+      expect(app.inbox.listThreads({})).toHaveLength(0);
+    } finally {
+      consoleError.mockRestore();
+    }
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Fix 1: Idempotency-Key on send
@@ -553,21 +653,12 @@ describe('Mox bearer webhook replay protection', () => {
 
   it('answers an inbound re-delivery of the same Message-ID, sender and content 200', async () => {
     const { app, url } = await boot();
-    const inbound = (subject: string, extra: Record<string, string> = {}) =>
-      JSON.stringify({
-        ownerId: 'usr_founder',
-        accountId: 'acc_relay',
-        from: 'Sender <sender@example.org>',
-        to: ['founder@quantmail.in'],
-        subject,
-        body: 'hello',
-        messageId: '<inbound-replay@example.org>',
-        ...extra,
-      });
+    const inbound = (subject: string, overrides: Record<string, unknown> = {}, metaOverrides: Record<string, unknown> = {}) =>
+      moxIncoming({ Subject: subject, Text: 'hello', MessageID: '<inbound-replay@example.org>', ...overrides }, metaOverrides);
     const first = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: inbound('one') });
     expect(first.status).toBe(201);
     // Same content with different JSON formatting and CRLF line endings is still the same delivery.
-    const reformatted = JSON.stringify({ ...JSON.parse(inbound('one')), body: 'hello\r\n' }, null, 2);
+    const reformatted = JSON.stringify({ ...JSON.parse(inbound('one')), Text: 'hello\r\n' }, null, 2);
     const replay = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: reformatted });
     expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual(replayedBody);
@@ -578,67 +669,49 @@ describe('Mox bearer webhook replay protection', () => {
     const otherAccount = await fetch(`${url}/v1/webhooks/mox`, {
       method: 'POST',
       headers: bearer,
-      body: inbound('one', { accountId: 'acc_second' }),
+      body: inbound('one', { To: [{ Name: 'Second', Address: 'second@quantmail.in' }] }, { RcptTo: 'second@quantmail.in' }),
     });
     expect(otherAccount.status).toBe(201);
     const otherSender = await fetch(`${url}/v1/webhooks/mox`, {
       method: 'POST',
       headers: bearer,
-      body: inbound('one', { from: 'Mallory <mallory@evil.example>' }),
+      body: inbound('one', { From: [{ Name: 'Mallory', Address: 'mallory@evil.example' }] }),
     });
     expect(otherSender.status).toBe(201);
     expect(app.inbox.listThreads({ ownerId: 'usr_founder' }).flatMap((t) => t.messages ?? [])).toHaveLength(4);
   });
 
-  it('keys raw RFC 5322 inbound deliveries by the parsed Message-ID, sender and content', async () => {
+  it('keys Mox inbound deliveries by the parsed Message-ID, sender and content', async () => {
     const { url } = await boot();
-    const raw = (from: string, subject: string) =>
-      JSON.stringify({
-        ownerId: 'usr_founder',
-        accountId: 'acc_relay',
-        rawEmail: [`From: ${from}`, 'To: founder@quantmail.in', `Subject: ${subject}`, 'Message-ID: <raw-replay@example.org>', '', 'x'].join(
-          '\r\n',
-        ),
+    const incoming = (from: string, subject: string) =>
+      moxIncoming({
+        From: [{ Address: from }],
+        Subject: subject,
+        MessageID: '<mox-replay@example.org>',
+        Text: 'x',
       });
     const post = (body: string) => fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body });
-    expect((await post(raw('a@example.org', 'one'))).status).toBe(201);
-    expect((await post(raw('a@example.org', 'one'))).status).toBe(200);
-    expect((await post(raw('a@example.org', 'two'))).status).toBe(201);
-    expect((await post(raw('b@example.org', 'one'))).status).toBe(201);
+    expect((await post(incoming('a@example.org', 'one'))).status).toBe(201);
+    expect((await post(incoming('a@example.org', 'one'))).status).toBe(200);
+    expect((await post(incoming('a@example.org', 'two'))).status).toBe(201);
+    expect((await post(incoming('b@example.org', 'one'))).status).toBe(201);
   });
 
-  it('dedupes a raw delivery against the same mail sent as JSON fields', async () => {
+  it('dedupes a Mox delivery when non-content metadata changes', async () => {
     const { url } = await boot();
-    const fields = JSON.stringify({
-      ownerId: 'usr_founder',
-      accountId: 'acc_relay',
-      from: 'a@example.org',
-      to: ['founder@quantmail.in'],
-      subject: 'Same mail',
-      body: 'line one\nline two',
-      messageId: '<two-paths@example.org>',
-    });
-    const raw = JSON.stringify({
-      ownerId: 'usr_founder',
-      accountId: 'acc_relay',
-      rawEmail: ['From: a@example.org', 'To: founder@quantmail.in', 'Subject: Same mail', 'Message-ID: <two-paths@example.org>', '', 'line one', 'line two'].join(
-        '\r\n',
-      ),
-    });
-    expect((await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: fields })).status).toBe(201);
-    expect((await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: raw })).status).toBe(200);
+    const first = moxIncoming({ Subject: 'Same mail', Text: 'line one\nline two', MessageID: '<two-paths@example.org>' });
+    const retry = moxIncoming(
+      { Subject: 'Same mail', Text: 'line one\nline two', MessageID: '<two-paths@example.org>', HTML: '<p>changed</p>' },
+      { MsgID: 2, RemoteIP: '192.0.2.2' },
+    );
+    expect((await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: first })).status).toBe(201);
+    expect((await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: retry })).status).toBe(200);
   });
 
   it('releases the claim when processing fails so Mox can retry', async () => {
     const { url } = await boot();
-    // Valid bearer, but no "from": ingest fails with 400 and the delivery is not remembered.
-    const broken = JSON.stringify({
-      ownerId: 'usr_founder',
-      accountId: 'acc_relay',
-      to: ['founder@quantmail.in'],
-      subject: 'missing from',
-      messageId: '<retry-after-error@example.org>',
-    });
+    // Valid bearer, but no From address: ingest fails with 400 and the delivery is not remembered.
+    const broken = moxIncoming({ From: [], Subject: 'missing from', MessageID: '<retry-after-error@example.org>' });
     const first = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: broken });
     expect(first.status).toBe(400);
     const retry = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers: bearer, body: broken });
@@ -927,7 +1000,18 @@ describe('inbound Message-ID dedupe', () => {
     const { url } = await boot();
     // Different bytes (indented JSON) but the same Message-ID, sender and content.
     const body = (n: number) =>
-      JSON.stringify({ ...base, ownerId: 'usr_founder', messageId: '<hook-dup@example.org>' }, null, n === 1 ? undefined : 2);
+      JSON.stringify(
+        JSON.parse(
+          moxIncoming({
+            From: [{ Name: 'Alice', Address: 'alice@example.org' }],
+            Subject: base.subject,
+            Text: base.body,
+            MessageID: '<hook-dup@example.org>',
+          }),
+        ),
+        null,
+        n === 1 ? undefined : 2,
+      );
     // Signed requests are replay-checked per signature, not by the bearer cache, so a second
     // signed delivery with a new timestamp reaches ingest and hits the Message-ID dedupe.
     const signed = (payload: string, ts: number) => ({

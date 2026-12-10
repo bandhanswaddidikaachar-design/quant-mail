@@ -74,6 +74,13 @@ async function bootApp(withSecret = true) {
     moxWebhookBearerToken: withSecret ? BEARER : undefined,
   });
   apps.push(app);
+  app.accountSync.connectAccount({
+    ownerId: 'usr_founder',
+    accountId: 'acc_relay',
+    provider: 'QUANT_MOX',
+    email: 'founder@quantmail.in',
+    credentials: { moxApiKey: 'qm_mox_relay_test' },
+  });
   const { url } = await app.listen(0, '127.0.0.1');
   return { app, url };
 }
@@ -288,12 +295,25 @@ describe('webhook and ingest routes', () => {
   it('shares one replay cache across webhook routes', async () => {
     const { url } = await bootApp();
     const body = JSON.stringify({
-      ownerId: 'usr_founder',
-      accountId: 'acc_relay',
-      from: 'Sender <sender@example.org>',
-      to: ['founder@quantmail.in'],
-      subject: 'Shared replay cache',
-      body: 'hello',
+      Version: 0,
+      From: [{ Name: 'Sender', Address: 'sender@example.org' }],
+      To: [{ Address: 'founder@quantmail.in' }],
+      CC: [],
+      Subject: 'Shared replay cache',
+      MessageID: '<shared-replay@example.org>',
+      Text: 'hello',
+      HTML: '',
+      Structure: { ContentType: 'text/plain', Parts: [] },
+      Meta: {
+        MailFrom: 'sender@example.org',
+        MailFromValidated: true,
+        MsgFromValidated: true,
+        RcptTo: 'founder@quantmail.in',
+        DKIMVerifiedDomains: [],
+        RemoteIP: '192.0.2.1',
+        MailboxName: 'INBOX',
+        Automated: false,
+      },
     });
     const headers = signedHeaders(body);
     const first = await fetch(`${url}/v1/webhooks/mox`, { method: 'POST', headers, body });
@@ -307,12 +327,25 @@ describe('webhook and ingest routes', () => {
 // Mox does not sign webhooks; its webhook config only adds a static Authorization header.
 describe('Mox webhook Authorization header', () => {
   const inboundBody = JSON.stringify({
-    ownerId: 'usr_founder',
-    accountId: 'acc_relay',
-    from: 'Sender <sender@example.org>',
-    to: ['founder@quantmail.in'],
-    subject: 'Bearer webhook',
-    body: 'hello',
+    Version: 0,
+    From: [{ Name: 'Sender', Address: 'sender@example.org' }],
+    To: [{ Address: 'founder@quantmail.in' }],
+    CC: [],
+    Subject: 'Bearer webhook',
+    MessageID: '<bearer-webhook@example.org>',
+    Text: 'hello',
+    HTML: '',
+    Structure: { ContentType: 'text/plain', Parts: [] },
+    Meta: {
+      MailFrom: 'sender@example.org',
+      MailFromValidated: true,
+      MsgFromValidated: true,
+      RcptTo: 'founder@quantmail.in',
+      DKIMVerifiedDomains: [],
+      RemoteIP: '192.0.2.1',
+      MailboxName: 'INBOX',
+      Automated: false,
+    },
   });
   const bearer = (token: string) => ({ 'content-type': 'application/json', authorization: `Bearer ${token}` });
 
