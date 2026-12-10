@@ -136,11 +136,14 @@ export default function SuiteSearch({
     if (!searching) {
       seq.current += 1;
       setResult(null);
+      setActive(-1);
       setLoading(false);
       setError(null);
       return;
     }
     const id = ++seq.current;
+    setResult(null);
+    setActive(-1);
     setLoading(true);
     const timer = window.setTimeout(() => {
       suiteSearch(query, { scope: 'all', limit: SEARCH_GROUP_LIMIT, includeDeleted })

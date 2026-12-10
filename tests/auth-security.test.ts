@@ -1,6 +1,8 @@
 import { createHash, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { InMemoryMoxClient, createQuantMailServer, type QuantMailServerInstance } from '../src/index.js';
+import { isSessionRevokedInStore } from '../src/auth-security.js';
+import { AuthSecurityStore } from '../src/auth-security-store.js';
 import { toBase64url } from '../src/webauthn.js';
 
 const AUTH_SECRET = 'test-auth-secret-1234567890123456';
@@ -30,9 +32,11 @@ interface ForgotBody {
 }
 
 const servers: QuantMailServerInstance[] = [];
+const securityStores: AuthSecurityStore[] = [];
 
 afterEach(async () => {
   while (servers.length > 0) await servers.pop()?.close();
+  while (securityStores.length > 0) securityStores.pop()?.close();
 });
 
 async function start(): Promise<Harness> {
@@ -78,6 +82,21 @@ function resetCodeFrom(mox: InMemoryMoxClient): string {
 
 /** The reset email is sent without awaiting, so give the microtask a turn. */
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
+
+function createSecurityStore(): AuthSecurityStore {
+  const store = new AuthSecurityStore();
+  securityStores.push(store);
+  return store;
+}
+
+/** Encodes claims for the revocation helper, whose input has already passed signature verification. */
+function tokenWithClaims(claims: { ownerId?: string; jti?: string; iat?: number; exp?: number }): string {
+  return `${Buffer.from(JSON.stringify(claims)).toString('base64url')}.test-signature`;
+}
+
+function registerSession(store: AuthSecurityStore, id: string, ownerId: string, createdAt: number): void {
+  store.recordSession({ id, ownerId, createdAt, expiresAt: createdAt + 3600, userAgent: null, clientLabel: null });
+}
 
 // ---------------------------------------------------------------------------
 // Fake ES256 platform authenticator
@@ -426,6 +445,82 @@ describe('sessions', () => {
       sessions: unknown[];
     };
     expect(list.sessions).toHaveLength(1);
+  });
+});
+
+describe('session revocation cutoffs', () => {
+  const t = 1_800_000_000;
+  const ownerId = 'user-1';
+
+  it('rejects unregistered legacy tokens at and before the cutoff', () => {
+    const store = createSecurityStore();
+    store.setSessionsValidAfter(ownerId, t);
+
+    const rejected = [
+      tokenWithClaims({ ownerId, jti: 'legacy-same-second', iat: t }),
+      tokenWithClaims({ ownerId, jti: 'legacy-older', iat: t - 1 }),
+      tokenWithClaims({ ownerId, jti: 'legacy-no-iat' }),
+      tokenWithClaims({ ownerId, iat: t }),
+      tokenWithClaims({ ownerId, iat: t - 1 }),
+    ];
+    for (const token of rejected) expect(isSessionRevokedInStore(store, token, t)).toBe(true);
+    expect(store.getSession('legacy-same-second')).toBeUndefined();
+  });
+
+  it('keeps a freshly registered reset or login session alive at the same-second cutoff', () => {
+    const store = createSecurityStore();
+    store.setSessionsValidAfter(ownerId, t);
+    store.revokeAllSessions(ownerId, t);
+    registerSession(store, 'fresh-reset-session', ownerId, t);
+    const fresh = tokenWithClaims({ ownerId, jti: 'fresh-reset-session', iat: t, exp: t + 3600 });
+
+    expect(isSessionRevokedInStore(store, fresh, t)).toBe(false);
+  });
+
+  it('revokes auto-registered legacy rows on sign-out-everywhere, including in the same second', () => {
+    const store = createSecurityStore();
+    const earlier = tokenWithClaims({ ownerId, jti: 'legacy-earlier', iat: t - 1 });
+    const sameSecond = tokenWithClaims({ ownerId, jti: 'legacy-registered-same-second', iat: t });
+
+    // The auth gate registers an otherwise live legacy token before the route handler runs.
+    expect(isSessionRevokedInStore(store, earlier, t - 1)).toBe(false);
+    expect(isSessionRevokedInStore(store, sameSecond, t)).toBe(false);
+    store.setSessionsValidAfter(ownerId, t);
+    store.revokeAllSessions(ownerId, t);
+
+    expect(isSessionRevokedInStore(store, earlier, t)).toBe(true);
+    expect(isSessionRevokedInStore(store, sameSecond, t)).toBe(true);
+  });
+
+  it('revoke-others keeps the current row but rejects registered and unregistered same-second peers', () => {
+    const store = createSecurityStore();
+    const current = tokenWithClaims({ ownerId, jti: 'current', iat: t });
+    const registeredPeer = tokenWithClaims({ ownerId, jti: 'registered-peer', iat: t });
+    const unregisteredPeer = tokenWithClaims({ ownerId, jti: 'unregistered-peer', iat: t });
+
+    // These checks model the server auth gate, which runs before revoke-others.
+    expect(isSessionRevokedInStore(store, current, t)).toBe(false);
+    expect(isSessionRevokedInStore(store, registeredPeer, t)).toBe(false);
+    store.setSessionsValidAfter(ownerId, t);
+    store.revokeOtherSessions(ownerId, 'current', t);
+
+    expect(isSessionRevokedInStore(store, current, t)).toBe(false);
+    expect(isSessionRevokedInStore(store, registeredPeer, t)).toBe(true);
+    expect(isSessionRevokedInStore(store, unregisteredPeer, t)).toBe(true);
+  });
+
+  it('registers newer unregistered tokens and still admits legacy tokens before any cutoff', () => {
+    const store = createSecurityStore();
+    store.setSessionsValidAfter(ownerId, t);
+    const newer = tokenWithClaims({ ownerId, jti: 'newer-legacy', iat: t + 1 });
+    const noJti = tokenWithClaims({ ownerId, iat: t + 1 });
+    const beforeCutoffs = tokenWithClaims({ ownerId: 'user-2', jti: 'no-cutoff-no-iat' });
+
+    expect(isSessionRevokedInStore(store, newer, t)).toBe(false);
+    expect(store.getSession('newer-legacy')).toBeDefined();
+    expect(isSessionRevokedInStore(store, noJti, t)).toBe(false);
+    expect(isSessionRevokedInStore(store, beforeCutoffs, t)).toBe(false);
+    expect(store.getSession('no-cutoff-no-iat')).toBeDefined();
   });
 });
 

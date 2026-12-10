@@ -81,22 +81,19 @@ export async function revokeOtherSessions(): Promise<number> {
 
 /**
  * POST /v1/auth/sign-out-everywhere. Every token (including this one) stops working, so the
- * local session is cleared exactly like logout. Returns the server outcome; the local session
- * is cleared either way so the app never keeps a token the server may have revoked.
+ * local session is cleared exactly like logout. The server revoke is best-effort: the local
+ * session is cleared regardless, so the app never keeps a token the server may have revoked
+ * and never shows a dead-end error after the user is already signed out locally.
  */
-export async function signOutEverywhere(): Promise<{ ok: boolean; error?: string }> {
-  let ok = true;
-  let error: string | undefined;
+export async function signOutEverywhere(): Promise<void> {
   try {
     await apiClient.call<unknown>('/v1/auth/sign-out-everywhere', { method: 'POST' });
-  } catch (err) {
-    ok = false;
-    error = err instanceof Error ? err.message : String(err);
+  } catch {
+    // Best-effort: the local session is cleared below either way.
   }
   await storage.removeItem(PREFS_CACHE_KEY);
   // Clears token, owner, profile and accounts; auth listeners return to sign-in.
   await apiClient.clearSession();
-  return { ok, error };
 }
 
 // ============================================================================

@@ -89,6 +89,7 @@ import RulesPage from './settings/RulesPage';
 import SharedCalendarsPage from './settings/SharedCalendarsPage';
 import CalendarEventsPage from './settings/CalendarEventsPage';
 import SearchSettingsPage, { SEARCH_DEFAULTS } from './settings/SearchSettingsPage';
+import { useDialogFocus } from '@/lib/use-dialog-focus';
 
 /* ------------------------------------------------------------------ */
 /* Navigation model                                                    */
@@ -782,16 +783,20 @@ export default function SettingsModal({
     [onClose],
   );
 
+  const handleEscape = useCallback(() => {
+    if (query) setQuery('');
+    else if (editingId) setEditingId(null);
+    else if (confirmDeleteId) setConfirmDeleteId(null);
+    else onClose();
+    }, [confirmDeleteId, editingId, onClose, query]);
+
   const onKeyDown = useCallback(
     (event: KeyboardEvent<HTMLDivElement>) => {
       if (event.key !== 'Escape') return;
       event.stopPropagation();
-      if (query) setQuery('');
-      else if (editingId) setEditingId(null);
-      else if (confirmDeleteId) setConfirmDeleteId(null);
-      else onClose();
+      handleEscape();
     },
-    [confirmDeleteId, editingId, onClose, query],
+    [handleEscape],
   );
 
   // Switching panes on a narrow screen hides the control that had focus; keep focus inside
@@ -802,6 +807,30 @@ export default function SettingsModal({
       dialogRef.current?.focus();
     }
   }, [mobilePane, page]);
+
+  // Focus into the settings dialog on open, trap Tab, and close on Escape.
+  useDialogFocus(dialogRef, handleEscape, '.qs-search input', isOpen);
+
+  // A confirm dialog can return focus to a button that no longer exists (e.g. a revoked device
+  // row), leaving focus on <body>, outside this dialog's key handler. Catch keys that land outside
+  // the overlay: Escape runs the normal close cascade, and any key pulls focus back into the dialog.
+  const onKeyDownRef = useRef(onKeyDown);
+  onKeyDownRef.current = onKeyDown;
+  useEffect(() => {
+    if (!isOpen) return;
+    const onWindowKey = (event: globalThis.KeyboardEvent) => {
+      const target = event.target as Element | null;
+      if (target && typeof target.closest === 'function' && target.closest('.qs-overlay')) return;
+      // Another modal (such as a confirm dialog or rule dialog) is on top and owns the keyboard.
+      if (document.querySelector('[role="alertdialog"], .qr-dialog')) return;
+      dialogRef.current?.focus();
+      if (event.key === 'Escape') {
+        onKeyDownRef.current(event as unknown as KeyboardEvent<HTMLDivElement>);
+      }
+    };
+    window.addEventListener('keydown', onWindowKey);
+    return () => window.removeEventListener('keydown', onWindowKey);
+  }, [isOpen]);
 
   const calendarTimeZone = prefs?.calendar?.timeZone;
   const zones = useMemo(() => timeZoneList(calendarTimeZone), [calendarTimeZone]);
@@ -1740,7 +1769,7 @@ export default function SettingsModal({
       <SearchSettingsPage
         search={{ ...SEARCH_DEFAULTS, ...((loaded.search as Partial<SearchPrefs> | undefined) ?? {}) }}
         saving={savingPref}
-        onSave={(next) => void savePref({ search: next })}
+        onSave={(next) => savePref({ search: next })}
         showToast={showToast}
       />
     ));
@@ -1843,6 +1872,9 @@ export default function SettingsModal({
               }}
             />
           </label>
+          <p className="qs-sr-only" role="status">
+            {query.trim() ? `${matches.length} settings found` : ''}
+          </p>
           {query.trim() ? (
             matches.length === 0 ? (
               <div className="qs-nav-empty">No settings match “{query.trim()}”.</div>

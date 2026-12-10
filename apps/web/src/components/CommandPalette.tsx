@@ -21,6 +21,7 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react';
+import { useDialogFocus } from '@/lib/use-dialog-focus';
 
 export interface CommandPaletteProps {
   isOpen: boolean;
@@ -67,9 +68,10 @@ export default function CommandPalette({
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const paletteRef = useRef<HTMLDivElement>(null);
+  const listId = 'palette-listbox';
 
   const commands = useMemo<CommandItem[]>(
     () => [
@@ -310,15 +312,15 @@ export default function CommandPalette({
     );
   }, [commands, query]);
 
+  useDialogFocus(paletteRef, onClose, 'input', isOpen);
+
   useEffect(() => {
     if (!isOpen) return;
     setQuery('');
     setSelectedIndex(0);
-    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0);
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     return () => {
-      window.clearTimeout(focusTimer);
       document.body.style.overflow = previousOverflow;
     };
   }, [isOpen]);
@@ -369,9 +371,6 @@ export default function CommandPalette({
       } else if (event.key === 'Enter') {
         event.preventDefault();
         executeSelected();
-      } else if (event.key === 'Escape') {
-        event.preventDefault();
-        onClose();
       }
     };
     window.addEventListener('keydown', onWindowKeyDown);
@@ -389,6 +388,8 @@ export default function CommandPalette({
 
   if (!isOpen) return null;
 
+  const activeId = filteredCommands[selectedIndex] ? `palette-opt-${filteredCommands[selectedIndex].id}` : null;
+
   return (
     <div
       className="palette-overlay"
@@ -397,6 +398,7 @@ export default function CommandPalette({
       style={{ background: 'var(--overlay)' }}
     >
       <div
+        ref={paletteRef}
         className="palette"
         role="dialog"
         aria-modal="true"
@@ -413,12 +415,16 @@ export default function CommandPalette({
         >
           <Search size={15} aria-hidden style={{ color: 'var(--muted)' }} />
           <input
-            ref={inputRef}
             className="palette-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search actions, folders, labels, or views..."
             aria-label="Search commands"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={filteredCommands.length > 0}
+            aria-controls={listId}
+            aria-activedescendant={activeId ?? undefined}
             style={{ color: 'var(--text)' }}
             autoFocus
           />
@@ -427,10 +433,17 @@ export default function CommandPalette({
           </span>
         </div>
 
-        <div ref={listRef} className="palette-list" role="listbox" style={{ background: 'var(--card)' }}>
+        <div
+          ref={listRef}
+          className="palette-list"
+          id={listId}
+          role="listbox"
+          aria-label="Commands"
+          style={{ background: 'var(--card)' }}
+        >
           {filteredCommands.length === 0 ? (
-            <div className="palette-empty" style={{ color: 'var(--muted)' }}>
-              No command matches &quot;{query}&quot;.
+            <div className="palette-empty" role="status" style={{ color: 'var(--muted)' }}>
+              No command matches "{query}".
             </div>
           ) : (
             filteredCommands.map((command, index) => {
@@ -459,8 +472,10 @@ export default function CommandPalette({
                       itemRefs.current[index] = el;
                     }}
                     type="button"
+                    id={`palette-opt-${command.id}`}
                     role="option"
                     aria-selected={isSelected}
+                    tabIndex={-1}
                     className="palette-item"
                     onMouseEnter={() => setSelectedIndex(index)}
                     onClick={() => command.run()}

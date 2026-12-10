@@ -104,7 +104,15 @@ export default function SecuritySettings() {
     }
   };
 
-  const removeOtherSessions = async () => {
+  const removeOtherSessions = () =>
+    setPending({
+      title: 'Sign out of all other devices?',
+      message: 'You will stay signed in on this device. All other sessions will be signed out.',
+      confirmLabel: 'Sign out others',
+      run: performRemoveOtherSessions,
+    });
+
+  const performRemoveOtherSessions = async () => {
     setBusy('sessions:others');
     setStatus(null);
     setSessionActionError(null);
@@ -257,7 +265,7 @@ export default function SecuritySettings() {
               type="button"
               className="qs-btn"
               disabled={busy !== null || otherSessionCount === 0}
-              onClick={() => void removeOtherSessions()}
+              onClick={removeOtherSessions}
             >
               Sign out of all other devices
             </button>

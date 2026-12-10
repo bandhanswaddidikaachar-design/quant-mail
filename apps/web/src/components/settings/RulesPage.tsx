@@ -23,6 +23,7 @@ import {
   type RuleInput,
 } from '@/lib/api-rules';
 import { LoadError, Loading, Switch } from './parts';
+import { useDialogFocus } from '@/lib/use-dialog-focus';
 
 /* ------------------------------------------------------------------ */
 /* Small controls                                                      */
@@ -248,10 +249,7 @@ function RuleDialog({
   const [showExceptions, setShowExceptions] = useState(hasConditions(initial.exceptions));
   const ref = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
-    const first = ref.current?.querySelector<HTMLInputElement>('input[name="rule-name"]');
-    first?.focus();
-  }, []);
+  useDialogFocus(ref, onCancel, 'input[name="rule-name"]');
 
   const setActions = (patch: Partial<RuleActions>) => setDraft((d) => ({ ...d, actions: { ...d.actions, ...patch } }));
   const actions = draft.actions;
@@ -273,30 +271,6 @@ function RuleDialog({
     onSave(next);
   };
 
-  const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape') {
-      event.stopPropagation();
-      onCancel();
-      return;
-    }
-    // Keep Tab inside the dialog.
-    if (event.key === 'Tab' && ref.current) {
-      const nodes = Array.from(
-        ref.current.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled)'),
-      );
-      const first = nodes[0];
-      const last = nodes[nodes.length - 1];
-      if (!first || !last) return;
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    }
-  };
-
   return (
     <div className="qr-dialog-overlay" onMouseDown={(event) => event.target === event.currentTarget && onCancel()}>
       <div
@@ -305,7 +279,6 @@ function RuleDialog({
         aria-modal="true"
         aria-labelledby="qr-dialog-title"
         ref={ref}
-        onKeyDown={onKeyDown}
       >
         <form
           className="qr-dialog-form"
