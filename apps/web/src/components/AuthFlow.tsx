@@ -709,6 +709,20 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         <button type="button" className="auth-footer-link" onClick={() => setHelpOpen(true)}>
           Help and feedback
         </button>
+        <nav className="auth-ecosystem-nav" aria-label="Quant ecosystem">
+          <a href="https://ai.quantrinity.in" className="auth-footer-link">
+            Quanty AI
+          </a>
+          <a href="https://git.quantrinity.in" className="auth-footer-link">
+            QuantGit
+          </a>
+          <a href="https://quantzing.quantrinity.in" className="auth-footer-link">
+            QuantZing
+          </a>
+          <a href="https://cooks.quantrinity.in" className="auth-footer-link">
+            QuantCooks
+          </a>
+        </nav>
       </footer>
     </div>
   );
