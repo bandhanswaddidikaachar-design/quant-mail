@@ -3258,6 +3258,110 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // POST /v1/auth/quantid/session — S1-04 native PKCE authorization-code -> QuantMail session exchange.
+      if (method === 'POST' && pathname === '/v1/auth/quantid/session') {
+        if (!authSecurity.guardQuantIdSession(req, res)) return;
+
+        const quantIdLoad = getQuantIdHandler();
+        if (!quantIdLoad) {
+          sendJson(res, 503, {
+            error: {
+              code: 'QUANT_ID_UNAVAILABLE',
+              message: 'Quant ID sign-in is not enabled on this server',
+            },
+          });
+          return;
+        }
+
+        const rawBuf = await readRawBody(req);
+        const body = parseOwnedBody<{
+          code?: unknown;
+          codeVerifier?: unknown;
+          redirectUri?: unknown;
+          nonce?: unknown;
+        }>(rawBuf);
+
+        const code = typeof body.code === 'string' ? body.code.trim() : '';
+        const codeVerifier = typeof body.codeVerifier === 'string' ? body.codeVerifier.trim() : '';
+        const redirectUri = typeof body.redirectUri === 'string' ? body.redirectUri.trim() : '';
+        const nonce = typeof body.nonce === 'string' ? body.nonce.trim() : '';
+
+        if (
+          !code ||
+          code.length > 512 ||
+          !/^[A-Za-z0-9._~-]{43,128}$/.test(codeVerifier) ||
+          !redirectUri ||
+          redirectUri.length > 512 ||
+          !nonce ||
+          nonce.length > 128
+        ) {
+          authSecurity.recordQuantIdSessionFailure(req);
+          sendJson(res, 400, {
+            error: {
+              code: 'INVALID_REQUEST',
+              message: 'Valid code, codeVerifier, redirectUri, and nonce are required',
+            },
+          });
+          return;
+        }
+
+        let quantIdHandler: QuantIdHandler;
+        try {
+          quantIdHandler = await quantIdLoad;
+        } catch (error) {
+          console.error('[quant-id] failed to start for mobile session exchange', error);
+          sendJson(res, 503, {
+            error: {
+              code: 'QUANT_ID_UNAVAILABLE',
+              message: 'Quant ID is unavailable',
+            },
+          });
+          return;
+        }
+
+        const exchange = await quantIdHandler.exchangeAuthorizationCode({
+          req,
+          clientId: 'quantmail-mobile',
+          code,
+          codeVerifier,
+          redirectUri,
+          nonce,
+        });
+
+        if (!exchange.ok) {
+          authSecurity.recordQuantIdSessionFailure(req);
+          sendJson(res, exchange.status, {
+            error: {
+              code: exchange.code,
+              message: exchange.message,
+            },
+          });
+          return;
+        }
+
+        const user: SqliteUserRecord | null = getUserById(exchange.sub);
+        if (!user) {
+          authSecurity.recordQuantIdSessionFailure(req);
+          sendJson(res, 401, {
+            error: {
+              code: 'INVALID_GRANT',
+              message: 'Account not found for authorization grant',
+            },
+          });
+          return;
+        }
+
+        const accounts = accountSync.listAccounts(user.id);
+        const sessionToken = createSessionToken(user, jwtSecret);
+        authSecurity.recordSession(sessionToken, req);
+        sendJson(res, 200, {
+          token: sessionToken,
+          user: sanitizeUser(user),
+          accounts,
+        });
+        return;
+      }
+
       // POST /v1/auth/password {currentPassword, newPassword}: change the signed-in user's password -> 204.
       if (method === 'POST' && pathname === '/v1/auth/password') {
         if (!authenticatedOwnerId || authenticatedApiKey) {

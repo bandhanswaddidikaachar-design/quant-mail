@@ -9,6 +9,7 @@ const PASSWORD = 'Correct-Horse-Battery-Staple-2026';
 const KEY_SECRET = 'test-only-quant-id-key-secret-not-real-0001';
 
 const NATIVE_SCHEME = 'quantzing://auth/quantid/callback';
+const QUANTMAIL_MOBILE_SCHEME = 'quantmail://auth/callback';
 const LOOPBACK_REGISTERED = 'http://127.0.0.1:33445/cb';
 const LOOPBACK_REQUESTED = 'http://127.0.0.1:52111/cb';
 
@@ -256,5 +257,131 @@ describe('Quant ID login throttle limits', () => {
     // Once the windows expire the map is pruned and the new key can be tracked.
     t += 60_001;
     expect(limiter.hit('c')).toBe(0);
+  });
+});
+
+describe('QuantMail Mobile PKCE session exchange (POST /v1/auth/quantid/session)', () => {
+  it('exchanges a valid PKCE S256 authorization code + nonce for a working QuantMail session', async () => {
+    const base = await startServer({
+      requireAuth: true,
+      quantId: nativeClient('quantmail-mobile', [QUANTMAIL_MOBILE_SCHEME]),
+    });
+    const userId = await signup(base, 'mobilepkce');
+    const { verifier, challenge } = pkcePair();
+    const nonce = randomBytes(24).toString('base64url');
+
+    const callback = await authorize(
+      base,
+      {
+        ...authParams('quantmail-mobile', QUANTMAIL_MOBILE_SCHEME, challenge),
+        scope: 'openid email profile',
+        nonce,
+      },
+      'mobilepkce',
+      QUANTMAIL_MOBILE_SCHEME,
+    );
+    const code = callback.searchParams.get('code');
+    expect(code).toBeTruthy();
+
+    const exchangeRes = await postJson(base, '/v1/auth/quantid/session', {
+      code,
+      codeVerifier: verifier,
+      redirectUri: QUANTMAIL_MOBILE_SCHEME,
+      nonce,
+    });
+    expect(exchangeRes.status).toBe(200);
+    const payload = (await exchangeRes.json()) as {
+      token: string;
+      user: { id: string; handle: string };
+      accounts: unknown[];
+    };
+    expect(payload.token).toBeTruthy();
+    expect(payload.user.id).toBe(userId);
+    expect(payload.user.handle).toBe('mobilepkce');
+    expect(Array.isArray(payload.accounts)).toBe(true);
+
+    // Returned session token works for authenticated routes and is registered in the session list.
+    const meRes = await fetch(`${base}/v1/auth/me`, {
+      headers: { authorization: `Bearer ${payload.token}` },
+    });
+    expect(meRes.status).toBe(200);
+    const me = (await meRes.json()) as { user: { id: string } };
+    expect(me.user.id).toBe(userId);
+
+    // Replaying the consumed authorization code is rejected.
+    const replayRes = await postJson(base, '/v1/auth/quantid/session', {
+      code,
+      codeVerifier: verifier,
+      redirectUri: QUANTMAIL_MOBILE_SCHEME,
+      nonce,
+    });
+    expect(replayRes.status).toBe(401);
+    const replayErr = (await replayRes.json()) as { error: { code: string } };
+    expect(replayErr.error.code).toBe('INVALID_GRANT');
+  }, 30_000);
+
+  it('rejects a mismatched PKCE codeVerifier or nonce', async () => {
+    const base = await startServer({
+      requireAuth: true,
+      quantId: nativeClient('quantmail-mobile', [QUANTMAIL_MOBILE_SCHEME]),
+    });
+    await signup(base, 'mobilebad');
+
+    // Wrong verifier
+    const pkce1 = pkcePair();
+    const nonce1 = randomBytes(24).toString('base64url');
+    const cb1 = await authorize(
+      base,
+      { ...authParams('quantmail-mobile', QUANTMAIL_MOBILE_SCHEME, pkce1.challenge), nonce: nonce1 },
+      'mobilebad',
+      QUANTMAIL_MOBILE_SCHEME,
+    );
+    const wrongVerifierRes = await postJson(base, '/v1/auth/quantid/session', {
+      code: cb1.searchParams.get('code'),
+      codeVerifier: pkcePair().verifier,
+      redirectUri: QUANTMAIL_MOBILE_SCHEME,
+      nonce: nonce1,
+    });
+    expect(wrongVerifierRes.status).toBe(401);
+
+    // Wrong nonce
+    const pkce2 = pkcePair();
+    const nonce2 = randomBytes(24).toString('base64url');
+    const cb2 = await authorize(
+      base,
+      { ...authParams('quantmail-mobile', QUANTMAIL_MOBILE_SCHEME, pkce2.challenge), nonce: nonce2 },
+      'mobilebad',
+      QUANTMAIL_MOBILE_SCHEME,
+    );
+    const wrongNonceRes = await postJson(base, '/v1/auth/quantid/session', {
+      code: cb2.searchParams.get('code'),
+      codeVerifier: pkce2.verifier,
+      redirectUri: QUANTMAIL_MOBILE_SCHEME,
+      nonce: randomBytes(24).toString('base64url'),
+    });
+    expect(wrongNonceRes.status).toBe(401);
+  }, 30_000);
+
+  it('returns 400 on malformed body and 503 when Quant ID is disabled', async () => {
+    const baseEnabled = await startServer({
+      requireAuth: true,
+      quantId: nativeClient('quantmail-mobile', [QUANTMAIL_MOBILE_SCHEME]),
+    });
+    const badRes = await postJson(baseEnabled, '/v1/auth/quantid/session', {
+      code: 'abc',
+      codeVerifier: 'too-short',
+      redirectUri: QUANTMAIL_MOBILE_SCHEME,
+      nonce: 'n1',
+    });
+    expect(badRes.status).toBe(400);
+
+    const baseDisabled = await startServer({ requireAuth: true });
+    const offRes = await postJson(baseDisabled, '/v1/auth/quantid/session', {
+      code: 'abc',
+      codeVerifier: pkcePair().verifier,
+      redirectUri: QUANTMAIL_MOBILE_SCHEME,
+      nonce: 'n1',
+    });
+    expect(offRes.status).toBe(503);
   });
 });

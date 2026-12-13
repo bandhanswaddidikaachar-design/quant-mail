@@ -35,6 +35,7 @@ const MAX_PASSWORD_LENGTH = 1024;
 const LIMITS = {
   loginIdentifier: [10, 15 * 60],
   loginClient: [50, 15 * 60],
+  quantIdSessionClient: [50, 15 * 60],
   /** Reset emails per account from one client. */
   forgotIdentifierClient: [3, 60 * 60],
   /** Reset emails per account from all clients: caps mail flooding without letting one client lock the owner out. */
@@ -113,6 +114,9 @@ export interface AuthSecurity {
   guardLogin(identifier: string, req: IncomingMessage, res: ServerResponse): boolean;
   recordLoginFailure(identifier: string, req: IncomingMessage): void;
   recordLoginSuccess(identifier: string): void;
+  /** Sends 429 and returns false when the client IP has too many failed QuantID session exchanges. */
+  guardQuantIdSession(req: IncomingMessage, res: ServerResponse): boolean;
+  recordQuantIdSessionFailure(req: IncomingMessage): void;
   /** Handles the security routes; returns false for any other path. */
   handle(request: AuthSecurityRequest): Promise<boolean>;
 }
@@ -820,6 +824,15 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     },
     recordLoginSuccess(identifier) {
       store.clearCounter(`login:i:${identifierKey(identifier)}`);
+    },
+    guardQuantIdSession(req, res) {
+      const retry = blockedFor(`quantid:c:${clientKey(req)}`, LIMITS.quantIdSessionClient[0]);
+      if (retry === null) return true;
+      sendLimited(res, 'TOO_MANY_ATTEMPTS', retry);
+      return false;
+    },
+    recordQuantIdSessionFailure(req) {
+      hit(`quantid:c:${clientKey(req)}`, LIMITS.quantIdSessionClient);
     },
     handle,
   };

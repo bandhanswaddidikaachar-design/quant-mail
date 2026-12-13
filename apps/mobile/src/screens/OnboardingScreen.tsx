@@ -27,6 +27,7 @@ import { ApiError, apiClient, AuthSessionResponse } from '../lib/api-client';
 import { errorText } from '../lib/api-settings';
 import { forgotPassword, rateLimitText, resetPassword } from '../lib/api-security';
 import { isValidEmail } from '../lib/mail-utils';
+import { signInWithQuantId } from '../lib/quantid-auth';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 
@@ -90,6 +91,8 @@ function serverMessage(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.code === 'INVALID_VERIFICATION_CODE') return 'That code is incorrect or has expired.';
     if (err.code === 'INVALID_EMAIL') return 'Enter a valid email address.';
+    if (err.code === 'QUANT_ID_UNAVAILABLE') return 'Quant ID sign-in is not available on this server. Sign in with password instead.';
+    if (err.code === 'INVALID_GRANT') return 'Quant ID sign-in expired or could not be verified. Please try again.';
     if (err.status >= 500) return 'QuantMail had a problem. Try again in a moment.';
   }
   return errorText(err, 'Something went wrong. Try again.');
@@ -196,6 +199,11 @@ export function OnboardingScreen(): React.ReactNode {
         }
         throw err;
       }
+    });
+
+  const submitQuantIdSignIn = () =>
+    run(async () => {
+      await signInWithQuantId();
     });
 
   // --------------------------------------------------------------------------
@@ -403,9 +411,11 @@ export function OnboardingScreen(): React.ReactNode {
               Welcome to QuantMail
             </Text>
             <Text style={styles.helper}>Private, fast email with your own @{QUANT_DOMAIN} address.</Text>
+            <ErrorLine message={error} />
             <View style={styles.stack}>
-              <Primary label="Create account" onPress={() => go('su-handle')} />
-              <Secondary label="Sign in" onPress={() => go('signin-id')} />
+              <Primary label="Continue with Quant ID" busy={busy} onPress={() => void submitQuantIdSignIn()} />
+              <Secondary label="Sign in with password" disabled={busy} onPress={() => go('signin-id')} />
+              <Secondary label="Create account" disabled={busy} onPress={() => go('su-handle')} />
             </View>
           </>
         ) : null}
@@ -426,7 +436,10 @@ export function OnboardingScreen(): React.ReactNode {
             />
             <ErrorLine message={error} />
             <LinkRow prefix="No account?" label="Create one!" onPress={() => go('su-handle')} />
-            <Primary label="Next" busy={busy} onPress={submitSigninId} />
+            <View style={styles.stack}>
+              <Primary label="Next" busy={busy} onPress={submitSigninId} />
+              <Secondary label="Continue with Quant ID" disabled={busy} onPress={() => void submitQuantIdSignIn()} />
+            </View>
           </>
         ) : null}
 
@@ -790,10 +803,25 @@ function Primary({
   );
 }
 
-function Secondary({ label, onPress }: { label: string; onPress: () => void }) {
+function Secondary({
+  label,
+  onPress,
+  disabled = false,
+}: {
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+}) {
   const styles = useStyles();
   return (
-    <TouchableOpacity onPress={onPress} accessibilityRole="button" activeOpacity={0.7} style={styles.secondary}>
+    <TouchableOpacity
+      onPress={onPress}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityState={{ disabled }}
+      activeOpacity={0.7}
+      style={[styles.secondary, disabled && styles.primaryOff]}
+    >
       <Text style={styles.secondaryText}>{label}</Text>
     </TouchableOpacity>
   );

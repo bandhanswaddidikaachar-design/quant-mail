@@ -110,8 +110,23 @@ export interface QuantIdAccountPort {
   findAccount(id: string): QuantIdAccount | null;
 }
 
+export interface QuantIdCodeExchangeInput {
+  req: IncomingMessage;
+  clientId: string;
+  code: string;
+  codeVerifier: string;
+  redirectUri: string;
+  nonce: string;
+}
+
+export type QuantIdCodeExchangeResult =
+  | { ok: true; sub: string; clientId: string }
+  | { ok: false; status: 400 | 401 | 503; code: 'INVALID_GRANT' | 'QUANT_ID_UNAVAILABLE'; message: string };
+
 export interface QuantIdHandler {
   handle(req: IncomingMessage, res: ServerResponse, rawPath: string): Promise<void>;
+  /** Redeem a public PKCE authorization code in-process and verify the returned ES256 ID token. */
+  exchangeAuthorizationCode(input: QuantIdCodeExchangeInput): Promise<QuantIdCodeExchangeResult>;
   /** Delete every grant, session, code and token of an account. Returns the number of rows removed. */
   revokeAccount(accountId: string): number;
   close(): Promise<void>;

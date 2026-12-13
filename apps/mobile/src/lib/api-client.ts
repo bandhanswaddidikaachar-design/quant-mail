@@ -52,6 +52,7 @@ export function isApiError(err: unknown): err is ApiError {
 /** A public auth endpoint never turns a 401 into a global sign-out (a wrong code must stay local). */
 const PUBLIC_AUTH_ENDPOINTS = new Set([
   '/v1/auth/login',
+  '/v1/auth/quantid/session',
   '/v1/auth/password/forgot',
   '/v1/auth/password/reset',
   '/v1/auth/signup/start',
@@ -719,6 +720,27 @@ export class ApiClient {
     const res = await this.request<AuthSessionResponse & { accounts?: Account[] }>('/v1/auth/login', {
       method: 'POST',
       body: { identifier: identifier.trim().toLowerCase(), password },
+    });
+    return this.persistSession(res, res.accounts ?? []);
+  }
+
+  /**
+   * Exchanges a Quant ID OIDC PKCE (S256) authorization code for a persisted QuantMail session.
+   */
+  async exchangeQuantIdCode(params: {
+    code: string;
+    codeVerifier: string;
+    redirectUri: string;
+    nonce: string;
+  }): Promise<AuthSessionResponse> {
+    const res = await this.request<AuthSessionResponse & { accounts?: Account[] }>('/v1/auth/quantid/session', {
+      method: 'POST',
+      body: {
+        code: params.code,
+        codeVerifier: params.codeVerifier,
+        redirectUri: params.redirectUri,
+        nonce: params.nonce,
+      },
     });
     return this.persistSession(res, res.accounts ?? []);
   }
