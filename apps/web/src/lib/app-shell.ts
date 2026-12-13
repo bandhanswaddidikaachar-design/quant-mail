@@ -9,6 +9,40 @@ export type SuiteModule = 'mail' | 'calendar' | 'people' | 'files';
 
 export const SUITE_MODULES: readonly SuiteModule[] = ['mail', 'calendar', 'people', 'files'];
 
+export interface EcosystemApp {
+  id: 'quanty' | 'quantgit' | 'quantzing' | 'quantcooks';
+  label: string;
+  href: string;
+  keywords: string[];
+}
+
+export const QUANTOS_ECOSYSTEM: readonly EcosystemApp[] = [
+  {
+    id: 'quanty',
+    label: 'Quanty AI',
+    href: 'https://ai.quantrinity.in',
+    keywords: ['quanty', 'ai', 'assistant', 'quantos', 'open'],
+  },
+  {
+    id: 'quantgit',
+    label: 'QuantGit',
+    href: 'https://git.quantrinity.in',
+    keywords: ['quantgit', 'git', 'code', 'repos', 'quantos', 'open'],
+  },
+  {
+    id: 'quantzing',
+    label: 'QuantZing',
+    href: 'https://quantzing.quantrinity.in',
+    keywords: ['quantzing', 'zing', 'social', 'quantos', 'open'],
+  },
+  {
+    id: 'quantcooks',
+    label: 'QuantCooks',
+    href: 'https://cooks.quantrinity.in',
+    keywords: ['quantcooks', 'cooks', 'recipes', 'quantos', 'open'],
+  },
+];
+
 /** An item picked in the top-bar search that a module should open once it is showing. */
 export type SuiteTarget =
   | { kind: 'mail'; threadId: string }

@@ -24,6 +24,7 @@ import {
 } from '@/lib/api-settings';
 import { forgotPassword, rateLimitMessage, resetPassword, signInWithPasskey } from '@/lib/api-security';
 import { isConditionalMediationAvailable, isPasskeyCancelled, isPasskeySupported } from '@/lib/webauthn';
+import { QUANTOS_ECOSYSTEM } from '@/lib/app-shell';
 
 type Step =
   | 'welcome'
@@ -448,6 +449,9 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                   Sign in
                 </button>
               </div>
+              <p className="auth-capability">
+                One QuantID for Mail, Calendar, Quanty AI, QuantGit &amp; QuantCooks · Passkey-ready
+              </p>
             </>
           ) : null}
 
@@ -710,18 +714,11 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
           Help and feedback
         </button>
         <nav className="auth-ecosystem-nav" aria-label="Quant ecosystem">
-          <a href="https://ai.quantrinity.in" className="auth-footer-link">
-            Quanty AI
-          </a>
-          <a href="https://git.quantrinity.in" className="auth-footer-link">
-            QuantGit
-          </a>
-          <a href="https://quantzing.quantrinity.in" className="auth-footer-link">
-            QuantZing
-          </a>
-          <a href="https://cooks.quantrinity.in" className="auth-footer-link">
-            QuantCooks
-          </a>
+          {QUANTOS_ECOSYSTEM.map((item) => (
+            <a key={item.id} href={item.href} className="auth-footer-link">
+              {item.label}
+            </a>
+          ))}
         </nav>
       </footer>
     </div>

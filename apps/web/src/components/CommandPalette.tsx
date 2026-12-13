@@ -9,19 +9,31 @@ import {
   CornerDownLeft,
   Eye,
   FileEdit,
+  GitBranch,
   Inbox,
   LayoutGrid,
+  MessageSquare,
   PanelLeft,
   Plus,
   Search,
   Send,
   Settings,
   ShieldAlert,
+  Sparkles,
   Star,
   Tag,
   Trash2,
+  UtensilsCrossed,
 } from 'lucide-react';
+import { QUANTOS_ECOSYSTEM, type EcosystemApp } from '@/lib/app-shell';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
+
+const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Inbox> = {
+  quanty: Sparkles,
+  quantgit: GitBranch,
+  quantzing: MessageSquare,
+  quantcooks: UtensilsCrossed,
+};
 
 export interface CommandPaletteProps {
   isOpen: boolean;
@@ -43,7 +55,7 @@ export interface CommandPaletteProps {
 interface CommandItem {
   id: string;
   label: string;
-  section: 'Quick Actions' | 'Mailbox' | 'Labels' | 'Views';
+  section: 'Quick Actions' | 'Mailbox' | 'Labels' | 'Views' | 'QuantOS';
   hint: string;
   icon: typeof Inbox;
   keywords: string[];
@@ -283,6 +295,18 @@ export default function CommandPalette({
             },
           }))
         : []),
+      ...QUANTOS_ECOSYSTEM.map((entry) => ({
+        id: `quantos:${entry.id}`,
+        label: `Open ${entry.label}`,
+        section: 'QuantOS' as const,
+        hint: '↗',
+        icon: ECOSYSTEM_ICON[entry.id],
+        keywords: entry.keywords,
+        run: () => {
+          onClose();
+          window.open(entry.href, '_blank', 'noopener,noreferrer');
+        },
+      })),
     ],
     [
       labels,

@@ -1,9 +1,17 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { SUITE_MODULES, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
+import { GitBranch, MessageSquare, Sparkles, UtensilsCrossed } from 'lucide-react';
+import { QUANTOS_ECOSYSTEM, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
 import { MODULE_LABEL, ModuleIcon } from './icons';
 import SuiteSearch from './SuiteSearch';
+
+const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Sparkles> = {
+  quanty: Sparkles,
+  quantgit: GitBranch,
+  quantzing: MessageSquare,
+  quantcooks: UtensilsCrossed,
+};
 
 interface TopBarProps {
   module: SuiteModule;
@@ -164,18 +172,44 @@ export default function TopBar({
                   </button>
                 ))}
               </div>
+              <div className="qm-launcher-divider" role="separator" />
+              <div className="qm-launcher-title">QuantOS Ecosystem</div>
+              <div className="qm-launcher-grid">
+                {QUANTOS_ECOSYSTEM.map((item) => {
+                  const Icon = ECOSYSTEM_ICON[item.id];
+                  return (
+                    <a
+                      key={item.id}
+                      href={item.href}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      role="menuitem"
+                      className="qm-launcher-item qm-launcher-ext"
+                      onClick={() => setLauncherOpen(false)}
+                    >
+                      <span className="qm-launcher-icon">
+                        <Icon size={20} aria-hidden />
+                      </span>
+                      <span>{item.label}</span>
+                    </a>
+                  );
+                })}
+              </div>
               {onOpenPalette ? (
-                <button
-                  type="button"
-                  role="menuitem"
-                  className="qm-me-item"
-                  onClick={() => {
-                    setLauncherOpen(false);
-                    onOpenPalette();
-                  }}
-                >
-                  Command palette
-                </button>
+                <>
+                  <div className="qm-launcher-divider" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="qm-me-item"
+                    onClick={() => {
+                      setLauncherOpen(false);
+                      onOpenPalette();
+                    }}
+                  >
+                    Command palette
+                  </button>
+                </>
               ) : null}
             </div>
           ) : null}

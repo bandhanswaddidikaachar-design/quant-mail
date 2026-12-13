@@ -7,6 +7,7 @@
   flex-direction: column;
   background: var(--card);
   color: var(--text);
+  overflow-x: hidden;
   overflow-y: auto;
   font-family: var(--font-sans);
 }
@@ -34,8 +35,10 @@
 }
 
 .auth-icon-btn {
-  width: 40px;
-  height: 40px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
 }
 
 .auth-icon-btn:hover,
@@ -214,9 +217,11 @@
 }
 
 .auth-reveal {
-  width: 36px;
-  height: 36px;
-  margin-right: 6px;
+  min-width: 44px;
+  min-height: 44px;
+  width: 44px;
+  height: 44px;
+  margin-right: 4px;
 }
 
 .auth-code input {
@@ -232,14 +237,22 @@
 }
 
 .auth-link-row {
-  margin: 16px 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  margin: 10px 0 0;
   font-size: 14px;
   color: var(--muted);
 }
 
 .auth-link {
-  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 10px 4px;
   border: 0;
+  border-radius: var(--radius-sm);
   background: none;
   color: var(--brand);
   font: inherit;
@@ -320,6 +333,14 @@
 
 .auth-secondary:hover {
   background: var(--hover);
+}
+
+.auth-capability {
+  margin: 20px 0 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--muted);
+  text-align: center;
 }
 
 .auth-done-mark {
@@ -419,6 +440,10 @@
   .auth-helper {
     font-size: 15px;
     line-height: 22px;
+    text-align: left;
+  }
+
+  .auth-capability {
     text-align: left;
   }
 

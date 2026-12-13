@@ -9,6 +9,7 @@ on:
       - 'apps/web/**'
       - 'package.json'
       - 'Dockerfile'
+      - '.github/workflows/deploy-oci.yml'
   workflow_dispatch:
     inputs:
       deploy_target:
@@ -58,6 +59,12 @@ jobs:
           pnpm run build
           test -f dist/src/server.js || (echo "dist/src/server.js was not generated" && exit 1)
 
+      - name: Install, typecheck & build QuantMail web (apps/web)
+        run: |
+          npm --prefix apps/web ci --no-audit --no-fund
+          npm --prefix apps/web run typecheck
+          npm --prefix apps/web run build
+
       - name: Package production release archive
         run: |
           tar -czf /tmp/quantmail-release.tar.gz \
@@ -67,6 +74,13 @@ jobs:
             package.json \
             pnpm-lock.yaml \
             Dockerfile
+          tar -czf /tmp/quantmail-web-src.tar.gz \
+            apps/web/package.json \
+            apps/web/package-lock.json \
+            apps/web/next.config.ts \
+            apps/web/tsconfig.json \
+            apps/web/next-env.d.ts \
+            apps/web/src
 
       - name: Deploy to Oracle Cloud VM via SSH
         env:
@@ -84,13 +98,16 @@ jobs:
           printf '%s\n' "$SSH_KEY" > ~/.ssh/quantmail_oci
           chmod 600 ~/.ssh/quantmail_oci
 
-          echo "Transferring release archive to Oracle Cloud VM ($VM_IP)..."
-          scp -i ~/.ssh/quantmail_oci -o StrictHostKeyChecking=no /tmp/quantmail-release.tar.gz "$SSH_USER@$VM_IP:/tmp/quantmail-release.tar.gz"
+          echo "Transferring release archives to Oracle Cloud VM ($VM_IP)..."
+          scp -i ~/.ssh/quantmail_oci -o StrictHostKeyChecking=no \
+            /tmp/quantmail-release.tar.gz \
+            /tmp/quantmail-web-src.tar.gz \
+            "$SSH_USER@$VM_IP:/tmp/"
 
-          echo "Applying deployment and restarting systemd service..."
+          echo "Applying deployment and restarting systemd services..."
           ssh -i ~/.ssh/quantmail_oci -o StrictHostKeyChecking=no "$SSH_USER@$VM_IP" "
             set -euo pipefail
-            sudo mkdir -p /opt/quantmail /var/lib/quantmail/releases
+            sudo mkdir -p /opt/quantmail /var/lib/quantmail/releases /opt/quantmail-web/releases
             sudo tar -xzf /tmp/quantmail-release.tar.gz -C /opt/quantmail --no-same-owner
             rm -f /tmp/quantmail-release.tar.gz
 
@@ -133,4 +150,43 @@ jobs:
               sudo journalctl -u quantmail.service -n 50 --no-pager || true
               exit 1
             fi
+
+            echo 'Building and deploying QuantMail web frontend (apps/web -> :4201)...'
+            free -m || true
+            REL_TS=\$(date -u +%Y%m%d%H%M%S)
+            REL_DIR=\"/opt/quantmail-web/releases/\$REL_TS\"
+            sudo mkdir -p \"\$REL_DIR\"
+            sudo tar -xzf /tmp/quantmail-web-src.tar.gz -C \"\$REL_DIR\" --strip-components=2 --no-same-owner
+            rm -f /tmp/quantmail-web-src.tar.gz
+            sudo chown -R $SSH_USER:$SSH_USER \"\$REL_DIR\"
+
+            npm --prefix \"\$REL_DIR\" ci --no-audit --no-fund
+            NODE_OPTIONS=\"--max-old-space-size=1536\" npm --prefix \"\$REL_DIR\" run build
+
+            sudo chown -R quant:quant \"\$REL_DIR\"
+            sudo ln -sfn \"\$REL_DIR\" /opt/quantmail-web/current
+            sudo chown -h quant:quant /opt/quantmail-web/current
+            sudo chown quant:quant /opt/quantmail-web /opt/quantmail-web/releases
+            sudo systemctl restart quantmail-web.service
+
+            echo 'Waiting for QuantMail Web (:4201) endpoint...'
+            WEB_HEALTHY=false
+            for i in {1..30}; do
+              WEB_STATUS=\$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:4201/ || true)
+              if [ \"\$WEB_STATUS\" = \"200\" ]; then
+                echo \"QuantMail Web :4201 responded with 200 OK (release: \$REL_TS)\"
+                WEB_HEALTHY=true
+                break
+              fi
+              sleep 1
+            done
+
+            if [ \"\$WEB_HEALTHY\" != \"true\" ]; then
+              echo 'ERROR: QuantMail Web :4201 failed to respond with 200 OK within 30 seconds'
+              sudo systemctl status quantmail-web.service --no-pager || true
+              sudo journalctl -u quantmail-web.service -n 50 --no-pager || true
+              exit 1
+            fi
+
+            ls -1dt /opt/quantmail-web/releases/* 2>/dev/null | tail -n +4 | xargs -r sudo rm -rf --
           "
