@@ -105,6 +105,25 @@ export interface AuthSecurityRequest {
   sessionToken: string | undefined;
 }
 
+export interface PasskeyLoginOptionsData {
+  challengeId: string;
+  publicKey: {
+    challenge: string;
+    rpId: string;
+    timeout: number;
+    userVerification: 'required';
+    allowCredentials: [];
+  };
+}
+
+export type PasskeyLoginOptionsResult =
+  | { ok: true; data: PasskeyLoginOptionsData; retryAfterSeconds?: undefined }
+  | { ok: false; status: number; code: string; message: string; retryAfterSeconds?: number };
+
+export type PasskeyVerifyLoginResult =
+  | { ok: true; user: AuthSecurityUser }
+  | { ok: false; status: number; code: string; message: string; retryAfterSeconds?: number };
+
 export interface AuthSecurity {
   /** Records a newly issued session token (login, signup, reset, passkey). */
   recordSession(token: string, req: IncomingMessage): void;
@@ -117,6 +136,15 @@ export interface AuthSecurity {
   /** Sends 429 and returns false when the client IP has too many failed QuantID session exchanges. */
   guardQuantIdSession(req: IncomingMessage, res: ServerResponse): boolean;
   recordQuantIdSessionFailure(req: IncomingMessage): void;
+  /** Creates a WebAuthn passkey assertion challenge for a federated OIDC sign-in (QuantID). */
+  createPasskeyLoginOptions(req: IncomingMessage, allowedIssuerOrigin?: string): PasskeyLoginOptionsResult;
+  /** Verifies a WebAuthn passkey assertion for QuantID without issuing a QuantMail session token. */
+  verifyPasskeyLogin(
+    req: IncomingMessage,
+    challengeId: string,
+    credential: unknown,
+    allowedIssuerOrigin?: string,
+  ): PasskeyVerifyLoginResult;
   /** Handles the security routes; returns false for any other path. */
   handle(request: AuthSecurityRequest): Promise<boolean>;
 }
@@ -361,6 +389,48 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     return { origin, rpId: resolveRpId(origin, deps.webauthn.rpId) };
   };
 
+  /** Origin + RP ID resolution for QuantID OIDC passkey ceremonies (supports id.quantmail.in -> quantmail.in). */
+  const resolveQuantIdCeremony = (
+    req: IncomingMessage,
+    allowedIssuerOrigin?: string,
+  ): { ok: true; origin: string; rpId: string } | { ok: false; status: number; code: string; message: string } => {
+    const rawOrigin = req.headers['origin'];
+    let origin = typeof rawOrigin === 'string' && rawOrigin !== 'null' ? rawOrigin : undefined;
+    if (!origin && allowedIssuerOrigin) {
+      const referer = req.headers['referer'];
+      if (typeof referer === 'string' && URL.canParse(referer)) {
+        origin = new URL(referer).origin;
+      }
+    }
+    if (!origin) {
+      return { ok: false, status: 400, code: 'ORIGIN_NOT_ALLOWED', message: 'Passkeys are not available from this origin' };
+    }
+    const isDevLoopback =
+      deps.webauthn.allowLocalhost && /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/.test(origin);
+    const inConfiguredOrigins = deps.webauthn.origins.includes(origin);
+    const matchesHttpsIssuer =
+      Boolean(allowedIssuerOrigin) && origin === allowedIssuerOrigin && origin.startsWith('https://');
+    if (!inConfiguredOrigins && !isDevLoopback && !matchesHttpsIssuer) {
+      return { ok: false, status: 400, code: 'ORIGIN_NOT_ALLOWED', message: 'Passkeys are not available from this origin' };
+    }
+    let effectiveRpId = deps.webauthn.rpId;
+    if (!effectiveRpId && !isDevLoopback) {
+      const originHost = new URL(origin).hostname.toLowerCase();
+      for (const configuredOrigin of deps.webauthn.origins) {
+        try {
+          const host = new URL(configuredOrigin).hostname.toLowerCase();
+          if (originHost === host || originHost.endsWith(`.${host}`)) {
+            effectiveRpId = host;
+            break;
+          }
+        } catch {
+          // Ignore malformed entries
+        }
+      }
+    }
+    return { ok: true, origin, rpId: resolveRpId(origin, effectiveRpId) };
+  };
+
   const sessionDto = (s: SessionRecord, currentId: string | undefined) => ({
     id: s.id,
     createdAt: iso(s.createdAt),
@@ -599,13 +669,19 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     deps.sendJson(res, 200, { passkey: passkeyDto(record) });
   };
 
-  const handleLoginOptions = (req: IncomingMessage, res: ServerResponse): void => {
-    const ceremony = ceremonyOrigin(req, res);
-    if (!ceremony) return;
+  const issuePasskeyLoginChallenge = (
+    req: IncomingMessage,
+    ceremony: { origin: string; rpId: string },
+  ): PasskeyLoginOptionsResult => {
     const retry = hit(`pk:c:${clientKey(req)}`, LIMITS.passkeyLoginClient);
     if (retry !== null) {
-      sendLimited(res, 'RATE_LIMITED', retry);
-      return;
+      return {
+        ok: false,
+        status: 429,
+        code: 'RATE_LIMITED',
+        message: 'Too many attempts. Try again later.',
+        retryAfterSeconds: retry,
+      };
     }
     const challenge = generateChallenge();
     const challengeId = randomUUID();
@@ -618,36 +694,51 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
       rpId: ceremony.rpId,
       expiresAt: now() + CHALLENGE_TTL_SECONDS,
     });
-    deps.sendJson(res, 200, {
-      challengeId,
-      publicKey: {
-        challenge,
-        rpId: ceremony.rpId,
-        timeout: CHALLENGE_TTL_SECONDS * 1000,
-        userVerification: 'required',
-        allowCredentials: [],
+    return {
+      ok: true,
+      data: {
+        challengeId,
+        publicKey: {
+          challenge,
+          rpId: ceremony.rpId,
+          timeout: CHALLENGE_TTL_SECONDS * 1000,
+          userVerification: 'required',
+          allowCredentials: [],
+        },
       },
-    });
+    };
   };
 
-  const handleLoginVerify = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const ceremony = ceremonyOrigin(req, res);
-    if (!ceremony) return;
-    // Counted before the body is read, so signature checks and 64 KiB reads are bounded per client.
-    const retry = hit(`pk:v:${clientKey(req)}`, LIMITS.passkeyVerifyClient);
-    if (retry !== null) {
-      sendLimited(res, 'RATE_LIMITED', retry);
-      return;
+  const authenticatePasskeyAssertion = (
+    req: IncomingMessage,
+    ceremony: { origin: string; rpId: string },
+    challengeId: string,
+    credential: unknown,
+    rateLimitedAlready = false,
+  ): PasskeyVerifyLoginResult => {
+    // Counted before verification so signature checks are bounded per client.
+    if (!rateLimitedAlready) {
+      const retry = hit(`pk:v:${clientKey(req)}`, LIMITS.passkeyVerifyClient);
+      if (retry !== null) {
+        return {
+          ok: false,
+          status: 429,
+          code: 'RATE_LIMITED',
+          message: 'Too many attempts. Try again later.',
+          retryAfterSeconds: retry,
+        };
+      }
     }
-    const body = await readObject(req);
-    const failed = (): void => sendError(res, 401, 'PASSKEY_VERIFICATION_FAILED', "We couldn't sign you in with that passkey");
-    const challengeId = typeof body['challengeId'] === 'string' ? body['challengeId'] : '';
+    const failed: PasskeyVerifyLoginResult = {
+      ok: false,
+      status: 401,
+      code: 'PASSKEY_VERIFICATION_FAILED',
+      message: "We couldn't sign you in with that passkey",
+    };
     const challenge = challengeId ? store.takeChallenge(challengeId, now()) : undefined;
     if (!challenge || challenge.kind !== 'login' || challenge.origin !== ceremony.origin) {
-      failed();
-      return;
+      return failed;
     }
-    const credential = body['credential'];
     const credentialId =
       credential && typeof credential === 'object' && typeof (credential as Record<string, unknown>)['id'] === 'string'
         ? ((credential as Record<string, unknown>)['id'] as string)
@@ -655,8 +746,7 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     const passkey = credentialId && credentialId.length <= 1366 ? store.getPasskey(credentialId) : undefined;
     const user = passkey ? deps.getUserById(passkey.ownerId) : null;
     if (!passkey || !user) {
-      failed();
-      return;
+      return failed;
     }
     let verified;
     try {
@@ -670,13 +760,46 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
       });
     } catch (err) {
       if (err instanceof WebAuthnError) {
-        failed();
-        return;
+        return failed;
       }
       throw err;
     }
     store.recordPasskeyUse(passkey.id, verified.newSignCount, verified.backedUp, now());
-    const { token, body: loginBody } = deps.issueLogin(user);
+    return { ok: true, user };
+  };
+
+  const handleLoginOptions = (req: IncomingMessage, res: ServerResponse): void => {
+    const ceremony = ceremonyOrigin(req, res);
+    if (!ceremony) return;
+    const issued = issuePasskeyLoginChallenge(req, ceremony);
+    if (!issued.ok) {
+      if (issued.status === 429 && issued.retryAfterSeconds !== undefined) {
+        sendLimited(res, issued.code, issued.retryAfterSeconds);
+      } else {
+        sendError(res, issued.status, issued.code, issued.message);
+      }
+      return;
+    }
+    deps.sendJson(res, 200, issued.data);
+  };
+
+  const handleLoginVerify = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const ceremony = ceremonyOrigin(req, res);
+    if (!ceremony) return;
+    // Counted before the body is read, so signature checks and 64 KiB reads are bounded per client.
+    const retry = hit(`pk:v:${clientKey(req)}`, LIMITS.passkeyVerifyClient);
+    if (retry !== null) {
+      sendLimited(res, 'RATE_LIMITED', retry);
+      return;
+    }
+    const body = await readObject(req);
+    const challengeId = typeof body['challengeId'] === 'string' ? body['challengeId'] : '';
+    const result = authenticatePasskeyAssertion(req, ceremony, challengeId, body['credential'], true);
+    if (!result.ok) {
+      sendError(res, result.status, result.code, result.message);
+      return;
+    }
+    const { token, body: loginBody } = deps.issueLogin(result.user);
     recordSession(token, req);
     deps.sendJson(res, 200, loginBody);
   };
@@ -833,6 +956,16 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     },
     recordQuantIdSessionFailure(req) {
       hit(`quantid:c:${clientKey(req)}`, LIMITS.quantIdSessionClient);
+    },
+    createPasskeyLoginOptions(req, allowedIssuerOrigin) {
+      const ceremony = resolveQuantIdCeremony(req, allowedIssuerOrigin);
+      if (!ceremony.ok) return ceremony;
+      return issuePasskeyLoginChallenge(req, ceremony);
+    },
+    verifyPasskeyLogin(req, challengeId, credential, allowedIssuerOrigin) {
+      const ceremony = resolveQuantIdCeremony(req, allowedIssuerOrigin);
+      if (!ceremony.ok) return ceremony;
+      return authenticatePasskeyAssertion(req, ceremony, challengeId, credential);
     },
     handle,
   };

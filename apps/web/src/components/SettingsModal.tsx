@@ -174,9 +174,9 @@ function isPageKey(value: string | undefined): value is SettingsPage {
 /* ------------------------------------------------------------------ */
 
 const THEMES: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
+  { value: 'system', label: 'Obsidian (Default)', icon: Monitor },
+  { value: 'dark', label: 'Obsidian Dark', icon: Moon },
   { value: 'light', label: 'Light', icon: Sun },
-  { value: 'dark', label: 'Dark', icon: Moon },
-  { value: 'system', label: 'System', icon: Monitor },
 ];
 
 const DENSITIES: Array<{ value: MailDensity; label: string; desc: string }> = [
@@ -1057,7 +1057,7 @@ export default function SettingsModal({
         <div className="qs-row stack">
           <div className="qs-row-text">
             <div className="qs-row-title">Theme</div>
-            <div className="qs-row-desc">System follows your device’s light or dark setting.</div>
+            <div className="qs-row-desc">Obsidian Dark is the default flagship theme. Switch to Light anytime.</div>
           </div>
           <div className="qs-theme-tiles" role="group" aria-label="Theme">
             {THEMES.map((option) => {

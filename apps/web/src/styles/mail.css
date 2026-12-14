@@ -18,21 +18,22 @@
 
 .row-actions {
   position: absolute;
-  top: 5px;
+  top: 6px;
   right: 8px;
   z-index: 5;
   display: flex;
   align-items: center;
-  gap: 1px;
-  padding: 1px;
-  border-radius: var(--radius-sm);
+  gap: 2px;
+  padding: 2px 4px;
+  border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--card-raised);
+  background: color-mix(in srgb, var(--card-raised) 92%, transparent);
+  backdrop-filter: blur(8px);
   box-shadow: var(--shadow-sm);
   opacity: 0;
   pointer-events: none;
   transform: translateY(-2px);
-  transition: opacity 0.12s ease, transform 0.12s ease;
+  transition: opacity 0.14s ease, transform 0.14s ease;
 }
 
 .thread-row:hover .row-actions,
@@ -67,7 +68,7 @@
   height: 24px;
   display: grid;
   place-items: center;
-  border-radius: calc(var(--radius-sm) - 2px);
+  border-radius: 999px;
   color: var(--muted);
   background: transparent;
   transition: background 0.12s ease, color 0.12s ease;
@@ -603,12 +604,23 @@
   }
 }
 
-/* Below 1024px: mobile mail rows (40px avatar, two-line preview). */
+/* Below 1024px: mobile mail rows (40px avatar, two-line preview, >=44px targets). */
 @media (max-width: 1023px) {
+  .app,
+  .list,
+  .reader,
+  .reader-scroll,
+  .msg-list {
+    max-width: 100%;
+  }
+  .app,
+  .reader-scroll {
+    overflow-x: hidden;
+  }
   .thread-row {
-    grid-template-columns: 40px minmax(0, 1fr) 22px;
-    gap: 12px;
-    padding: 12px 14px;
+    grid-template-columns: 40px minmax(0, 1fr) 44px;
+    gap: 10px;
+    padding: 12px 12px;
   }
   .thread-row .select-check {
     display: none;
@@ -625,6 +637,17 @@
   }
   .thread-row .thread-star {
     grid-column: 3;
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+    margin-top: -6px;
+  }
+  .reader-head .act,
+  .reader-head .reader-close,
+  .list-empty-btn {
+    min-width: 44px;
+    min-height: 44px;
   }
   .thread-row .thread-sender {
     font-size: 15px;

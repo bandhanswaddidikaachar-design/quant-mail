@@ -61,6 +61,7 @@
   gap: 12px;
   height: var(--topbar-h);
   padding: 0 8px;
+  border-bottom: 1px solid var(--border);
   background: var(--topbar);
   color: var(--topbar-text);
 }
@@ -123,8 +124,8 @@
   display: flex;
   align-items: center;
   width: 100%;
-  height: 32px;
-  border-radius: var(--radius-sm);
+  height: 34px;
+  border-radius: 8px;
   background: var(--topbar-search);
   color: var(--topbar-search-text);
 }
@@ -143,12 +144,13 @@
   min-width: 0;
   height: 100%;
   padding: 0 12px 0 36px;
-  border: 1px solid transparent;
+  border: 1px solid color-mix(in srgb, var(--topbar-text) 14%, transparent);
   border-radius: inherit;
   background: transparent;
   color: inherit;
   font: inherit;
   font-size: 14px;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .qm-topbar-search input::placeholder {
@@ -158,7 +160,7 @@
 .qm-topbar-search input:focus {
   outline: none;
   border-color: var(--brand);
-  box-shadow: 0 0 0 1px var(--brand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--brand) 22%, transparent);
 }
 
 /* App launcher */
@@ -172,9 +174,10 @@
   top: calc(100% + 6px);
   z-index: 70;
   min-width: 240px;
-  padding: 8px;
+  max-width: calc(100vw - 16px);
+  padding: 10px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 14px;
   background: var(--card-raised);
   color: var(--text);
   box-shadow: var(--shadow-lg);
@@ -182,20 +185,22 @@
 
 .qm-launcher-menu {
   left: 0;
-  width: 296px;
+  width: 312px;
 }
 
 .qm-launcher-title {
   padding: 4px 8px 8px;
-  font-size: 13px;
+  font-size: 11px;
   font-weight: 600;
-  color: var(--muted);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--dim);
 }
 
 .qm-launcher-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 4px;
+  gap: 6px;
   margin-bottom: 4px;
 }
 
@@ -204,21 +209,24 @@
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  min-height: 44px;
+  min-height: 56px;
   gap: 6px;
-  padding: 10px 4px;
-  border: 0;
-  border-radius: var(--radius-sm);
+  padding: 8px 4px;
+  border: 1px solid transparent;
+  border-radius: 10px;
   background: transparent;
   color: var(--text);
   font: inherit;
   font-size: 12px;
+  font-weight: 500;
   text-decoration: none;
   cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .qm-launcher-item:hover {
-  background: var(--hover);
+  background: var(--card-hover);
+  border-color: var(--border);
   text-decoration: none;
 }
 
@@ -229,18 +237,25 @@
 
 .qm-launcher-item.active {
   background: var(--brand-soft);
+  border-color: var(--accent-line);
+  color: var(--brand-hover);
 }
 
 .qm-launcher-divider {
   height: 1px;
-  margin: 6px 4px 8px;
+  margin: 8px 4px;
   background: var(--border-soft);
 }
 
 .qm-launcher-icon {
   display: grid;
   place-items: center;
-  color: var(--brand);
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  border: 1px solid var(--border-soft);
+  background: var(--card);
+  color: var(--brand-hover);
 }
 
 /* Account area */

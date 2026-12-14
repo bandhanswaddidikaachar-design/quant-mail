@@ -1,7 +1,24 @@
 /* QuantMail calendar module. Root: .qm-cal. Global tokens from globals.css; calendar palette below (light + dark). */
 
-:root .qm-cal {
-  --qm-cal-blue: #0f6cbd;
+:root .qm-cal,
+:root[data-theme="dark"] .qm-cal {
+  --qm-cal-blue: #60a5fa;
+  --qm-cal-green: #34d399;
+  --qm-cal-orange: #f59e0b;
+  --qm-cal-red: #f87171;
+  --qm-cal-purple: #a78bfa;
+  --qm-cal-teal: #2dd4bf;
+  --qm-cal-pink: #f472b6;
+  --qm-cal-yellow: #fbbf24;
+  --qm-cal-gray: #9ca3af;
+  --qm-cal-now: #f87171;
+  --qm-cal-tint: 26%;
+  --qm-cal-hour-h: 48px;
+  --qm-cal-gutter: 56px;
+}
+
+:root[data-theme="light"] .qm-cal {
+  --qm-cal-blue: #2563eb;
   --qm-cal-green: #107c41;
   --qm-cal-orange: #da3b01;
   --qm-cal-red: #c50f1f;
@@ -12,38 +29,6 @@
   --qm-cal-gray: #69797e;
   --qm-cal-now: #c50f1f;
   --qm-cal-tint: 16%;
-  --qm-cal-hour-h: 48px;
-  --qm-cal-gutter: 56px;
-}
-
-:root[data-theme="dark"] .qm-cal {
-  --qm-cal-blue: #479ef5;
-  --qm-cal-green: #54b054;
-  --qm-cal-orange: #f7894a;
-  --qm-cal-red: #f1707b;
-  --qm-cal-purple: #b696e0;
-  --qm-cal-teal: #4bb4b7;
-  --qm-cal-pink: #e383d8;
-  --qm-cal-yellow: #f1c21b;
-  --qm-cal-gray: #a3b1b5;
-  --qm-cal-now: #f1707b;
-  --qm-cal-tint: 26%;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme]) .qm-cal {
-    --qm-cal-blue: #479ef5;
-    --qm-cal-green: #54b054;
-    --qm-cal-orange: #f7894a;
-    --qm-cal-red: #f1707b;
-    --qm-cal-purple: #b696e0;
-    --qm-cal-teal: #4bb4b7;
-    --qm-cal-pink: #e383d8;
-    --qm-cal-yellow: #f1c21b;
-    --qm-cal-gray: #a3b1b5;
-    --qm-cal-now: #f1707b;
-    --qm-cal-tint: 26%;
-  }
 }
 
 /* ------------------------------------------------------------------ */

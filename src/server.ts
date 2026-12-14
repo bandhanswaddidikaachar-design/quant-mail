@@ -2638,6 +2638,32 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
               const user = getUserById(id);
               return user ? toQuantIdAccount(user) : null;
             },
+            createPasskeyLoginOptions(req, issuerOrigin) {
+              const result = authSecurity.createPasskeyLoginOptions(req, issuerOrigin);
+              if (!result.ok) {
+                return {
+                  ok: false,
+                  status: result.status,
+                  message: result.message,
+                  ...(result.retryAfterSeconds !== undefined ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+                };
+              }
+              return { ok: true, challengeId: result.data.challengeId, publicKey: result.data.publicKey };
+            },
+            verifyPasskeyLogin(req, challengeId, credential, issuerOrigin) {
+              const result = authSecurity.verifyPasskeyLogin(req, challengeId, credential, issuerOrigin);
+              if (!result.ok) {
+                return {
+                  ok: false,
+                  status: result.status,
+                  message: result.message,
+                  ...(result.retryAfterSeconds !== undefined ? { retryAfterSeconds: result.retryAfterSeconds } : {}),
+                };
+              }
+              const user = getUserById(result.user.id);
+              if (!user) return { ok: false, status: 401, message: "We couldn't sign you in with that passkey" };
+              return { ok: true, account: toQuantIdAccount(user) };
+            },
           }),
         )
         .catch((error: unknown) => {

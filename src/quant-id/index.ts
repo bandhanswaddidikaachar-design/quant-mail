@@ -16,12 +16,13 @@ import type {
   QuantIdResolvedConfig,
 } from './config.js';
 import { QUANT_ID_MOUNT } from './config.js';
-import { handleInteractionRequest, type QuantIdInteractionDeps } from './interactions.js';
+import { handleInteractionRequest, sendPasskeyScript, type QuantIdInteractionDeps } from './interactions.js';
 import { loadOrCreateSigningKeys, type QuantIdPrivateJwk } from './keystore.js';
 import { createQuantIdProviderFactory } from './provider.js';
 import { createLoginThrottle } from './rate-limit.js';
 
 const INTERACTION_PREFIX = `${QUANT_ID_MOUNT}/interaction/`;
+const PASSKEY_SCRIPT_PATH = `${QUANT_ID_MOUNT}/passkey.js`;
 const HOST_PATTERN = /^(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$/;
 const MAX_DERIVED_ISSUERS = 16;
 
@@ -322,6 +323,10 @@ export function createQuantIdHandler(config: QuantIdResolvedConfig, accounts: Qu
   return {
     async handle(req, res, rawPath) {
       if (closed) return sendText(res, 503, 'Quant ID is shutting down');
+      if (rawPath === PASSKEY_SCRIPT_PATH) {
+        sendPasskeyScript(req, res);
+        return;
+      }
       const issuer = resolveIssuer(req);
       if (!issuer) return sendText(res, 400, 'Invalid Host header');
       const entry = entryFor(issuer);

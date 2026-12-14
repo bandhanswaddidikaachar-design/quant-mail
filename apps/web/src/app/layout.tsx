@@ -19,10 +19,10 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: '(prefers-color-scheme: light)', color: '#ffffff' },
-    { media: '(prefers-color-scheme: dark)', color: '#191919' },
+    { media: '(prefers-color-scheme: dark)', color: '#0B0D12' },
+    { media: '(prefers-color-scheme: light)', color: '#0B0D12' },
   ],
-  colorScheme: 'light dark',
+  colorScheme: 'dark light',
   width: 'device-width',
   initialScale: 1,
   maximumScale: 1,
@@ -30,11 +30,9 @@ export const viewport: Viewport = {
 
 /**
  * Applies the cached theme/contrast before first paint to avoid a flash.
- * Source of truth is server prefs (GET /v1/prefs); the client mirrors
- * `theme` ('system' | 'light' | 'dark') and `highContrast` into localStorage
- * key `quantmail.themePrefs` and onto <html data-theme / data-contrast>.
+ * Obsidian Dark is QuantMail's flagship default unless the user explicitly sets 'light'.
  */
-const THEME_BOOTSTRAP = `(function(){try{var p=JSON.parse(localStorage.getItem('quantmail.themePrefs')||'{}');var r=document.documentElement;var t=p.theme;if(t!=='light'&&t!=='dark'&&p.highContrast){t=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';}if(t==='light'||t==='dark'){r.setAttribute('data-theme',t);}if(p.highContrast){r.setAttribute('data-contrast','high');}}catch(e){}})();`;
+const THEME_BOOTSTRAP = `(function(){try{var p=JSON.parse(localStorage.getItem('quantmail.themePrefs')||'{}');var r=document.documentElement;var t=p.theme;if(t==='light'||t==='dark'){r.setAttribute('data-theme',t);}if(p.highContrast){r.setAttribute('data-contrast','high');}}catch(e){}})();`;
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (

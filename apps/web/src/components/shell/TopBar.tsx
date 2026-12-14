@@ -152,7 +152,7 @@ export default function TopBar({
           </button>
           {launcherOpen ? (
             <div className="qm-launcher-menu" role="menu" aria-label="Apps">
-              <div className="qm-launcher-title">Apps</div>
+              <div className="qm-launcher-title">QuantMail Workspace</div>
               <div className="qm-launcher-grid">
                 {SUITE_MODULES.map((item) => (
                   <button

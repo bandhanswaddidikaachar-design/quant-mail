@@ -7,7 +7,7 @@
  * cannot be dismissed without one.
  */
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, Loader2, Mail } from 'lucide-react';
+import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, KeyRound, Loader2, Mail, ShieldCheck } from 'lucide-react';
 import { ApiError, type AuthSession } from '@/lib/api';
 import {
   checkHandle,
@@ -439,6 +439,12 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         <form className="auth-form" onSubmit={onSubmit} noValidate>
           {step === 'welcome' ? (
             <>
+              <div className="auth-sso-pill">
+                <ShieldCheck size={14} aria-hidden />
+                <span>
+                  QuantID SSO · <strong>id.quantmail.in</strong>
+                </span>
+              </div>
               <h1 className="auth-h1">Welcome to QuantMail</h1>
               <p className="auth-helper">Private, fast email with your own @{QUANT_DOMAIN} address.</p>
               <div className="auth-actions-stack">
@@ -449,6 +455,9 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                   Sign in
                 </button>
               </div>
+              {passkeySupported ? (
+                <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
+              ) : null}
               <p className="auth-capability">
                 One QuantID for Mail, Calendar, Quanty AI, QuantGit &amp; QuantCooks · Passkey-ready
               </p>
@@ -457,6 +466,12 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
 
           {step === 'signin-id' ? (
             <>
+              <div className="auth-sso-pill">
+                <ShieldCheck size={14} aria-hidden />
+                <span>
+                  QuantID SSO · <strong>id.quantmail.in</strong>
+                </span>
+              </div>
               <h1 className="auth-h1">Sign in</h1>
               {notice ? <p className="auth-notice">{notice}</p> : null}
               <Field
@@ -476,22 +491,19 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
               </p>
               <Primary busy={busy}>Next</Primary>
               {passkeySupported ? (
-                <div className="auth-actions-stack">
-                  <button
-                    type="button"
-                    className="auth-secondary"
-                    disabled={busy || passkeyBusy}
-                    onClick={() => void submitModalPasskey()}
-                  >
-                    Sign in with a passkey
-                  </button>
-                </div>
+                <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
               ) : null}
             </>
           ) : null}
 
           {step === 'signin-password' ? (
             <>
+              <div className="auth-sso-pill">
+                <ShieldCheck size={14} aria-hidden />
+                <span>
+                  QuantID SSO · <strong>id.quantmail.in</strong>
+                </span>
+              </div>
               <h1 className="auth-h1">Enter password</h1>
               {/* type="text" + hidden, placed before the password: Chrome only pairs a preceding username field. */}
               <input type="text" name="username" value={signinChip} autoComplete="username" readOnly hidden aria-hidden tabIndex={-1} />
@@ -511,6 +523,9 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
               </p>
               <ErrorLine message={error} />
               <Primary busy={busy}>Sign in</Primary>
+              {passkeySupported ? (
+                <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
+              ) : null}
             </>
           ) : null}
 
@@ -793,6 +808,20 @@ function Primary({ busy, disabled, children }: { busy: boolean; disabled?: boole
       <button type="submit" className="auth-primary" disabled={busy || disabled}>
         {busy ? <Loader2 size={18} className="auth-spin" aria-hidden /> : null}
         <span>{children}</span>
+      </button>
+    </div>
+  );
+}
+
+function PasskeyOption({ busy, active, onClick }: { busy: boolean; active: boolean; onClick: () => void }) {
+  return (
+    <div className="auth-passkey-wrap">
+      <div className="auth-divider">
+        <span>or</span>
+      </div>
+      <button type="button" className="auth-passkey" disabled={busy} onClick={onClick}>
+        {active ? <Loader2 size={16} className="auth-spin" aria-hidden /> : <KeyRound size={16} aria-hidden />}
+        <span>{active ? 'Verifying passkey…' : 'Continue with Passkey'}</span>
       </button>
     </div>
   );

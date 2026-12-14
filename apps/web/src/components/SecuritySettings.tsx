@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { ShieldCheck } from 'lucide-react';
 import {
   addPasskey,
   deletePasskey,
@@ -222,6 +223,25 @@ export default function SecuritySettings() {
           {status}
         </div>
       ) : null}
+
+      <h3 className="qs-section-title">QuantID Single Sign-On</h3>
+      <div className="qs-row" data-quantid="sso-card">
+        <div className="qs-row-text">
+          <div className="qs-row-title qs-inline">
+            <ShieldCheck size={16} aria-hidden />
+            <span>QuantID Identity Provider</span>
+            <span className="qs-status ok">Active</span>
+          </div>
+          <div className="qs-row-desc">
+            Passkey + Password SSO active for QuantOS apps · <code>https://id.quantmail.in/oidc</code>
+          </div>
+          <div className="qs-row-desc">
+            {passkeys && passkeys.length > 0
+              ? `${passkeys.length} registered passkey${passkeys.length === 1 ? '' : 's'} enabled for QuantID cross-app sign-in.`
+              : 'Add a passkey below to unlock one-tap biometric sign-in across QuantOS apps.'}
+          </div>
+        </div>
+      </div>
 
       <h3 className="qs-section-title">Where you&apos;re signed in</h3>
       {sessionActionError ? (

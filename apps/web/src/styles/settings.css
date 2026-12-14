@@ -388,10 +388,10 @@
   --p-line: color-mix(in srgb, CanvasText 16%, Canvas);
 }
 .qs-theme-preview.light > i,
-.qs-theme-preview.light > b,
-.qs-theme-preview.system > i { color-scheme: light; }
+.qs-theme-preview.light > b { color-scheme: light; }
 .qs-theme-preview.dark > i,
 .qs-theme-preview.dark > b,
+.qs-theme-preview.system > i,
 .qs-theme-preview.system > b { color-scheme: dark; }
 .qs-theme-preview > i { display: block; background: var(--p-side); }
 .qs-theme-preview > b {

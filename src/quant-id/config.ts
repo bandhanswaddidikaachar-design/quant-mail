@@ -101,6 +101,22 @@ export interface QuantIdAccount {
   displayName: string;
 }
 
+export interface QuantIdPasskeyPublicKeyOptions {
+  challenge: string;
+  rpId: string;
+  timeout: number;
+  userVerification: 'required';
+  allowCredentials: [];
+}
+
+export type QuantIdPasskeyOptionsResult =
+  | { ok: true; challengeId: string; publicKey: QuantIdPasskeyPublicKeyOptions }
+  | { ok: false; status: number; message: string; retryAfterSeconds?: number };
+
+export type QuantIdPasskeyVerifyResult =
+  | { ok: true; account: QuantIdAccount }
+  | { ok: false; status: number; message: string; retryAfterSeconds?: number };
+
 /** QuantMail's user directory, as seen by Quant ID. */
 export interface QuantIdAccountPort {
   /** Checks the password with async scrypt. Unknown identifiers still cost one scrypt. */
@@ -108,6 +124,18 @@ export interface QuantIdAccountPort {
   /** Account id for an email or handle, without checking a password. Used for the login lockout. */
   accountIdFor(identifier: string): string | null;
   findAccount(id: string): QuantIdAccount | null;
+  /** Creates WebAuthn login challenge options for /oidc/interaction/:uid/passkey/options. */
+  createPasskeyLoginOptions?(
+    req: IncomingMessage,
+    issuerOrigin: string,
+  ): Promise<QuantIdPasskeyOptionsResult> | QuantIdPasskeyOptionsResult;
+  /** Verifies a WebAuthn passkey assertion for /oidc/interaction/:uid/passkey. */
+  verifyPasskeyLogin?(
+    req: IncomingMessage,
+    challengeId: string,
+    credential: unknown,
+    issuerOrigin: string,
+  ): Promise<QuantIdPasskeyVerifyResult> | QuantIdPasskeyVerifyResult;
 }
 
 export interface QuantIdCodeExchangeInput {
