@@ -427,7 +427,7 @@ ${body}
   res.setHeader('Referrer-Policy', 'same-origin');
   res.setHeader(
     'Content-Security-Policy',
-    `default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action ${formActionSources(details)}; frame-ancestors 'none'; base-uri 'none'`,
+    `default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'; form-action ${formActionSources(details)}; frame-ancestors 'none'; base-uri 'none'`,
   );
   if (res.req?.method?.toUpperCase() === 'HEAD') {
     res.end();
