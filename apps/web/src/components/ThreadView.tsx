@@ -44,6 +44,9 @@ export type NotifyKind = 'info' | 'ok' | 'error';
 const SYSTEM_SENDER_RE = /^(?:no-?reply|do-?not-?reply|mailer-daemon|postmaster)(?:[+.-][^@]*)?@/i;
 const QUANTMAIL_SYSTEM_SENDERS = new Set(['founder@quantmail.in', 'no-reply@quantmail.in']);
 
+// Quick one-click replies offered above the reply box whenever no AI chips are shown.
+export const QUICK_REPLIES = ['Thanks!', 'Got it, will check.', 'Not at this time.'] as const;
+
 export function isSystemSender(address: string | undefined | null): boolean {
   const normalized = (address ?? '').trim().toLowerCase();
   if (!normalized) return false;
@@ -833,6 +836,22 @@ export default function ThreadView({
                 <span>{suggestion}</span>
               </button>
             ))}
+            {!suggestionsLoading && suggestions.length === 0
+              ? QUICK_REPLIES.map((quick) => (
+                  <button
+                    key={quick}
+                    type="button"
+                    className="chip quick-reply"
+                    onClick={() => {
+                      setReplyBody(quick);
+                      replyRef.current?.focus();
+                    }}
+                  >
+                    <Reply size={11} aria-hidden />
+                    <span>{quick}</span>
+                  </button>
+                ))
+              : null}
             {!suggestionsLoading && suggestions.length === 0 ? (
               <button
                 type="button"

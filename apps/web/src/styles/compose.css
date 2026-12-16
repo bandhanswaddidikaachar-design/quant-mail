@@ -89,6 +89,16 @@
   gap: 2px;
 }
 
+.qc-send-top {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.qc-send-top:hover:not(:disabled) {
+  background: var(--accent-line);
+  color: var(--accent);
+}
+
 .qc-icon-btn {
   display: inline-flex;
   align-items: center;

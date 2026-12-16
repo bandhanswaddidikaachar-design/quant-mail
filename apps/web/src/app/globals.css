@@ -1465,6 +1465,11 @@ a:hover {
   white-space: nowrap;
 }
 
+.chip.quick-reply {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
 .chip.ghost {
   color: var(--dim);
   border-style: dashed;
@@ -2591,6 +2596,12 @@ a:hover {
 
 .toast-action:hover {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+@media (max-width: 900px) {
+  .toast-wrap {
+    bottom: calc(var(--tabbar-h, 56px) + 20px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 /* ------------------------------------------------------------------ */

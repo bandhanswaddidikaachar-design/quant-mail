@@ -24,6 +24,7 @@ import {
   Search,
   SearchX,
   ShieldAlert,
+  SquarePen,
   ShieldCheck,
   ShieldX,
   Star,
@@ -57,10 +58,16 @@ import {
 } from '@/lib/api-mail';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { dateGroupHeaders } from '@/lib/date-groups';
+import { undoGroupsFor } from '@/lib/mail-undo';
 
 export type FocusFilter = '' | InboxFocus;
 
-type Notify = (message: string, kind?: 'info' | 'ok' | 'error') => void;
+type Notify = (
+  message: string,
+  kind?: 'info' | 'ok' | 'error',
+  action?: { label: string; run: () => void | Promise<void> },
+  ttlMs?: number,
+) => void;
 
 /** Search refinements rendered as chips under the search box. */
 export interface ListFilters {
@@ -115,6 +122,8 @@ interface MailListProps {
   emptyHint?: string;
   /** Shown as "Empty Trash" / "Empty Spam" when the list is one of those folders. */
   onEmptyFolder?: () => void;
+  /** Opens a blank composer from the empty-inbox state. */
+  onCompose?: () => void;
 }
 
 const SAVE_LABEL_NAME = 'Saved';
@@ -324,6 +333,7 @@ export default function MailList({
   onCreateLabel,
   emptyHint,
   onEmptyFolder,
+  onCompose,
 }: MailListProps) {
   const [overrides, setOverrides] = useState<Record<string, ThreadOverride>>({});
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => new Set());
@@ -521,12 +531,42 @@ export default function MailList({
       operation: (id: string) => Promise<void>,
       message: string,
       clearSelection: boolean,
+      undo?: { target: MoveFolder; previousById: Map<string, string | null | undefined> },
     ): Promise<boolean> => {
       if (ids.length === 0 || batchBusy) return false;
       setBatchBusy(true);
       try {
         await Promise.all(ids.map((id) => operation(id)));
-        onNotify?.(message, 'ok');
+        if (undo) {
+          const groups = undoGroupsFor(undo.previousById, undo.target);
+          if (groups.size > 0) {
+            onNotify?.(
+              message,
+              'ok',
+              {
+                label: 'Undo',
+                run: async () => {
+                  try {
+                    await Promise.all(
+                      [...groups].flatMap(([folder, threadIds]) => threadIds.map((id) => moveThread(id, folder))),
+                    );
+                    unhideThreads(ids);
+                    onNotify?.('Move undone', 'ok');
+                  } catch (cause) {
+                    onNotify?.(apiErrorMessage(cause, 'Undo'), 'error');
+                  } finally {
+                    onRefresh();
+                  }
+                },
+              },
+              6000,
+            );
+          } else {
+            onNotify?.(message, 'ok');
+          }
+        } else {
+          onNotify?.(message, 'ok');
+        }
         if (clearSelection) setSelectedIds(new Set());
         onRefresh();
         return true;
@@ -538,7 +578,7 @@ export default function MailList({
         setBatchBusy(false);
       }
     },
-    [batchBusy, onNotify, onRefresh],
+    [batchBusy, onNotify, onRefresh, unhideThreads],
   );
 
   const revertOverrides = useCallback((ids: string[]) => {
@@ -598,12 +638,19 @@ export default function MailList({
   const moveIds = useCallback(
     (ids: string[], folder: MoveFolder, message: string, clearSelection: boolean) => {
       if (ids.length === 0) return;
+      const folders = new Map(displayThreads.map((thread) => [thread.threadId, thread.folder] as const));
+      const previousById = new Map<string, string | null | undefined>(
+        ids.map((id) => [id, folders.get(id)] as const),
+      );
       hideThreads(ids);
-      void runBatch(ids, (id) => moveThread(id, folder), message, clearSelection).then((ok) => {
+      void runBatch(ids, (id) => moveThread(id, folder), message, clearSelection, {
+        target: folder,
+        previousById,
+      }).then((ok) => {
         if (!ok) unhideThreads(ids);
       });
     },
-    [hideThreads, runBatch, unhideThreads],
+    [displayThreads, hideThreads, runBatch, unhideThreads],
   );
 
   const archiveSelected = useCallback(() => {
@@ -1067,13 +1114,13 @@ export default function MailList({
     trash: { title: 'Trash is empty', text: 'Deleted threads appear here before they are removed.' },
     spam: { title: 'No spam', text: 'Suspicious mail QuantMail quarantines will show up here.' },
     label: { title: 'Nothing here yet', text: 'Threads you label or that match this view will appear here.' },
-    inbox: { title: 'All caught up', text: 'Inbox zero. Nothing needs your attention right now.' },
+    inbox: { title: "You're all caught up", text: 'Enjoy your empty inbox.' },
     sent: { title: 'Nothing sent yet', text: 'Mail you send appears here.' },
     drafts: { title: 'No drafts', text: 'Unsent messages are saved here automatically while you write.' },
     flagged: { title: 'No flagged mail', text: 'Flag a message to keep it here until you are done with it.' },
     archive: { title: 'Archive is empty', text: 'Archived threads leave the inbox but stay searchable here.' },
     category: { title: 'Nothing in this category', text: 'Mail QuantMail sorts into this category will appear here.' },
-    quiet: { title: 'All caught up', text: 'This view is quiet. New mail will surface here.' },
+    quiet: { title: "You're all caught up", text: 'Enjoy your empty inbox.' },
   };
   const emptyTitle = emptyCopy[emptyKind].title;
   const emptySubtext = emptyHint ?? emptyCopy[emptyKind].text;
@@ -1546,6 +1593,12 @@ export default function MailList({
             {emptyKind === 'search' ? (
               <button type="button" className="btn sm ghost" onClick={() => onQueryChange('')}>
                 Clear search
+              </button>
+            ) : null}
+            {onCompose && (emptyKind === 'inbox' || emptyKind === 'quiet' || emptyKind === 'label' || emptyKind === 'archive') ? (
+              <button type="button" className="btn primary sm empty-compose" onClick={onCompose}>
+                <SquarePen size={13} aria-hidden />
+                New mail
               </button>
             ) : null}
           </div>

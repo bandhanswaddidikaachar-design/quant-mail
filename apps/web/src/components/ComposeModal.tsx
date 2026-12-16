@@ -733,7 +733,7 @@ export default function ComposeModal({
         const when = payload.scheduledAt ? new Date(payload.scheduledAt).toLocaleString() : null;
         onSent(when ? `Scheduled for ${when}` : 'Scheduled');
       } else {
-        onSent('Message sent');
+        onSent('Email sent');
       }
       onClose();
     } catch (cause) {
@@ -989,6 +989,16 @@ export default function ComposeModal({
         <div className="qc-titlebar">
           <span className="qc-title">{subject.trim() || title}</span>
           <div className="qc-title-actions">
+            <button
+              type="button"
+              className="qc-icon-btn qc-send-top"
+              onClick={() => void handleSend()}
+              disabled={sending}
+              aria-label={scheduled ? 'Schedule' : 'Send'}
+              title={scheduled ? 'Schedule' : 'Send (Ctrl+Enter)'}
+            >
+              {sending ? <span className="qc-spinner qc-spinner-dark" aria-hidden /> : <Send size={15} aria-hidden />}
+            </button>
             <button
               type="button"
               className="qc-icon-btn"

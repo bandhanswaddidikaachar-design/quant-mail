@@ -997,7 +997,7 @@ export default function MailApp() {
       }
       try {
         await sendMail(payload);
-        notify('Reply sent.', 'ok');
+        notify('Email sent', 'ok');
         await refreshThread();
         reloadAll();
       } catch (cause) {
@@ -2128,6 +2128,7 @@ export default function MailApp() {
             onPageChange={setPageOffset}
             onLabelsChanged={() => void refreshLabels()}
             onCreateLabel={() => setDialog({ kind: 'label' })}
+            onCompose={() => openCompose(null)}
             emptyHint={folderKey === 'SNOOZED' && !activeLabel && !activeView ? 'Snoozed threads come back here when they wake up.' : undefined}
             onEmptyFolder={
               (folderKey === 'TRASH' || folderKey === 'SPAM') && !activeLabel && !activeView && !searchingEverywhere && !category
