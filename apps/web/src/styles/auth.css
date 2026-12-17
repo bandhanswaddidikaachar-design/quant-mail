@@ -433,6 +433,15 @@
   text-align: center;
 }
 
+.auth-ecosystem-hint {
+  margin: 12px 0 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--muted);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
 .auth-done-mark {
   display: flex;
   align-items: center;
@@ -494,9 +503,196 @@
   text-decoration: underline;
 }
 
+/* Split hero preview: decorative inbox mock + value bullets. Desktop only. */
+.auth-preview-window {
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: var(--shadow-lg);
+}
+
+.auth-preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--card-raised);
+}
+
+.auth-preview-dots {
+  display: inline-flex;
+  gap: 5px;
+  flex: none;
+}
+
+.auth-preview-dots i {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.auth-preview-addr {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.auth-preview-compose {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--brand);
+  color: var(--brand-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.auth-preview-rows {
+  display: flex;
+  flex-direction: column;
+}
+
+.auth-preview-row {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.auth-preview-row:first-child {
+  background: color-mix(in srgb, var(--brand-soft) 55%, var(--card));
+}
+
+.auth-preview-row:last-child {
+  border-bottom: 0;
+}
+
+.auth-preview-avatar {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card-raised);
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.auth-preview-avatar--brand {
+  border-color: color-mix(in srgb, var(--brand) 35%, transparent);
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.auth-preview-avatar--mox {
+  border-color: color-mix(in srgb, var(--mox) 35%, transparent);
+  background: var(--mox-soft);
+  color: var(--mox);
+}
+
+.auth-preview-avatar--ok {
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.auth-preview-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.auth-preview-from,
+.auth-preview-subject,
+.auth-preview-snippet {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-preview-from {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.auth-preview-subject {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.auth-preview-snippet {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.auth-preview-time {
+  padding-top: 1px;
+  font-size: 11px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.auth-preview-points {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.auth-preview-points li {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.auth-preview-points svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--brand-hover);
+}
+
 /* Desktop: centered elevated card on the Obsidian canvas. */
 @media (min-width: 768px) {
-  .auth-topbar {
+.auth-hero {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.auth-preview {
+  display: none;
+}
+
+.auth-topbar {
     border-bottom: 0;
   }
 
@@ -534,7 +730,8 @@
     text-align: left;
   }
 
-  .auth-capability {
+  .auth-capability,
+  .auth-ecosystem-hint {
     text-align: left;
   }
 
@@ -552,6 +749,31 @@
 
   .auth-footer {
     margin-top: auto;
+  }
+}
+
+/* Wide desktop: two-column landing hero with the auth card on the right. */
+@media (min-width: 1024px) {
+  .auth-hero--welcome {
+    display: grid;
+    grid-template-columns: minmax(0, 560px) minmax(360px, 428px);
+    gap: 56px;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 40px;
+  }
+
+  .auth-hero--welcome .auth-preview {
+    display: flex;
+    flex-direction: column;
+    gap: 22px;
+    min-width: 0;
+  }
+
+  .auth-hero--welcome .auth-card {
+    width: 100%;
+    max-width: 428px;
+    margin: 0;
   }
 }
 

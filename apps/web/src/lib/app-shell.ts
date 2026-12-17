@@ -20,7 +20,7 @@ export const QUANTOS_ECOSYSTEM: readonly EcosystemApp[] = [
   {
     id: 'quanty',
     label: 'Quanty AI',
-    href: 'https://ai.quantrinity.in',
+    href: 'https://quanty.quantrinity.in',
     keywords: ['quanty', 'ai', 'assistant', 'quantos', 'open'],
   },
   {

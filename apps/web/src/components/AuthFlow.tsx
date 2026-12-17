@@ -7,7 +7,7 @@
  * cannot be dismissed without one.
  */
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, KeyRound, Loader2, Mail, ShieldCheck } from 'lucide-react';
+import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, KeyRound, Loader2, Mail, Pencil, ShieldCheck } from 'lucide-react';
 import { ApiError, type AuthSession } from '@/lib/api';
 import {
   checkHandle,
@@ -420,49 +420,51 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         </button>
       </header>
 
-      <main className="auth-card">
-        <div className="auth-brand">
-          <span className="auth-logo" aria-hidden>
-            <Mail size={16} />
-          </span>
-          <span className="auth-wordmark">QuantMail</span>
-        </div>
-
-        {chip ? <div className="auth-chip">{chip}</div> : null}
-
-        {helpOpen ? (
-          <div className="auth-help" role="note">
-            {HELP[step]}
+      <div className={`auth-hero${step === 'welcome' ? ' auth-hero--welcome' : ''}`}>
+        {step === 'welcome' ? <LandingPreview /> : null}
+        <main className="auth-card">
+          <div className="auth-brand">
+            <span className="auth-logo" aria-hidden>
+              <Mail size={16} />
+            </span>
+            <span className="auth-wordmark">QuantMail</span>
           </div>
-        ) : null}
 
-        <form className="auth-form" onSubmit={onSubmit} noValidate>
-          {step === 'welcome' ? (
-            <>
-              <div className="auth-sso-pill">
-                <ShieldCheck size={14} aria-hidden />
-                <span>
-                  QuantID SSO · <strong>id.quantmail.in</strong>
-                </span>
-              </div>
-              <h1 className="auth-h1">Welcome to QuantMail</h1>
-              <p className="auth-helper">Private, fast email with your own @{QUANT_DOMAIN} address.</p>
-              <div className="auth-actions-stack">
-                <button type="button" className="auth-primary" onClick={() => go('su-handle')}>
-                  Create account
-                </button>
-                <button type="button" className="auth-secondary" onClick={() => go('signin-id')}>
-                  Sign in
-                </button>
-              </div>
-              {passkeySupported ? (
-                <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
-              ) : null}
-              <p className="auth-capability">
-                One QuantID for Mail, Calendar, Quanty AI, QuantGit &amp; QuantCooks · Passkey-ready
-              </p>
-            </>
+          {chip ? <div className="auth-chip">{chip}</div> : null}
+
+          {helpOpen ? (
+            <div className="auth-help" role="note">
+              {HELP[step]}
+            </div>
           ) : null}
+
+          <form className="auth-form" onSubmit={onSubmit} noValidate>
+            {step === 'welcome' ? (
+              <>
+                <div className="auth-sso-pill">
+                  <ShieldCheck size={14} aria-hidden />
+                  <span>
+                    QuantID SSO · <strong>id.quantmail.in</strong>
+                  </span>
+                </div>
+                <h1 className="auth-h1">Welcome to QuantMail</h1>
+                <p className="auth-helper">Private, fast email with your own @{QUANT_DOMAIN} address.</p>
+                <div className="auth-actions-stack">
+                  <button type="button" className="auth-primary" onClick={() => go('su-handle')}>
+                    Create your @{QUANT_DOMAIN} address
+                  </button>
+                  <button type="button" className="auth-secondary" onClick={() => go('signin-id')}>
+                    Sign in
+                  </button>
+                </div>
+                <p className="auth-ecosystem-hint">
+                  One QuantID for Mail, Calendar, Quanty AI, QuantGit, QuantZing &amp; QuantCooks
+                </p>
+                {passkeySupported ? (
+                  <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
+                ) : null}
+              </>
+            ) : null}
 
           {step === 'signin-id' ? (
             <>
@@ -723,6 +725,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
           ) : null}
         </form>
       </main>
+      </div>
 
       <footer className="auth-footer">
         <button type="button" className="auth-footer-link" onClick={() => setHelpOpen(true)}>
@@ -737,6 +740,94 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         </nav>
       </footer>
     </div>
+  );
+}
+
+const PREVIEW_MAIL = [
+  {
+    id: 'quantid',
+    initials: 'Q',
+    tone: 'brand',
+    from: 'QuantID',
+    subject: 'Your weekly security digest',
+    snippet: 'No new sign-ins on your account this week. Review active sessions anytime.',
+    time: '09:41',
+  },
+  {
+    id: 'quantcooks',
+    initials: 'QC',
+    tone: 'mox',
+    from: 'QuantCooks',
+    subject: 'Sunday menu prep',
+    snippet: 'Shopping list and three recipes lined up for the week ahead.',
+    time: '08:15',
+  },
+  {
+    id: 'quantgit',
+    initials: 'QG',
+    tone: 'ok',
+    from: 'QuantGit',
+    subject: 'Pull request #42 merged',
+    snippet: 'quant-mail: landing refresh is live on main. Nice work!',
+    time: 'Tue',
+  },
+  {
+    id: 'quantzing',
+    initials: 'M',
+    tone: 'plain',
+    from: 'Maya on QuantZing',
+    subject: 'Mentioned you in a post',
+    snippet: 'Loved the photos from the coast walk — sharing with the group.',
+    time: 'Mon',
+  },
+] as const;
+
+const PREVIEW_POINTS = [
+  'Private, fast email with your own @quantmail.in address',
+  'One QuantID account for Mail, Calendar, Quanty, QuantGit, QuantZing & QuantCooks',
+  'Passkey-ready — sign in without a password',
+  'End-to-end session security (QuantID SSO)',
+] as const;
+
+function LandingPreview() {
+  return (
+    <aside className="auth-preview">
+      <div className="auth-preview-window" aria-hidden="true">
+        <div className="auth-preview-bar">
+          <span className="auth-preview-dots">
+            <i />
+            <i />
+            <i />
+          </span>
+          <span className="auth-preview-addr">you@quantmail.in</span>
+          <span className="auth-preview-compose">
+            <Pencil size={12} />
+            Compose
+          </span>
+        </div>
+        <div className="auth-preview-rows">
+          {PREVIEW_MAIL.map((mail) => (
+            <div key={mail.id} className="auth-preview-row">
+              <span className={`auth-preview-avatar auth-preview-avatar--${mail.tone}`}>{mail.initials}</span>
+              <span className="auth-preview-body">
+                <span className="auth-preview-from">{mail.from}</span>
+                <span className="auth-preview-subject">{mail.subject}</span>
+                <span className="auth-preview-snippet">{mail.snippet}</span>
+              </span>
+              <span className="auth-preview-time">{mail.time}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+      <ul className="auth-preview-points" aria-label="Why QuantMail">
+        {PREVIEW_POINTS.map((point) => (
+          <li key={point}>
+            <Check size={15} aria-hidden />
+            <span>{point}</span>
+          </li>
+        ))}
+      </ul>
+    </aside>
   );
 }
 
