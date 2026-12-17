@@ -52,4 +52,29 @@ describe('thread search scope', () => {
     const sent = inbox.listThreads('u1', { q: 'budget review', folder: 'SENT' });
     expect(foldersOf(sent)).toEqual(['SENT']);
   });
+
+  it('counts focus buckets across the current filters and ignores the focus tab', () => {
+    const inbox = setup();
+    inbox.ingestEmail({
+      ownerId: 'u1',
+      accountId: 'acc1',
+      from: 'alice@partner.com',
+      to: 'me@quantmail.in',
+      folder: 'INBOX',
+      subject: '50% off flash sale',
+      body: 'Limited time offer.',
+      messageId: '<promo@test>',
+      date: new Date(Date.UTC(2026, 10, 9, 12)).toISOString(),
+    });
+    const filters = { folder: 'INBOX' as MailFolder };
+    const counts = inbox.countFocusBuckets('u1', filters);
+    expect(counts.focused).toBe(1);
+    expect(counts.other).toBe(1);
+    expect(counts.all).toBe(2);
+    // Switching the active focus tab must not change the badge totals.
+    expect(inbox.countFocusBuckets('u1', { ...filters, focus: 'FOCUSED' })).toEqual(counts);
+    expect(inbox.countFocusBuckets('u1', { ...filters, focus: 'OTHER' })).toEqual(counts);
+    // Other filters still narrow the counts.
+    expect(inbox.countFocusBuckets('u1', { ...filters, q: 'budget' })).toEqual({ all: 1, focused: 1, other: 0 });
+  });
 });

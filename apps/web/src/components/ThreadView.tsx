@@ -31,6 +31,7 @@ import {
   aiSummarize,
   type MailAttachment,
   type MailCategory,
+  type MailDraft,
   type MailThreadSummary,
   type StoredMailMessage,
 } from '@/lib/api';
@@ -69,6 +70,11 @@ interface ThreadViewProps {
   onCategory: (category: MailCategory) => void;
   onReplySend: (body: string) => Promise<void>;
   onReplyDraft: (body: string) => Promise<void>;
+  /** Saved draft linked to this conversation, shown as an inline editable card. */
+  draft?: MailDraft | null;
+  onDraftSend?: (draftId: string, body: string) => Promise<void>;
+  onDraftSave?: (draftId: string, body: string) => Promise<void>;
+  onDraftDiscard?: (draftId: string) => Promise<void>;
   /** Open full compose addressed to everyone on the last message. */
   onReplyAll?: () => void;
   /** Open full compose with the last message quoted and its attachments. */
@@ -284,12 +290,19 @@ export default function ThreadView({
   onCategory,
   onReplySend,
   onReplyDraft,
+  draft,
+  onDraftSend,
+  onDraftSave,
+  onDraftDiscard,
   onReplyAll,
   onForward,
   replyToLabel,
   notify,
 }: ThreadViewProps) {
   const [replyBody, setReplyBody] = useState('');
+  const [draftBody, setDraftBody] = useState('');
+  const [draftBusy, setDraftBusy] = useState<'send' | 'save' | 'discard' | null>(null);
+  const [draftSaved, setDraftSaved] = useState(false);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
   const [summary, setSummary] = useState<{ summary: string; keyPoints: string[] } | null>(null);
@@ -323,6 +336,12 @@ export default function ThreadView({
     setSnoozeOpen(false);
     setImagesAllowedFor(new Set());
   }, [threadId]);
+
+  useEffect(() => {
+    setDraftBody(draft?.body ?? '');
+    setDraftBusy(null);
+    setDraftSaved(false);
+  }, [draft?.draftId]);
 
   const allowImages = useCallback((messageId: string) => {
     setImagesAllowedFor((prev) => new Set(prev).add(messageId));
@@ -391,6 +410,39 @@ export default function ThreadView({
     },
     [busy, notify, onReplyDraft, onReplySend, replyBody, thread],
   );
+
+  const submitDraft = useCallback(
+    async (mode: 'send' | 'save') => {
+      if (!draft || draftBusy) return;
+      const body = draftBody.trim();
+      if (!body) {
+        notify('Write a reply first.', 'error');
+        return;
+      }
+      setDraftBusy(mode);
+      try {
+        if (mode === 'send') {
+          if (onDraftSend) await onDraftSend(draft.draftId, body);
+        } else if (onDraftSave) {
+          await onDraftSave(draft.draftId, body);
+          setDraftSaved(true);
+        }
+      } finally {
+        setDraftBusy(null);
+      }
+    },
+    [draft, draftBody, draftBusy, notify, onDraftSave, onDraftSend],
+  );
+
+  const discardDraft = useCallback(async () => {
+    if (!draft || draftBusy || !onDraftDiscard) return;
+    setDraftBusy('discard');
+    try {
+      await onDraftDiscard(draft.draftId);
+    } finally {
+      setDraftBusy(null);
+    }
+  }, [draft, draftBusy, onDraftDiscard]);
 
   const downloadAttachment = useCallback(
     (attachment: MailAttachment) => {
@@ -809,6 +861,70 @@ export default function ThreadView({
                 </button>
               </div>
             ))}
+          </div>
+        ) : null}
+
+        {draft ? (
+          <div className="reply inline-draft" aria-label="Draft reply">
+            <div className="reply-head">
+              <FileText size={14} aria-hidden />
+              Draft
+              <span className="inline-draft-to">
+                to {(draft.to.length > 0 ? draft.to : ['recipients']).join(', ')}
+              </span>
+              <span className="act-spacer" />
+              <button
+                type="button"
+                className="inline-draft-trash"
+                onClick={() => void discardDraft()}
+                disabled={draftBusy !== null}
+                aria-label="Discard draft"
+                title="Discard draft"
+              >
+                {draftBusy === 'discard' ? <span className="spinner" aria-hidden /> : <Trash2 size={14} aria-hidden />}
+              </button>
+            </div>
+            <div className="reply-body">
+              <textarea
+                value={draftBody}
+                onChange={(event) => {
+                  setDraftBody(event.target.value);
+                  setDraftSaved(false);
+                }}
+                placeholder="Draft reply. Ctrl+Enter sends."
+                aria-label="Draft body"
+                onKeyDown={(event) => {
+                  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                    event.preventDefault();
+                    void submitDraft('send');
+                  }
+                }}
+              />
+              <div className="reply-actions">
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  onClick={() => void submitDraft('send')}
+                  disabled={draftBusy !== null || draftBody.trim().length === 0}
+                >
+                  {draftBusy === 'send' ? <span className="spinner" aria-hidden /> : <Send size={13} aria-hidden />}
+                  Send
+                </button>
+                {onDraftSave ? (
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => void submitDraft('save')}
+                    disabled={draftBusy !== null || draftBody.trim().length === 0}
+                  >
+                    {draftBusy === 'save' ? <span className="spinner" aria-hidden /> : null}
+                    Save
+                  </button>
+                ) : null}
+                <span className="act-spacer" />
+                {draftSaved ? <span className="inline-draft-status">Saved</span> : null}
+              </div>
+            </div>
           </div>
         ) : null}
 

@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { aiRewrite, type MailAccount, type RewriteStyle } from '@/lib/api';
+import { avatarInitials } from '@/lib/avatar';
 import {
   composeErrorMessage,
   deleteDraft,
@@ -949,6 +950,7 @@ export default function ComposeModal({
   const title = prefill?.draftId ? 'Edit draft' : prefill?.inReplyTo ? 'Reply' : 'New message';
   const scheduled = scheduleMode !== 'now';
   const fromOptions = accounts.length > 0 ? accounts.map((account) => account.email) : [from || defaultFrom].filter(Boolean);
+  const accountEmail = (from || defaultFrom || accounts[0]?.email || '').trim();
   const importanceLabel = importance === 'high' ? 'High importance' : importance === 'low' ? 'Low importance' : null;
 
   return (
@@ -988,6 +990,14 @@ export default function ComposeModal({
       >
         <div className="qc-titlebar">
           <span className="qc-title">{subject.trim() || title}</span>
+          {accountEmail ? (
+            <span className="qc-account-chip" title={`Sending as ${accountEmail}`}>
+              <span className="qc-account-avatar" aria-hidden>
+                {avatarInitials(accountEmail)}
+              </span>
+              <span className="qc-account-email">{accountEmail}</span>
+            </span>
+          ) : null}
           <div className="qc-title-actions">
             <button
               type="button"

@@ -33,6 +33,7 @@ import {
   ApiError,
   connectAccount,
   createDraft,
+  deleteDraft,
   UNAUTHORIZED_EVENT,
   getMe,
   getThread,
@@ -44,6 +45,7 @@ import {
   sendMail,
   setActiveAccountId,
   setOwnerId,
+  updateDraft,
   type AccountCredentials,
   type AuthSession,
   type MailAccount,
@@ -73,6 +75,7 @@ import {
   shortcutsEnabled,
   snoozeThreadUntil,
   updateLabel,
+  type FocusCounts,
   type Label,
   type LabelColor,
   type MailDensity,
@@ -220,6 +223,18 @@ function replySubject(subject: string): string {
   return /^re:/i.test(subject) ? subject : `Re: ${subject || '(no subject)'}`;
 }
 
+/** Newest draft linked to a conversation, by threadId or as a reply to one of its messages. */
+function findThreadDraft(items: MailDraft[], thread: MailThreadSummary): MailDraft | null {
+  const messageIds = new Set(thread.messages.map((message) => message.messageId).filter(Boolean));
+  const matches = items.filter(
+    (draft) =>
+      (draft.threadId && draft.threadId === thread.threadId) ||
+      (draft.inReplyTo && messageIds.has(draft.inReplyTo)),
+  );
+  if (matches.length === 0) return null;
+  return [...matches].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))[0] ?? null;
+}
+
 /**
  * Who a reply goes to. Replying to your own sent message addresses its original
  * recipients (so a reply from Sent never lands back in your inbox); otherwise the
@@ -291,11 +306,13 @@ export default function MailApp() {
 
   const [threads, setThreads] = useState<MailThread[]>([]);
   const [drafts, setDrafts] = useState<MailDraft[]>([]);
+  const [focusCounts, setFocusCounts] = useState<FocusCounts | undefined>(undefined);
   const [listLoading, setListLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [thread, setThread] = useState<MailThreadSummary | null>(null);
+  const [threadDraft, setThreadDraft] = useState<MailDraft | null>(null);
   const [threadLoading, setThreadLoading] = useState(false);
   const [threadError, setThreadError] = useState<string | null>(null);
   const [readerOpen, setReaderOpen] = useState(false);
@@ -366,6 +383,8 @@ export default function MailApp() {
     setActiveAccount(undefined);
     setThreads([]);
     setDrafts([]);
+    setFocusCounts(undefined);
+    setThreadDraft(null);
     setLabels([]);
     setViews([]);
     threadSeq.current += 1;
@@ -590,6 +609,7 @@ export default function MailApp() {
           if (seq !== listSeq.current) return;
           setDrafts(items);
           setThreads([]);
+          setFocusCounts(undefined);
         })
         .catch((cause: unknown) => {
           if (seq !== listSeq.current) return;
@@ -630,6 +650,7 @@ export default function MailApp() {
         if (seq !== listSeq.current) return;
         setThreads(page.threads);
         setHasMore(page.hasMore);
+        setFocusCounts(page.focusCounts);
         setDrafts([]);
       })
       .catch((cause: unknown) => {
@@ -637,6 +658,7 @@ export default function MailApp() {
         setListError(apiErrorMessage(cause, 'Load threads'));
         setThreads([]);
         setHasMore(false);
+        setFocusCounts(undefined);
       })
       .finally(() => {
         if (seq === listSeq.current) setListLoading(false);
@@ -727,6 +749,7 @@ export default function MailApp() {
       setSelectedId(item.threadId);
       setReaderOpen(true);
       setThread(null);
+      setThreadDraft(null);
       setThreadLoading(true);
       setThreadError(null);
       let loaded: MailThreadSummary | null;
@@ -740,8 +763,16 @@ export default function MailApp() {
         return;
       }
       if (seq !== threadSeq.current) return;
-      setThread(loaded);
+      const loadedThread = loaded;
+      setThread(loadedThread);
       setThreadLoading(false);
+      void listDrafts()
+        .then((items) => {
+          if (seq === threadSeq.current && loadedThread) setThreadDraft(findThreadDraft(items, loadedThread));
+        })
+        .catch(() => {
+          // Draft lookup is best effort; the thread still renders without an inline draft.
+        });
       if (!item.unread) return;
       // Marking read is best effort: a failure must not hide a thread that loaded fine.
       try {
@@ -773,11 +804,24 @@ export default function MailApp() {
       setSelectedId(threadId);
       setReaderOpen(true);
       setThread(null);
+      setThreadDraft(null);
       setThreadLoading(true);
       setThreadError(null);
       try {
         const loaded = await getThread(threadId);
-        if (seq === threadSeq.current) setThread(loaded);
+        if (seq === threadSeq.current) {
+          setThread(loaded);
+          if (loaded) {
+            const loadedThread: MailThreadSummary = loaded;
+            void listDrafts()
+              .then((items) => {
+                if (seq === threadSeq.current) setThreadDraft(findThreadDraft(items, loadedThread));
+              })
+              .catch(() => {
+                // Draft lookup is best effort; the thread still renders without an inline draft.
+              });
+          }
+        }
       } catch (cause) {
         if (seq === threadSeq.current) setThreadError(apiErrorMessage(cause, 'Load conversation'));
       } finally {
@@ -792,6 +836,7 @@ export default function MailApp() {
     setReaderOpen(false);
     setSelectedId(null);
     setThread(null);
+    setThreadDraft(null);
     setThreadLoading(false);
   }, []);
 
@@ -849,6 +894,7 @@ export default function MailApp() {
           threadSeq.current += 1;
           setSelectedId(null);
           setThread(null);
+          setThreadDraft(null);
           setReaderOpen(false);
         } else {
           await refreshThread();
@@ -888,6 +934,7 @@ export default function MailApp() {
       threadSeq.current += 1;
       setSelectedId(null);
       setThread(null);
+      setThreadDraft(null);
       setReaderOpen(false);
       reloadAll();
     } catch (cause) {
@@ -913,6 +960,7 @@ export default function MailApp() {
       threadSeq.current += 1;
       setSelectedId(null);
       setThread(null);
+      setThreadDraft(null);
       setReaderOpen(false);
       reloadAll();
     } catch (cause) {
@@ -940,6 +988,7 @@ export default function MailApp() {
         notify(`Snoozed until ${until.toLocaleString()}`, 'ok');
         setSelectedId(null);
         setThread(null);
+        setThreadDraft(null);
         setReaderOpen(false);
         reloadAll();
       } catch (cause) {
@@ -1010,19 +1059,74 @@ export default function MailApp() {
   const saveReplyDraft = useCallback(
     async (body: string) => {
       const payload = replyPayload(body);
-      if (!payload) {
+      if (!payload || !thread) {
         notify('Nothing to save.', 'error');
         return;
       }
+      const seq = threadSeq.current;
       try {
-        await createDraft(payload);
+        const draft = await createDraft({ ...payload, threadId: thread.threadId });
+        if (seq === threadSeq.current) setThreadDraft(draft);
         notify('Reply saved to Drafts.', 'ok');
         void refreshCounts();
       } catch (cause) {
         notify(cause instanceof Error ? cause.message : 'Draft save failed', 'error');
       }
     },
+    [notify, refreshCounts, replyPayload, thread],
+  );
+
+  const sendThreadDraft = useCallback(
+    async (draftId: string, body: string) => {
+      const payload = replyPayload(body);
+      if (!payload) {
+        notify('Nothing to reply to.', 'error');
+        return;
+      }
+      try {
+        await sendMail({ ...payload, draftId });
+        setThreadDraft((current) => (current?.draftId === draftId ? null : current));
+        notify('Email sent', 'ok');
+        await refreshThread();
+        reloadAll();
+      } catch (cause) {
+        notify(cause instanceof Error ? cause.message : 'Reply failed', 'error');
+      }
+    },
+    [notify, reloadAll, refreshThread, replyPayload],
+  );
+
+  const saveThreadDraft = useCallback(
+    async (draftId: string, body: string) => {
+      const payload = replyPayload(body);
+      if (!payload) {
+        notify('Nothing to save.', 'error');
+        return;
+      }
+      try {
+        const updated = await updateDraft(draftId, payload);
+        setThreadDraft((current) => (current?.draftId === draftId ? updated : current));
+        notify('Draft saved', 'ok');
+        void refreshCounts();
+      } catch (cause) {
+        notify(apiErrorMessage(cause, 'Save draft'), 'error');
+      }
+    },
     [notify, refreshCounts, replyPayload],
+  );
+
+  const discardThreadDraft = useCallback(
+    async (draftId: string) => {
+      try {
+        await deleteDraft(draftId);
+        setThreadDraft((current) => (current?.draftId === draftId ? null : current));
+        notify('Draft discarded', 'ok');
+        void refreshCounts();
+      } catch (cause) {
+        notify(apiErrorMessage(cause, 'Discard draft'), 'error');
+      }
+    },
+    [notify, refreshCounts],
   );
 
   const openCompose = useCallback((prefill: ComposePrefill | null = null) => {
@@ -2105,6 +2209,7 @@ export default function MailApp() {
             error={listError}
             query={query}
             focus={focus}
+            focusCounts={focusCounts}
             selectedId={selectedId}
             onQueryChange={handleMailQueryChange}
             onFocusChange={setFocus}
@@ -2158,6 +2263,10 @@ export default function MailApp() {
             onCategory={(next) => void changeCategory(next)}
             onReplySend={sendReply}
             onReplyDraft={saveReplyDraft}
+            draft={threadDraft}
+            onDraftSend={sendThreadDraft}
+            onDraftSave={saveThreadDraft}
+            onDraftDiscard={discardThreadDraft}
             onReplyAll={openComposeReplyAll}
             onForward={openComposeForward}
             replyToLabel={replyToLabel}

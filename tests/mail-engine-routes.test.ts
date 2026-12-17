@@ -90,6 +90,40 @@ describe('mail engine routes', { timeout: 20_000 }, () => {
     expect((await call(url, '/v1/mail/threads?limit=-1', { token: bob })).status).toBe(400);
   });
 
+  it('reports focus counts for the list filters independent of the focus tab', async () => {
+    const { url, alice, bob } = await setup();
+    const promo = await call(url, '/v1/mail/send', {
+      token: alice,
+      body: { to: ['bob@quantmail.in'], subject: '50% off flash sale', body: 'Limited time offer' },
+    });
+    expect(promo.status).toBe(201);
+
+    const res = await call(url, '/v1/mail/threads?folder=INBOX&limit=1', { token: bob });
+    expect(res.status).toBe(200);
+    const page = (await res.json()) as {
+      threads: Thread[];
+      total: number;
+      focusCounts: { all: number; focused: number; other: number };
+    };
+    expect(page.focusCounts).toEqual({ all: page.total, focused: page.total - 1, other: 1 });
+
+    const focused = await call(url, '/v1/mail/threads?folder=INBOX&focus=FOCUSED', { token: bob });
+    const focusedJson = (await focused.json()) as {
+      threads: Array<Thread & { focus: string }>;
+      focusCounts: { all: number; focused: number; other: number };
+    };
+    expect(focusedJson.focusCounts).toEqual(page.focusCounts);
+    expect(focusedJson.threads.every((t) => t.focus === 'FOCUSED')).toBe(true);
+
+    const other = await call(url, '/v1/mail/threads?folder=INBOX&focus=OTHER', { token: bob });
+    const otherJson = (await other.json()) as {
+      threads: Array<Thread & { focus: string }>;
+      focusCounts: { all: number; focused: number; other: number };
+    };
+    expect(otherJson.focusCounts).toEqual(page.focusCounts);
+    expect(otherJson.threads.map((t) => t.subject)).toEqual(['50% off flash sale']);
+  });
+
   it('adds and removes labels and filters threads by label', async () => {
     const { url, bob } = await setup();
     const target = (await threads(url, bob)).threads.find((t) => t.subject === 'Lunch plan')!;

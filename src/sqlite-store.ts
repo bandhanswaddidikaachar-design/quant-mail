@@ -1009,6 +1009,25 @@ export class SqliteMailStore {
     return toNumber(row?.count);
   }
 
+  /**
+   * Focus-tab counts for the same filters as listThreads. The `focus` filter is
+   * ignored so callers get the stable totals behind All / Focused / Other.
+   */
+  countThreadsByFocus(filters: SqliteThreadQueryFilters = {}): { all: number; focused: number; other: number } {
+    const { focus: _focus, limit: _limit, offset: _offset, ...rest } = filters;
+    const { where, params } = this.buildThreadWhere(rest);
+    const sql = `SELECT focus, COUNT(*) AS count FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} GROUP BY focus`;
+    const rows = this.db.prepare(sql).all(...params) as Row[];
+    let focused = 0;
+    let other = 0;
+    for (const row of rows) {
+      const count = toNumber(row.count);
+      if (toText(row.focus) === 'FOCUSED') focused += count;
+      else other += count;
+    }
+    return { all: focused + other, focused, other };
+  }
+
   /** Adds/removes labels on an owner's thread. Returns null when the thread does not exist. */
   setThreadLabels(
     threadId: string,

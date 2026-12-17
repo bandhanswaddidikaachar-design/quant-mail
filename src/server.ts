@@ -4091,6 +4091,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           ownerId && typeof inbox.countThreads === 'function'
             ? inbox.countThreads(ownerId, threadFilters)
             : threads.length;
+        const { focus: _focusIgnored, ...focusCountFilters } = threadFilters;
+        let focusCounts =
+          typeof inbox.countFocusBuckets === 'function'
+            ? inbox.countFocusBuckets(ownerId ?? '', focusCountFilters)
+            : { all: total, focused: 0, other: 0 };
 
         if (threads.length === 0 && sqliteStore && ownerId) {
           try {
@@ -4130,13 +4135,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
                 messages: [],
               }));
               total = threads.length;
+              if (typeof sqliteStore.countThreadsByFocus === 'function') {
+                focusCounts = sqliteStore.countThreadsByFocus({
+                  ownerId,
+                  folder: folderParam as any,
+                  ...(excludeFolders.length > 0 ? { excludeFolders } : {}),
+                  category: categoryParam as any,
+                  flaggedOnly,
+                  q,
+                  ...(unreadFilter ? { unreadOnly: true } : {}),
+                  ...(hasAttachmentsFilter ? { hasAttachments: true } : {}),
+                  ...(label ? { label } : {}),
+                  ...(pinnedFilter ? { pinned: true } : {}),
+                  ...(mentionNeedles ? { mentions: mentionNeedles } : {}),
+                } as any);
+              }
             }
           } catch {
             // Ignore SQLite fallback errors
           }
         }
 
-        sendJson(res, 200, { threads, total });
+        sendJson(res, 200, { threads, total, focusCounts });
         return;
       }
 

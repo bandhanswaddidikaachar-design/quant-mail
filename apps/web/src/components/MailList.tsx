@@ -51,6 +51,7 @@ import {
   patchThreadState,
   setThreadLabels,
   snoozeThreadUntil,
+  type FocusCounts,
   type HoverActionKey,
   type Label,
   type MailThread,
@@ -104,6 +105,7 @@ interface MailListProps {
   error: string | null;
   query: string;
   focus: FocusFilter;
+  focusCounts?: FocusCounts;
   selectedId: string | null;
   onQueryChange: (query: string) => void;
   onFocusChange: (focus: FocusFilter) => void;
@@ -316,6 +318,7 @@ export default function MailList({
   error,
   query,
   focus,
+  focusCounts,
   selectedId,
   onQueryChange,
   onFocusChange,
@@ -1402,18 +1405,27 @@ export default function MailList({
             </div>
 
             <div className="focus-tabs" role="tablist" aria-label="Inbox focus">
-              {FOCUS_TABS.map((tab) => (
-                <button
-                  key={tab.label}
-                  type="button"
-                  role="tab"
-                  className="focus-tab"
-                  aria-selected={focus === tab.value}
-                  onClick={() => onFocusChange(tab.value)}
-                >
-                  {tab.label}
-                </button>
-              ))}
+              {FOCUS_TABS.map((tab) => {
+                const count =
+                  tab.value === '' ? focusCounts?.all : tab.value === 'FOCUSED' ? focusCounts?.focused : focusCounts?.other;
+                return (
+                  <button
+                    key={tab.label}
+                    type="button"
+                    role="tab"
+                    className="focus-tab"
+                    aria-selected={focus === tab.value}
+                    onClick={() => onFocusChange(tab.value)}
+                  >
+                    {tab.label}
+                    {typeof count === 'number' ? (
+                      <span className="focus-tab-count" aria-label={`${count} conversations`}>
+                        {count}
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })}
             </div>
 
             {onFiltersChange ? (

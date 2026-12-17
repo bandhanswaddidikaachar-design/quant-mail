@@ -282,6 +282,7 @@ export interface SendPayload {
   inReplyTo?: string;
   references?: string[];
   draftId?: string;
+  threadId?: string;
   scheduledAt?: string;
   attachments?: Array<{ filename: string; contentType: string; sizeBytes: number; contentBase64: string }>;
 }

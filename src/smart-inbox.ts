@@ -1500,6 +1500,28 @@ export class SmartInboxEngine {
     return this.matchThreads({ ...filters, ownerId }).length;
   }
 
+  /**
+   * Focus-tab counts for the current list filters. Any `focus` filter is ignored so
+   * the badge totals stay stable while the user switches between All / Focused / Other.
+   */
+  countFocusBuckets(
+    ownerId: string,
+    filters: ThreadQueryFilters = {},
+  ): { all: number; focused: number; other: number } {
+    const matched = this.matchThreads({
+      ...filters,
+      ownerId,
+      focus: undefined,
+      limit: undefined,
+      offset: undefined,
+    });
+    let focused = 0;
+    for (const thread of matched) {
+      if (thread.focus === 'FOCUSED') focused += 1;
+    }
+    return { all: matched.length, focused, other: matched.length - focused };
+  }
+
   private matchThreads(filters: ThreadQueryFilters): MailThreadSummary[] {
     const query = filters.q?.trim().toLowerCase() ?? '';
     const label = filters.label?.trim().toLowerCase() ?? '';

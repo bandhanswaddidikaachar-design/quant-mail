@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setOwnerId } from './api';
-import { emptyFolder } from './api-mail';
+import { emptyFolder, searchThreadsPage } from './api-mail';
 
 function stubFetch(status: number, body: unknown) {
   const fetchMock = vi.fn(async () =>
@@ -42,5 +42,39 @@ describe('emptyFolder', () => {
     stubFetch(400, { error: { code: 'INVALID_FOLDER', message: 'Only TRASH and SPAM can be emptied' } });
 
     await expect(emptyFolder('TRASH')).rejects.toMatchObject({ code: 'INVALID_FOLDER', status: 400 });
+  });
+});
+
+describe('searchThreadsPage focus counts', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('passes through focusCounts when the server reports them', async () => {
+    setOwnerId('owner@quantmail.in');
+    const fetchMock = stubFetch(200, {
+      threads: [{ threadId: 't1' }],
+      focusCounts: { all: 12, focused: 9, other: 3 },
+    });
+
+    const page = await searchThreadsPage({ folder: 'INBOX', limit: 50 });
+
+    expect(page.threads).toHaveLength(1);
+    expect(page.focusCounts).toEqual({ all: 12, focused: 9, other: 3 });
+    const [url] = fetchMock.mock.calls[0] as unknown as [string];
+    expect(url).toContain('/v1/mail/threads?');
+    expect(url).toContain('folder=INBOX');
+  });
+
+  it('stays backwards compatible when focusCounts is missing or malformed', async () => {
+    setOwnerId('owner@quantmail.in');
+    stubFetch(200, { threads: [] });
+    const missing = await searchThreadsPage({ limit: 50 });
+    expect(missing.threads).toEqual([]);
+    expect(missing.focusCounts).toBeUndefined();
+
+    stubFetch(200, { threads: [], focusCounts: { all: 'many' } });
+    const malformed = await searchThreadsPage({ limit: 50 });
+    expect(malformed.focusCounts).toBeUndefined();
   });
 });

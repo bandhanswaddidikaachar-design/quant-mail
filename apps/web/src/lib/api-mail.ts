@@ -208,11 +208,46 @@ export function threadSearchParams(options: ThreadSearchOptions): URLSearchParam
   return params;
 }
 
-export async function searchThreads(options: ThreadSearchOptions = {}): Promise<MailThread[]> {
-  const data = await request<{ threads?: MailThread[] }>(
+export interface FocusCounts {
+  all: number;
+  focused: number;
+  other: number;
+}
+
+function parseFocusCounts(raw: unknown): FocusCounts | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const rec = raw as Record<string, unknown>;
+  const all = Number(rec.all);
+  const focused = Number(rec.focused);
+  const other = Number(rec.other);
+  if (![all, focused, other].every((value) => Number.isFinite(value) && value >= 0)) return undefined;
+  return {
+    all: Math.trunc(all),
+    focused: Math.trunc(focused),
+    other: Math.trunc(other),
+  };
+}
+
+export interface ThreadSearchResponse {
+  threads: MailThread[];
+  focusCounts?: FocusCounts;
+}
+
+/** Thread list plus the optional server-computed focus tab counts. */
+export async function searchThreadsWithCounts(options: ThreadSearchOptions = {}): Promise<ThreadSearchResponse> {
+  const data = await request<{ threads?: MailThread[]; focusCounts?: unknown }>(
     `/v1/mail/threads?${threadSearchParams(options).toString()}`,
   );
-  return Array.isArray(data?.threads) ? data.threads : [];
+  const focusCounts = parseFocusCounts(data?.focusCounts);
+  return {
+    threads: Array.isArray(data?.threads) ? data.threads : [],
+    ...(focusCounts ? { focusCounts } : {}),
+  };
+}
+
+export async function searchThreads(options: ThreadSearchOptions = {}): Promise<MailThread[]> {
+  const { threads } = await searchThreadsWithCounts(options);
+  return threads;
 }
 
 export interface ThreadPage {
@@ -220,13 +255,21 @@ export interface ThreadPage {
   offset: number;
   limit: number;
   hasMore: boolean;
+  /** Present when the server reports All / Focused / Other totals for the same filters. */
+  focusCounts?: FocusCounts;
 }
 
 /** Paginated search: `hasMore` is true when the server filled the whole page. */
 export async function searchThreadsPage(options: ThreadSearchOptions & { limit: number }): Promise<ThreadPage> {
   const offset = Math.max(0, options.offset ?? 0);
-  const threads = await searchThreads({ ...options, offset });
-  return { threads, offset, limit: options.limit, hasMore: threads.length >= options.limit };
+  const { threads, focusCounts } = await searchThreadsWithCounts({ ...options, offset });
+  return {
+    threads,
+    offset,
+    limit: options.limit,
+    hasMore: threads.length >= options.limit,
+    ...(focusCounts ? { focusCounts } : {}),
+  };
 }
 
 export async function patchThreadState(
