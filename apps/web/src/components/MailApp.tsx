@@ -333,6 +333,11 @@ export default function MailApp() {
   const [paletteIndex, setPaletteIndex] = useState(0);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [chromeHidden, setChromeHidden] = useState(false);
+
+  useEffect(() => {
+    setChromeHidden(false);
+  }, [view, folderKey, readerOpen, navDrawerOpen, composeOpen, settingsOpen, paletteOpen]);
 
   // Browser Back / a #module link changes the app behind the modal; close Settings so it doesn't linger over it.
   useEffect(() => {
@@ -1838,7 +1843,11 @@ export default function MailApp() {
   const paneClass = view === 'mail' ? ` rp-${readingPane}` : '';
 
   return (
-    <div className={`qm-suite${view === 'mail' ? ' is-mail' : ''}`} data-module={view}>
+    <div
+      className={`qm-suite${view === 'mail' ? ' is-mail' : ''}`}
+      data-module={view}
+      data-chrome-hidden={chromeHidden && view === 'mail' && !readerOpen && !navDrawerOpen ? 'true' : undefined}
+    >
       <TopBar
         module={view}
         userName={userName || activeAccount?.displayName || ''}
@@ -2250,6 +2259,8 @@ export default function MailApp() {
                 ? () => setEmptyTarget(folderKey)
                 : undefined
             }
+            chromeHidden={chromeHidden}
+            onChromeHiddenChange={setChromeHidden}
           />
 
           {readerOpen ? <div className="reader-scrim" onClick={closeReader} aria-hidden /> : null}

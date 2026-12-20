@@ -69,6 +69,7 @@ import {
   resolveSwipeAction,
   type SwipeIntent,
 } from '@/lib/swipe-physics';
+import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 
 export type FocusFilter = '' | InboxFocus;
 
@@ -135,6 +136,10 @@ interface MailListProps {
   onEmptyFolder?: () => void;
   /** Opens a blank composer from the empty-inbox state. */
   onCompose?: () => void;
+  /** Whether mobile chrome is currently retracted by scrolling. */
+  chromeHidden?: boolean;
+  /** Notifies parent shell when mobile scroll crosses the hide/show hysteresis threshold. */
+  onChromeHiddenChange?: (hidden: boolean) => void;
 }
 
 const SAVE_LABEL_NAME = 'Saved';
@@ -346,6 +351,8 @@ export default function MailList({
   emptyHint,
   onEmptyFolder,
   onCompose,
+  chromeHidden = false,
+  onChromeHiddenChange,
 }: MailListProps) {
   const [overrides, setOverrides] = useState<Record<string, ThreadOverride>>({});
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => new Set());
@@ -358,11 +365,15 @@ export default function MailList({
   const [fromDraft, setFromDraft] = useState(filters.from);
   const [swipeState, setSwipeState] = useState<{ threadId: string; offsetX: number } | null>(null);
   const [pullOffset, setPullOffset] = useState(0);
+  const [searchFocused, setSearchFocused] = useState(false);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const rowMenuRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollChromeRef = useRef(createScrollChromeState());
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressFiredRef = useRef(false);
   const prevSelectedIdRef = useRef<string | null>(selectedId);
   const swipeGestureRef = useRef<{
     threadId: string;
@@ -1063,40 +1074,114 @@ export default function MailList({
     [hideThreads, runBatch, unhideThreads],
   );
 
-  const handleRowTouchStart = useCallback((event: React.TouchEvent<HTMLDivElement>, thread: MailThread) => {
-    const touch = event.touches[0];
-    if (!touch) return;
-    swipeGestureRef.current = {
-      threadId: thread.threadId,
-      startX: touch.clientX,
-      startY: touch.clientY,
-      intent: 'pending',
-      offsetX: 0,
-      folder: thread.folder,
-    };
+  useEffect(() => {
+    if (selectionCount > 0 || searchFocused) {
+      const wasHidden = scrollChromeRef.current.hidden;
+      scrollChromeRef.current = createScrollChromeState();
+      if (wasHidden) onChromeHiddenChange?.(false);
+    }
+  }, [onChromeHiddenChange, searchFocused, selectionCount]);
+
+  useEffect(() => {
+    scrollChromeRef.current = createScrollChromeState();
+    onChromeHiddenChange?.(false);
+  }, [onChromeHiddenChange, subtitle, title]);
+
+  useEffect(
+    () => () => {
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const clearLongPress = useCallback(() => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
   }, []);
 
-  const handleRowTouchMove = useCallback((event: React.TouchEvent<HTMLDivElement>, thread: MailThread) => {
-    const gesture = swipeGestureRef.current;
-    const touch = event.touches[0];
-    if (!gesture || !touch || gesture.threadId !== thread.threadId) return;
-    const dx = touch.clientX - gesture.startX;
-    const dy = touch.clientY - gesture.startY;
-    if (gesture.intent === 'pending') {
-      const nextIntent = detectSwipeIntent(dx, dy);
-      gesture.intent = nextIntent;
-      if (nextIntent === 'vertical') return;
-    }
-    if (gesture.intent !== 'horizontal') return;
-    const offsetX = computeSwipeOffset(dx);
-    gesture.offsetX = offsetX;
-    setSwipeState({ threadId: thread.threadId, offsetX });
-  }, []);
+  const handleListScroll = useCallback(
+    (event: React.UIEvent<HTMLDivElement>) => {
+      const prev = scrollChromeRef.current;
+      const next = stepScrollChrome(prev, event.currentTarget.scrollTop, {
+        lockedVisible: selectionCount > 0 || searchFocused,
+      });
+      scrollChromeRef.current = next;
+      if (next.hidden !== prev.hidden) {
+        onChromeHiddenChange?.(next.hidden);
+      }
+    },
+    [onChromeHiddenChange, searchFocused, selectionCount],
+  );
+
+  const handleRowTouchStart = useCallback(
+    (event: React.TouchEvent<HTMLDivElement>, thread: MailThread) => {
+      const touch = event.touches[0];
+      if (!touch) return;
+      clearLongPress();
+      longPressFiredRef.current = false;
+      swipeGestureRef.current = {
+        threadId: thread.threadId,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        intent: 'pending',
+        offsetX: 0,
+        folder: thread.folder,
+      };
+      longPressTimerRef.current = window.setTimeout(() => {
+        longPressTimerRef.current = null;
+        longPressFiredRef.current = true;
+        swipeSuppressClickRef.current = true;
+        window.setTimeout(() => {
+          swipeSuppressClickRef.current = false;
+        }, 320);
+        try {
+          navigator.vibrate?.(12);
+        } catch {
+          // Vibration API is optional.
+        }
+        toggleSelected(thread.threadId);
+      }, 420);
+    },
+    [clearLongPress, toggleSelected],
+  );
+
+  const handleRowTouchMove = useCallback(
+    (event: React.TouchEvent<HTMLDivElement>, thread: MailThread) => {
+      const gesture = swipeGestureRef.current;
+      const touch = event.touches[0];
+      if (!gesture || !touch || gesture.threadId !== thread.threadId) return;
+      const dx = touch.clientX - gesture.startX;
+      const dy = touch.clientY - gesture.startY;
+      if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
+        clearLongPress();
+      }
+      if (gesture.intent === 'pending') {
+        const nextIntent = detectSwipeIntent(dx, dy);
+        gesture.intent = nextIntent;
+        if (nextIntent === 'vertical') return;
+      }
+      if (gesture.intent !== 'horizontal') return;
+      const offsetX = computeSwipeOffset(dx);
+      gesture.offsetX = offsetX;
+      setSwipeState({ threadId: thread.threadId, offsetX });
+    },
+    [clearLongPress],
+  );
 
   const finishRowSwipe = useCallback(
     (thread: MailThread) => {
+      clearLongPress();
       const gesture = swipeGestureRef.current;
       swipeGestureRef.current = null;
+      if (longPressFiredRef.current) {
+        longPressFiredRef.current = false;
+        setSwipeState((current) => (current?.threadId === thread.threadId ? null : current));
+        return;
+      }
       if (!gesture || gesture.threadId !== thread.threadId) return;
       const finalX = gesture.offsetX;
       setSwipeState((current) => (current?.threadId === thread.threadId ? null : current));
@@ -1110,7 +1195,7 @@ export default function MailList({
       else if (action === 'trash') runHoverAction('trash', thread);
       else if (action === 'read') runHoverAction('read', thread);
     },
-    [runHoverAction],
+    [clearLongPress, runHoverAction],
   );
 
   const handleListTouchStart = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
@@ -1234,9 +1319,15 @@ export default function MailList({
   const emptyTitle = emptyCopy[emptyKind].title;
   const emptySubtext = emptyHint ?? emptyCopy[emptyKind].text;
 
+  const isChromeHidden = chromeHidden && selectionCount === 0 && !searchFocused;
+
   return (
-    <section className="pane list" aria-label="Thread list">
-      <div className="list-head">
+    <section
+      className="pane list"
+      aria-label="Thread list"
+      data-chrome-hidden={isChromeHidden ? 'true' : undefined}
+    >
+      <div className="list-head" data-chrome-hidden={isChromeHidden ? 'true' : undefined}>
         {selectionCount > 0 ? (
           <div className="batch-bar">
             <div className="batch-head">
@@ -1497,6 +1588,8 @@ export default function MailList({
                 aria-label="Search mail"
                 spellCheck={false}
                 autoComplete="off"
+                onFocus={() => setSearchFocused(true)}
+                onBlur={() => setSearchFocused(false)}
               />
               {query.length > 0 ? (
                 <button
@@ -1660,6 +1753,7 @@ export default function MailList({
         className="list-scroll"
         role="list"
         aria-label="Threads"
+        onScroll={handleListScroll}
         onTouchStart={handleListTouchStart}
         onTouchMove={handleListTouchMove}
         onTouchEnd={handleListTouchEnd}
@@ -1799,6 +1893,11 @@ export default function MailList({
                   onTouchCancel={() => finishRowSwipe(thread)}
                   onClick={() => {
                     if (swipeSuppressClickRef.current) return;
+                    if (selectionCount > 0) {
+                      setHighlightIndex(index);
+                      toggleSelected(thread.threadId);
+                      return;
+                    }
                     onSelect(thread);
                   }}
                   title={thread.subject || '(no subject)'}
@@ -1818,9 +1917,19 @@ export default function MailList({
                     {selected ? <Check size={11} strokeWidth={3} aria-hidden /> : null}
                   </button>
 
-                  <span className={`thread-avatar tone-${avatarTone(sender)}`} aria-hidden>
-                    {avatarInitials(sender)}
-                  </span>
+                  <button
+                    type="button"
+                    className={`thread-avatar tone-${avatarTone(sender)}${selected ? ' is-checked' : ''}`}
+                    aria-label={selected ? `Deselect ${sender}` : `Select ${sender}`}
+                    aria-pressed={selected}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      setHighlightIndex(index);
+                      toggleSelected(thread.threadId);
+                    }}
+                  >
+                    {selected ? <Check size={15} strokeWidth={2.75} aria-hidden /> : avatarInitials(sender)}
+                  </button>
 
                   <div className="thread-body">
                     <div className="thread-top">

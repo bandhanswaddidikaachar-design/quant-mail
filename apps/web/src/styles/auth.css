@@ -18,13 +18,30 @@
 }
 
 .auth-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
   height: 52px;
   padding: 0 12px;
+  background: transparent;
   border-bottom: 1px solid var(--border-soft);
   flex-shrink: 0;
+  transition: transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease, background-color 180ms ease, border-color 180ms ease;
+}
+
+.auth-page[data-scrolled='true'] .auth-topbar {
+  background: color-mix(in srgb, var(--obsidian) 86%, transparent);
+  backdrop-filter: blur(10px) saturate(130%);
+  -webkit-backdrop-filter: blur(10px) saturate(130%);
+}
+
+.auth-page[data-topbar-hidden='true'] .auth-topbar {
+  transform: translateY(-100%);
+  opacity: 0;
+  pointer-events: none;
 }
 
 .auth-icon-btn,
@@ -38,6 +55,12 @@
   cursor: pointer;
   border-radius: var(--radius-sm);
   text-decoration: none;
+  transition: transform 120ms cubic-bezier(.2, .8, .2, 1), background-color 140ms ease, color 140ms ease;
+}
+
+.auth-icon-btn:active,
+.auth-reveal:active {
+  transform: scale(0.95);
 }
 
 .auth-icon-btn {
@@ -372,7 +395,13 @@
   font-weight: 600;
   font-family: inherit;
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+  transition: transform 120ms cubic-bezier(.2, .8, .2, 1), background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.auth-primary:active:not(:disabled),
+.auth-secondary:active:not(:disabled),
+.auth-passkey:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .auth-primary {
@@ -888,7 +917,13 @@
   }
 
   .auth-field-box,
-  .auth-field-box label {
+  .auth-field-box label,
+  .auth-topbar,
+  .auth-primary,
+  .auth-secondary,
+  .auth-passkey,
+  .auth-icon-btn,
+  .auth-reveal {
     transition: none;
   }
 }

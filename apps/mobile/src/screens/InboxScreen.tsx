@@ -57,6 +57,11 @@ import { withDateHeaders } from '../lib/thread-groups';
 import type { DateGroup } from '../lib/thread-groups';
 import type { MailLabel, MailView, MoveFolder, ThreadListQuery } from '../lib/api-mail';
 import { storage } from '../lib/storage';
+import {
+  createMobileScrollChromeState,
+  stepMobileScrollChrome,
+  useScrollChrome,
+} from '../lib/scroll-chrome';
 import { sendMail } from '../lib/api-compose';
 import {
   countOutbox,
@@ -204,6 +209,10 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const styles = useStyles();
+  const { chromeAnim, chromeHidden, setChromeHidden } = useScrollChrome();
+  const [headerHeight, setHeaderHeight] = useState(148);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const scrollChromeRef = useRef(createMobileScrollChromeState());
 
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
@@ -268,6 +277,30 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const isDrafts = folder === 'DRAFTS';
   const filtersApply = folder === 'INBOX' && activeViewId === null && activeLabelId === null;
   const isSelectionMode = selectedIds.size > 0;
+  const chromeLocked = isSelectionMode || searchFocused || query.length > 0 || drawerOpen || filterOpen;
+
+  useEffect(() => {
+    if (chromeLocked) {
+      scrollChromeRef.current = createMobileScrollChromeState();
+      setChromeHidden(false);
+    }
+  }, [chromeLocked, setChromeHidden]);
+
+  useEffect(() => {
+    scrollChromeRef.current = createMobileScrollChromeState();
+    setChromeHidden(false);
+  }, [folder, activeAccountId, setChromeHidden]);
+
+  const handleListScroll = useCallback(
+    (event: any) => {
+      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
+      const next = stepMobileScrollChrome(scrollChromeRef.current, y, chromeLocked);
+      const changed = next.hidden !== scrollChromeRef.current.hidden;
+      scrollChromeRef.current = next;
+      if (changed) setChromeHidden(next.hidden);
+    },
+    [chromeLocked, setChromeHidden],
+  );
   const activeAccount = accounts.find((account) => account.accountId === activeAccountId) ?? null;
   const activeFilterCount = filtersApply
     ? (category !== 'ALL' ? 1 : 0) + (focus !== 'ALL' ? 1 : 0)
@@ -1659,11 +1692,29 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     );
   };
 
+  const topChromeTranslateY = chromeAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, -Math.max(headerHeight, 120)],
+  });
+  const topChromeOpacity = chromeAnim.interpolate({
+    inputRange: [0, 0.85, 1],
+    outputRange: [1, 0.25, 0],
+  });
+  const searchPillTranslateY = chromeAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 72],
+  });
+  const searchPillOpacity = chromeAnim.interpolate({
+    inputRange: [0, 0.7, 1],
+    outputRange: [1, 0.2, 0],
+  });
+  const composeDropY = chromeAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 44],
+  });
+
   return (
     <View style={styles.screen}>
-      {renderHeader()}
-      {!isSelectionMode ? renderChips() : null}
-
       <FlatList
         data={rows}
         keyExtractor={(row: ListRow) => row.key}
@@ -1677,6 +1728,8 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
             </View>
           ) : null
         }
+        onScroll={handleListScroll}
+        scrollEventThrottle={16}
         onEndReached={() => void loadMore()}
         onEndReachedThreshold={0.4}
         refreshControl={
@@ -1686,17 +1739,39 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
             tintColor={colors.accent}
             colors={[colors.accent]}
             progressBackgroundColor={colors.surfaceElevated}
+            progressViewOffset={headerHeight}
           />
         }
-        contentContainerStyle={styles.listContent}
+        contentContainerStyle={[styles.listContent, { paddingTop: headerHeight }]}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
       />
 
+      <rn.Animated.View
+        pointerEvents={chromeHidden && !chromeLocked ? 'none' : 'auto'}
+        onLayout={(event: any) => {
+          const h = Math.round(event?.nativeEvent?.layout?.height ?? 0);
+          if (h > 40 && Math.abs(h - headerHeight) > 2) setHeaderHeight(h);
+        }}
+        style={{
+          position: 'absolute',
+          top: 0,
+          left: 0,
+          right: 0,
+          zIndex: 12,
+          backgroundColor: colors.headerBackground,
+          transform: [{ translateY: topChromeTranslateY }],
+          opacity: topChromeOpacity,
+        }}
+      >
+        {renderHeader()}
+        {!isSelectionMode ? renderChips() : null}
+      </rn.Animated.View>
+
       {undoBar ? (
         <View
-          style={[styles.undoBar, { bottom: isSelectionMode ? insets.bottom + 16 : 84 }]}
+          style={[styles.undoBar, { bottom: isSelectionMode ? insets.bottom + 16 : 84 + TAB_BAR_HEIGHT }]}
           accessibilityLiveRegion="polite"
         >
           <Text style={styles.undoText} numberOfLines={1}>
@@ -1715,12 +1790,23 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
       ) : null}
 
       {!isSelectionMode ? (
-        <rn.Animated.View style={[styles.bottomBar, { transform: [{ translateY: lift }] }]}>
-          <View style={styles.searchPill}>
+        <rn.Animated.View style={[styles.bottomBar, { bottom: TAB_BAR_HEIGHT + insets.bottom + spacing.md, transform: [{ translateY: lift }] }]}>
+          <rn.Animated.View
+            pointerEvents={chromeHidden && !chromeLocked ? 'none' : 'auto'}
+            style={[
+              styles.searchPill,
+              {
+                opacity: searchPillOpacity,
+                transform: [{ translateY: searchPillTranslateY }],
+              },
+            ]}
+          >
             <Search size={16} color={colors.muted} />
             <TextInput
               value={query}
               onChangeText={setQuery}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
               placeholder={`Search ${viewTitle.toLowerCase()}`}
               placeholderTextColor={colors.muted}
               style={styles.searchInput}
@@ -1739,16 +1825,19 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
                 <X size={15} color={colors.muted} />
               </TouchableOpacity>
             ) : null}
-          </View>
+          </rn.Animated.View>
 
-          <TouchableOpacity
-            style={styles.composeButton}
-            onPress={() => navigation.navigate('Compose', {})}
-            accessibilityRole="button"
-            accessibilityLabel="Compose new message"
-          >
-            <SquarePen size={22} color={colors.onBrand} />
-          </TouchableOpacity>
+          <rn.Animated.View style={{ transform: [{ translateY: composeDropY }] }}>
+            <TouchableOpacity
+              activeOpacity={0.85}
+              style={styles.composeButton}
+              onPress={() => navigation.navigate('Compose', {})}
+              accessibilityRole="button"
+              accessibilityLabel="Compose new message"
+            >
+              <SquarePen size={22} color={colors.onBrand} />
+            </TouchableOpacity>
+          </rn.Animated.View>
         </rn.Animated.View>
       ) : null}
 

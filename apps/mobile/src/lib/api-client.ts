@@ -716,10 +716,15 @@ export class ApiClient {
   /**
    * Signs in an existing user with a @quantmail.in address, handle or recovery email.
    */
-  async login(identifier: string, password: string): Promise<AuthSessionResponse> {
+  async login(identifier: string, password: string, totpCode?: string): Promise<AuthSessionResponse> {
+    const body: Record<string, string> = {
+      identifier: identifier.trim().toLowerCase(),
+      password,
+    };
+    if (totpCode && totpCode.trim()) body.totpCode = totpCode.trim();
     const res = await this.request<AuthSessionResponse & { accounts?: Account[] }>('/v1/auth/login', {
       method: 'POST',
-      body: { identifier: identifier.trim().toLowerCase(), password },
+      body,
     });
     return this.persistSession(res, res.accounts ?? []);
   }

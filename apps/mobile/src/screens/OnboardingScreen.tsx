@@ -36,6 +36,7 @@ type Step =
   | 'welcome'
   | 'signin-id'
   | 'signin-password'
+  | 'signin-totp'
   | 'reset-id'
   | 'reset-code'
   | 'su-handle'
@@ -53,6 +54,7 @@ const HANDLE_RE = /^[a-z0-9](?:[a-z0-9._-]{1,28}[a-z0-9])$/;
 const PREVIOUS: Partial<Record<Step, Step>> = {
   'signin-id': 'welcome',
   'signin-password': 'signin-id',
+  'signin-totp': 'signin-password',
   'reset-id': 'signin-password',
   'reset-code': 'reset-id',
   'su-handle': 'welcome',
@@ -66,6 +68,7 @@ const HELP: Record<Step, string> = {
   welcome: 'Create a free @quantmail.in address, or sign in if you already have one.',
   'signin-id': 'Enter your QuantMail address (name@quantmail.in), your username, or the email you signed up with.',
   'signin-password': 'Passwords are case sensitive.',
+  'signin-totp': 'Enter the 6-digit code from your authenticator app, or one of your saved recovery codes.',
   'reset-id':
     'Enter your QuantMail address, your username, or the email you signed up with. We will send a code if an account matches.',
   'reset-code': 'The code expires after 15 minutes. Check your spam folder if it does not arrive.',
@@ -111,6 +114,7 @@ export function OnboardingScreen(): React.ReactNode {
 
   const [identifier, setIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
 
   const [resetId, setResetId] = useState('');
   const [resetCode, setResetCode] = useState('');
@@ -196,6 +200,31 @@ export function OnboardingScreen(): React.ReactNode {
         setLoginPassword('');
         void registerPushNotifications();
       } catch (err) {
+        if (err instanceof ApiError && err.code === 'TOTP_REQUIRED') {
+          setTotpCode('');
+          go('signin-totp');
+          return;
+        }
+        if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
+          throw new FlowError('Your account or password is incorrect.');
+        }
+        throw err;
+      }
+    });
+
+  const submitSigninTotp = () =>
+    run(async () => {
+      const codeTrimmed = totpCode.trim();
+      if (!codeTrimmed) throw new FlowError('Enter your authenticator or recovery code.');
+      try {
+        await apiClient.login(identifier.trim().toLowerCase(), loginPassword, codeTrimmed);
+        setTotpCode('');
+        setLoginPassword('');
+        void registerPushNotifications();
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'INVALID_TOTP') {
+          throw new FlowError('That authenticator or recovery code is incorrect.');
+        }
         if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
           throw new FlowError('Your account or password is incorrect.');
         }
@@ -478,6 +507,34 @@ export function OnboardingScreen(): React.ReactNode {
             </View>
             <ErrorLine message={error} />
             <Primary label="Sign in" busy={busy} onPress={() => void submitSigninPassword()} />
+          </>
+        ) : null}
+
+        {step === 'signin-totp' ? (
+          <>
+            <Text style={styles.h1} accessibilityRole="header">
+              Two-factor verification
+            </Text>
+            <Text style={styles.helper}>
+              Enter the 6-digit code from your authenticator app, or one of your saved recovery codes.
+            </Text>
+            <Field
+              label="Authenticator or recovery code"
+              value={totpCode}
+              onChangeText={setTotpCode}
+              textContentType="oneTimeCode"
+              autoComplete="one-time-code"
+              code
+              autoFocus
+              onSubmitEditing={() => void submitSigninTotp()}
+            />
+            <ErrorLine message={error} />
+            <Primary
+              label="Verify & sign in"
+              busy={busy}
+              disabled={!totpCode.trim()}
+              onPress={() => void submitSigninTotp()}
+            />
           </>
         ) : null}
 

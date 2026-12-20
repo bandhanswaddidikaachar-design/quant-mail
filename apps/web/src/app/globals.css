@@ -2652,7 +2652,9 @@ a:hover {
   padding: 9px 15px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: var(--card-raised);
+  background: color-mix(in srgb, var(--card-raised) 90%, transparent);
+  backdrop-filter: blur(10px) saturate(130%);
+  -webkit-backdrop-filter: blur(10px) saturate(130%);
   color: var(--text);
   font-size: 12.5px;
   font-weight: 600;
@@ -2695,6 +2697,11 @@ a:hover {
 @media (max-width: 900px) {
   .toast-wrap {
     bottom: calc(var(--tabbar-h, 56px) + 84px + env(safe-area-inset-bottom, 0px));
+    transition: bottom 220ms cubic-bezier(.2, .8, .2, 1);
+  }
+
+  .qm-suite[data-chrome-hidden='true'] .toast-wrap {
+    bottom: calc(80px + env(safe-area-inset-bottom, 0px));
   }
 }
 

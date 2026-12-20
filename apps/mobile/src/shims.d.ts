@@ -113,6 +113,7 @@ declare module '@react-navigation/native-stack' {
 }
 
 declare module '@react-navigation/bottom-tabs' {
+  export const BottomTabBar: any;
   export const createBottomTabNavigator: <T = any>() => {
     Navigator: any;
     Screen: any;

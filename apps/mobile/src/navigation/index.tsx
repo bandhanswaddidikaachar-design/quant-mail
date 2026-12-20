@@ -18,7 +18,7 @@ import {
   Platform,
 } from 'react-native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
-import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
+import { BottomTabBar, createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import * as Haptics from 'expo-haptics';
 import {
@@ -56,6 +56,8 @@ import {
 import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
 import { registerPushNotifications } from '../lib/push';
+import { ScrollChromeProvider, useScrollChrome } from '../lib/scroll-chrome';
+import { rn } from '../lib/mail-utils';
 import { OnboardingScreen } from '../screens/OnboardingScreen';
 import { InboxScreen } from '../screens/InboxScreen';
 import { ThreadScreen } from '../screens/ThreadScreen';
@@ -993,17 +995,53 @@ function ComposeRoute() {
 // Main Tab Navigator
 // ============================================================================
 
-export function MainTabNavigator() {
+function AnimatedTabBar(props: any) {
+  const { chromeAnim, chromeHidden, setChromeHidden } = useScrollChrome();
   const { colors } = useTheme();
-  const styles = useStyles();
+  const translateY = chromeAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 96],
+  });
+  const opacity = chromeAnim.interpolate({
+    inputRange: [0, 0.85, 1],
+    outputRange: [1, 0.35, 0],
+  });
+  return (
+    <rn.Animated.View
+      pointerEvents={chromeHidden ? 'none' : 'auto'}
+      style={{
+        position: 'absolute',
+        left: 0,
+        right: 0,
+        bottom: 0,
+        transform: [{ translateY }],
+        opacity,
+        backgroundColor: colors.tabBarBackground,
+        borderTopColor: colors.border,
+        borderTopWidth: 0.5,
+      }}
+      onTouchStart={() => setChromeHidden(false)}
+    >
+      <BottomTabBar {...props} />
+    </rn.Animated.View>
+  );
+}
+
+function MainTabNavigatorInner() {
+  const { colors } = useTheme();
+  const { setChromeHidden } = useScrollChrome();
   return (
     <Tab.Navigator
+      tabBar={(props: any) => <AnimatedTabBar {...props} />}
+      screenListeners={{
+        tabPress: () => setChromeHidden(false),
+      }}
       screenOptions={{
         headerShown: false,
         tabBarStyle: {
-          backgroundColor: colors.tabBarBackground,
-          borderTopColor: colors.border,
-          borderTopWidth: 0.5,
+          backgroundColor: 'transparent',
+          borderTopWidth: 0,
+          elevation: 0,
         },
         tabBarActiveTintColor: colors.tabBarActive,
         tabBarInactiveTintColor: colors.tabBarInactive,
@@ -1077,6 +1115,14 @@ export function MainTabNavigator() {
         }}
       />
     </Tab.Navigator>
+  );
+}
+
+export function MainTabNavigator() {
+  return (
+    <ScrollChromeProvider>
+      <MainTabNavigatorInner />
+    </ScrollChromeProvider>
   );
 }
 

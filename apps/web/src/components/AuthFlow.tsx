@@ -26,6 +26,7 @@ import {
 import { forgotPassword, rateLimitMessage, resetPassword, signInWithPasskey } from '@/lib/api-security';
 import { isConditionalMediationAvailable, isPasskeyCancelled, isPasskeySupported } from '@/lib/webauthn';
 import { QUANTOS_ECOSYSTEM } from '@/lib/app-shell';
+import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 
 type Step =
   | 'welcome'
@@ -110,6 +111,9 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   const [showPassword, setShowPassword] = useState(false);
   const [resendIn, setResendIn] = useState(0);
   const [session, setSession] = useState<AuthSession | null>(null);
+  const [topbarHidden, setTopbarHidden] = useState(false);
+  const [pageScrolled, setPageScrolled] = useState(false);
+  const scrollChromeRef = useRef(createScrollChromeState());
 
   const finishAuthentication = (result: AuthSession) => {
     setLoginPassword('');
@@ -435,10 +439,37 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
     }
   };
 
+  useEffect(() => {
+    if (step !== 'welcome') {
+      scrollChromeRef.current = createScrollChromeState();
+      setTopbarHidden(false);
+    }
+  }, [step]);
+
+  const handlePageScroll = (event: React.UIEvent<HTMLDivElement>) => {
+    const scrollTop = event.currentTarget.scrollTop;
+    const scrolledNow = scrollTop > 8;
+    if (scrolledNow !== pageScrolled) setPageScrolled(scrolledNow);
+    const next = stepScrollChrome(scrollChromeRef.current, scrollTop, {
+      lockedVisible: step !== 'welcome',
+      topThreshold: 36,
+      hideDelta: 14,
+      showDelta: 10,
+    });
+    const prevHidden = scrollChromeRef.current.hidden;
+    scrollChromeRef.current = next;
+    if (next.hidden !== prevHidden) setTopbarHidden(next.hidden);
+  };
+
   const canGoBack = Boolean(PREVIOUS[step]);
 
   return (
-    <div className="auth-page">
+    <div
+      className="auth-page"
+      data-scrolled={pageScrolled ? 'true' : undefined}
+      data-topbar-hidden={topbarHidden && step === 'welcome' ? 'true' : undefined}
+      onScroll={handlePageScroll}
+    >
       <header className="auth-topbar">
         <button
           type="button"

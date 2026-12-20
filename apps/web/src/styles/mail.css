@@ -11,7 +11,31 @@
 .thread-avatar.tone-5, .msg-avatar.tone-5 { background: var(--card-hover); color: var(--muted); }
 
 .thread-avatar {
+  padding: 0;
+  cursor: pointer;
+  font-family: inherit;
   box-shadow: none;
+  transition: transform 140ms cubic-bezier(.2, .8, .2, 1), background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.thread-avatar:hover {
+  transform: scale(1.04);
+}
+
+.thread-avatar:active {
+  transform: scale(0.92);
+}
+
+.thread-avatar:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.thread-avatar.is-checked {
+  background: var(--brand) !important;
+  color: var(--brand-text) !important;
+  border-color: var(--brand) !important;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--brand) 38%, transparent);
 }
 
 /* Hover actions ---------------------------------------------------- */
@@ -800,6 +824,73 @@
   .list-head {
     padding: 8px 10px;
     gap: 8px;
+    transition: padding 200ms cubic-bezier(.2, .8, .2, 1), gap 200ms cubic-bezier(.2, .8, .2, 1);
+  }
+
+  .list-head > .list-title-row,
+  .list-head > .search {
+    max-height: 52px;
+    opacity: 1;
+    transition: max-height 220ms cubic-bezier(.2, .8, .2, 1), opacity 160ms ease, padding 200ms ease, margin 200ms ease;
+  }
+
+  .list-head > .batch-bar {
+    padding: 6px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: color-mix(in srgb, var(--card-raised) 92%, transparent);
+    backdrop-filter: blur(10px) saturate(130%);
+    -webkit-backdrop-filter: blur(10px) saturate(130%);
+  }
+
+  .list-head .batch-close {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+  }
+
+  .list-head .batch-actions {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    gap: 4px;
+    padding: 4px;
+  }
+
+  .list-head .batch-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .list-head .batch-act {
+    min-width: 44px;
+    min-height: 44px;
+    width: 44px;
+    height: 44px;
+    transition: transform 120ms cubic-bezier(.2, .8, .2, 1), background-color 120ms ease, color 120ms ease;
+  }
+
+  .list-head .batch-act.wide {
+    min-width: 48px;
+  }
+
+  .list-head .batch-act:active {
+    transform: scale(0.92);
+  }
+
+  .thread-row .thread-avatar {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    border-radius: 999px;
+    font-size: 13px;
+  }
+
+  .filter-chip:active,
+  .focus-tab:active,
+  .thread-star:active {
+    transform: scale(0.95);
   }
 
   .list-head > .search {
@@ -996,7 +1087,12 @@
 
 @media (prefers-reduced-motion: reduce) {
   .thread-swipe-wrap > .thread-row,
-  .ptr-spin {
+  .ptr-spin,
+  .thread-avatar,
+  .list-head,
+  .list-head > .list-title-row,
+  .list-head > .search,
+  .list-head .batch-act {
     transition: none;
     animation: none;
   }

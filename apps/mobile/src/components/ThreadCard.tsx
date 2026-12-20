@@ -417,25 +417,31 @@ export function ThreadCard({
       >
         <View style={styles.gutter}>{unread ? <View style={styles.unreadDot} /> : null}</View>
 
-        {selectionMode ? (
-          <View
-            style={[
-              styles.avatar,
-              selected ? styles.selectedAvatar : styles.unselectedAvatar,
-            ]}
-          >
-            {selected ? <Check size={18} color={colors.textInverse} /> : null}
-          </View>
-        ) : (
-          <View
-            style={[
-              styles.avatar,
-              { backgroundColor: avatarColor(senderAddress || senderName) },
-            ]}
-          >
+        <TouchableOpacity
+          activeOpacity={0.72}
+          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+          onPress={() => {
+            if (selectionMode) onPress(thread);
+            else onLongPress?.(thread);
+          }}
+          accessibilityRole="checkbox"
+          accessibilityState={{ checked: selected }}
+          accessibilityLabel={selected ? `Deselect ${displayName}` : `Select ${displayName}`}
+          style={[
+            styles.avatar,
+            selectionMode
+              ? selected
+                ? styles.selectedAvatar
+                : styles.unselectedAvatar
+              : { backgroundColor: avatarColor(senderAddress || senderName) },
+          ]}
+        >
+          {selectionMode ? (
+            selected ? <Check size={18} color={colors.textInverse} /> : null
+          ) : (
             <Text style={styles.avatarText}>{twoLetterInitials(senderName, senderAddress)}</Text>
-          </View>
-        )}
+          )}
+        </TouchableOpacity>
 
         <View style={styles.content}>
           <View style={styles.lineOne}>
