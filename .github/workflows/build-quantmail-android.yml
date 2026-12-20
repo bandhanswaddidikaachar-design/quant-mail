@@ -173,14 +173,26 @@ jobs:
           mkdir -p /tmp/artifacts
 
           if [ "$BUILD_TYPE" = "debug" ]; then
-            echo "Building Debug APK (signed with the debug keystore; no release secrets needed)..."
-            ./gradlew assembleDebug -Pandroid.kotlinVersion=1.9.25 -PkotlinVersion=1.9.25 --no-daemon --max-workers=2
-            APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+            echo "Building standalone QA APK (release variant with packaged JS bundle, signed with the debug keystore; no release secrets needed)..."
+            ./gradlew assembleRelease -Pandroid.kotlinVersion=1.9.25 -PkotlinVersion=1.9.25 --no-daemon --max-workers=2
+            APK_SRC=$(find app/build/outputs/apk/release -name "*.apk" ! -name "*unsigned*" 2>/dev/null | head -n 1)
             if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
-              echo "::error::Debug APK was not produced"
+              UNSIGNED_QA=$(find app/build/outputs/apk/release -name "*unsigned*.apk" 2>/dev/null | head -n 1)
+              if [ -n "$UNSIGNED_QA" ] && [ -f "$UNSIGNED_QA" ]; then
+                echo "Signing unsigned QA APK with the generated debug keystore..."
+                zipalign -v -p 4 "$UNSIGNED_QA" /tmp/qa-aligned.apk
+                apksigner sign --ks app/debug.keystore --ks-pass pass:android --ks-key-alias androiddebugkey --ks-key-pass pass:android --out /tmp/artifacts/QuantMail-Android-debug.apk /tmp/qa-aligned.apk
+                APK_SRC=/tmp/artifacts/QuantMail-Android-debug.apk
+              fi
+            fi
+            if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+              echo "::error::Standalone QA APK was not produced"
               exit 1
             fi
-            cp "$APK_SRC" /tmp/artifacts/QuantMail-Android-debug.apk
+            if [ "$APK_SRC" != "/tmp/artifacts/QuantMail-Android-debug.apk" ]; then
+              cp "$APK_SRC" /tmp/artifacts/QuantMail-Android-debug.apk
+            fi
+            apksigner verify --verbose /tmp/artifacts/QuantMail-Android-debug.apk || true
             APK_OUT="/tmp/artifacts/QuantMail-Android-debug.apk"
           else
             echo "Building Release APK..."
