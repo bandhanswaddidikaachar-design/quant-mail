@@ -89,6 +89,7 @@ import RulesPage from './settings/RulesPage';
 import SharedCalendarsPage from './settings/SharedCalendarsPage';
 import CalendarEventsPage from './settings/CalendarEventsPage';
 import SearchSettingsPage, { SEARCH_DEFAULTS } from './settings/SearchSettingsPage';
+import CustomDomainWizard from './settings/CustomDomainWizard';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 
 /* ------------------------------------------------------------------ */
@@ -102,6 +103,7 @@ export type SettingsPage =
   | 'account-security'
   | 'account-login-security'
   | 'account-accounts'
+  | 'account-domain'
   | 'general-language'
   | 'general-appearance'
   | 'general-notifications'
@@ -144,6 +146,7 @@ const PAGES: PageDef[] = [
   { key: 'account-security', group: 'account', label: 'Password', icon: Lock, keywords: 'security change password sign in' },
   { key: 'account-login-security', group: 'account', label: 'Security', icon: Shield, keywords: 'security sessions devices passkeys sign out' },
   { key: 'account-accounts', group: 'account', label: 'Mail accounts', icon: Mail, keywords: 'connected accounts add account mailbox' },
+  { key: 'account-domain', group: 'account', label: 'Custom domain', icon: Globe, keywords: 'custom domain dns mx spf dkim dmarc verify api key app password sender' },
   { key: 'general-language', group: 'general', label: 'Language and time', icon: Globe, keywords: 'language time zone region locale' },
   { key: 'general-appearance', group: 'general', label: 'Appearance', icon: Palette, keywords: 'theme light dark system density roomy compact cozy comfortable' },
   { key: 'general-notifications', group: 'general', label: 'Notifications', icon: Bell, keywords: 'sound desktop do not disturb dnd alerts' },
@@ -976,6 +979,8 @@ export default function SettingsModal({
 
   const renderSecuritySettings = () => <SecuritySettings />;
 
+  const renderCustomDomain = () => <CustomDomainWizard />;
+
   const renderAccounts = () => (
     <>
       {accounts.length === 0 ? (
@@ -1797,6 +1802,7 @@ export default function SettingsModal({
     'account-security': renderSecurity,
     'account-login-security': renderSecuritySettings,
     'account-accounts': renderAccounts,
+    'account-domain': renderCustomDomain,
     'general-language': renderLanguage,
     'general-appearance': renderAppearance,
     'general-notifications': renderNotifications,

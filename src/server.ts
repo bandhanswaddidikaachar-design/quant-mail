@@ -30,6 +30,9 @@ import {
   type QuantIdHandler,
   type QuantIdOptions,
 } from './quant-id/config.js';
+import { listPortalActivity, readAvatar } from './quant-id/account-portal.js';
+import { createAiMailAssistant, handleAiMailRequest } from './ai-mail-assistant.js';
+import { handlePushRequest, notifyNewMail, PushTokenStore } from './push-notifications.js';
 import {
   evaluateDomainDnsRecords,
   extractMessageIds,
@@ -100,7 +103,7 @@ import {
 import { UserDataError, UserDataStore, type DevicePlatform, type UserPrefs, type ViewFilters } from './user-data-store.js';
 import { RouteError, domainDbPath, type DomainRoutes, type RouteContext } from './route-context.js';
 import { AuthSecurityStore } from './auth-security-store.js';
-import { createAuthSecurity, isSessionRevokedInStore } from './auth-security.js';
+import { createAuthSecurity, describeUserAgent, isSessionRevokedInStore } from './auth-security.js';
 import { parseOriginList } from './webauthn.js';
 import { createCalendarRoutes, type CalendarNotifier } from './calendar-routes.js';
 import { createPeopleRoutes } from './people-routes.js';
@@ -772,6 +775,12 @@ function normalizeClientIp(ip: string): string {
 export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMailServerInstance {
   // Resolved first so an unsafe Quant ID config fails at startup before any store is opened.
   const quantIdConfig = resolveQuantIdConfig(deps.quantId);
+  const quantIdAdminEmails = new Set(
+    (process.env['QUANTID_ADMIN_EMAILS'] ?? '')
+      .split(',')
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean),
+  );
   const dbPath = deps.dbPath ?? process.env['QUANTMAIL_DB_PATH'];
   let sqliteStore: SqliteMailStore | undefined = deps.sqliteStore;
   let ownsSqliteStore = false;
@@ -802,6 +811,17 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   );
   const isSessionTokenRevoked = (token: string): boolean =>
     userDataStore.isTokenRevoked(sessionTokenRevocationKey(token).id) || isSessionRevokedInStore(authSecurityStore, token);
+
+  // Push registration tokens. Opened on first use so servers that never touch push stay in-memory.
+  let pushTokenStore: PushTokenStore | null = null;
+  const getPushTokenStore = (): PushTokenStore => {
+    if (!pushTokenStore) {
+      pushTokenStore = new PushTokenStore({
+        dbPath: domainDbPath('push-tokens.sqlite', dbPath, process.env['QUANTMAIL_DATA_DIR'], join, dirname),
+      });
+    }
+    return pushTokenStore;
+  };
 
   const platformDkimDomain = process.env['QUANTMAIL_DKIM_DOMAIN']?.trim().toLowerCase();
   const platformDkimSelector = process.env['QUANTMAIL_DKIM_SELECTOR']?.trim();
@@ -1092,6 +1112,23 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (!blockedBySender && message.folder !== 'SPAM' && message.folder !== 'TRASH') ingestCalendarInvites(event);
       } catch (error) {
         console.error(`[quant-mail] calendar invite skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        if (!blockedBySender && message.folder === 'INBOX' && !headers.quantmailForwarded) {
+          const store = getPushTokenStore();
+          if (store.countForAccount(message.ownerId) > 0) {
+            const sender = message.from.name?.trim() || message.from.address;
+            void notifyNewMail(store, message.ownerId, {
+              threadId: message.threadId,
+              sender,
+              subject: message.subject || '(no subject)',
+            }).catch((error: unknown) => {
+              console.error(`[quant-mail] push notify failed: ${error instanceof Error ? error.message : String(error)}`);
+            });
+          }
+        }
+      } catch (error) {
+        console.error(`[quant-mail] push notify skipped: ${error instanceof Error ? error.message : String(error)}`);
       }
       try {
         if (blockedBySender || message.folder === 'SPAM' || message.folder === 'TRASH') return;
@@ -2665,6 +2702,127 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
               if (!user) return { ok: false, status: 401, message: "We couldn't sign you in with that passkey" };
               return { ok: true, account: toQuantIdAccount(user) };
             },
+            groupsForAccount(accountId) {
+              const user = getUserById(accountId);
+              if (!user) return [];
+              return quantIdAdminEmails.has(user.email.trim().toLowerCase()) ? ['quant-admins'] : [];
+            },
+            avatarInfo(accountId) {
+              try {
+                const stored = readAvatar(config.dataDir, accountId);
+                return stored ? { rev: stored.rev, hasAvatar: true } : null;
+              } catch {
+                return null;
+              }
+            },
+            updatedAtForAccount(accountId) {
+              const user = getUserById(accountId);
+              if (!user) return undefined;
+              const updated = Date.parse(user.updatedAt);
+              return Number.isFinite(updated) ? updated : undefined;
+            },
+            updateDisplayName(accountId, displayName) {
+              const name = displayName.trim();
+              if (name.length < 1 || name.length > 80) {
+                return { ok: false, message: 'Use 1–80 characters for your display name' };
+              }
+              const user = getUserById(accountId);
+              if (!user) return { ok: false, message: 'Account not found' };
+              if (sqliteStore && !sqliteStore.updateUserDisplayName(accountId, name)) {
+                return { ok: false, message: 'Account not found' };
+              }
+              const cached = inMemoryUsers.get(accountId);
+              if (cached) {
+                cached.displayName = name;
+                cached.updatedAt = new Date().toISOString();
+              }
+              return { ok: true };
+            },
+            async changePassword(accountId, currentPassword, newPassword) {
+              if (typeof currentPassword !== 'string' || !currentPassword) {
+                return { ok: false, message: 'Current password is required' };
+              }
+              if (typeof newPassword !== 'string' || newPassword.length < 8) {
+                return { ok: false, message: 'Use at least 8 characters for the new password' };
+              }
+              if (newPassword.length > 1024) {
+                return { ok: false, message: 'The new password is too long' };
+              }
+              const user = getUserById(accountId);
+              if (!user) return { ok: false, message: 'Account not found' };
+              const ok = await verifyPasswordAsync(currentPassword, user.passwordHash);
+              if (!ok) return { ok: false, message: 'Current password is incorrect' };
+              const newHash = await hashPasswordAsync(newPassword);
+              if (sqliteStore) sqliteStore.updateUserPassword(accountId, newHash);
+              const cached = inMemoryUsers.get(accountId);
+              if (cached) {
+                cached.passwordHash = newHash;
+                cached.updatedAt = new Date().toISOString();
+              }
+              return { ok: true };
+            },
+            listPasskeys(accountId) {
+              try {
+                return authSecurityStore.listPasskeys(accountId).map((passkey) => ({
+                  id: passkey.id,
+                  name: passkey.name,
+                  createdAt: passkey.createdAt,
+                  lastUsedAt: passkey.lastUsedAt,
+                }));
+              } catch {
+                return [];
+              }
+            },
+            renamePasskey(accountId, credentialId, name) {
+              const clean = name.trim();
+              if (!clean || clean.length > 64) return false;
+              try {
+                return Boolean(authSecurityStore.renamePasskey(accountId, credentialId, clean));
+              } catch {
+                return false;
+              }
+            },
+            deletePasskey(accountId, credentialId) {
+              try {
+                return authSecurityStore.deletePasskey(accountId, credentialId);
+              } catch {
+                return false;
+              }
+            },
+            listPortalActivity(accountId) {
+              try {
+                return listPortalActivity(config.dataDir, accountId, 20);
+              } catch {
+                return [];
+              }
+            },
+            listBrowserSessions(accountId) {
+              const t = Math.floor(Date.now() / 1000);
+              try {
+                return authSecurityStore.listActiveSessions(accountId, t).map((session) => ({
+                  id: session.id,
+                  label: describeUserAgent(session.userAgent) ?? session.clientLabel ?? 'Unknown device',
+                  createdAt: session.createdAt,
+                  lastSeenAt: session.lastSeenAt,
+                  kind: 'browser' as const,
+                  current: false,
+                }));
+              } catch {
+                return [];
+              }
+            },
+            revokeBrowserSession(accountId, sessionId) {
+              try {
+                return authSecurityStore.revokeSession(accountId, sessionId, Math.floor(Date.now() / 1000));
+              } catch {
+                return false;
+              }
+            },
+            revokeAllAuthSessions(accountId) {
+              const t = Math.floor(Date.now() / 1000);
+              authSecurityStore.setSessionsValidAfter(accountId, t);
+              authSecurityStore.revokeAllSessions(accountId, t);
+            },
           }),
         )
         .catch((error: unknown) => {
@@ -2673,6 +2831,55 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         });
     }
     return quantIdHandlerPromise;
+  };
+
+  /** Best-effort: set the signed cross-subdomain `qid_sso` cookie on a successful QuantMail login. */
+  const establishQuantIdSso = async (accountId: string, req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const load = getQuantIdHandler();
+    if (!load) return;
+    try {
+      const handler = await load;
+      await handler.establishSsoSession(accountId, req, res);
+    } catch (error) {
+      console.error('[quant-id] failed to establish SSO cookie', error instanceof Error ? error.name : 'unknown');
+    }
+  };
+
+  /** Best-effort: expire the `qid_sso` cookie when a QuantMail session ends. */
+  const clearQuantIdSso = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const load = getQuantIdHandler();
+    if (!load) return;
+    try {
+      const handler = await load;
+      handler.clearSsoSession(req, res);
+    } catch (error) {
+      console.error('[quant-id] failed to clear SSO cookie', error instanceof Error ? error.name : 'unknown');
+    }
+  };
+
+  const aiAssistant = createAiMailAssistant();
+  const addressOf = (entry: { name?: string; address: string }): string => {
+    const name = entry.name?.trim();
+    return name ? `${name} <${entry.address}>` : entry.address;
+  };
+  /** Owner-scoped thread loader for /v1/ai/* (null when missing or owned by someone else). */
+  const loadAiThread = (ownerId: string, threadId: string) => {
+    if (!ownerId || !threadId) return null;
+    ensureOwnerLoaded(ownerId);
+    ensureThreadLoaded(ownerId, threadId);
+    const thread = inbox.getThread(threadId, ownerId);
+    if (!thread) return null;
+    return {
+      subject: thread.subject,
+      participants: thread.participants,
+      messages: thread.messages.map((message) => ({
+        from: addressOf(message.from),
+        to: (message.to ?? []).map(addressOf),
+        date: message.date,
+        subject: message.subject,
+        body: message.body,
+      })),
+    };
   };
 
   const server = createServer(async (req, res) => {
@@ -2685,7 +2892,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     try {
       // Quant ID handles its own sessions and client auth, so it runs before the auth gate and
       // before any body is read. With the flag off this falls through to the normal 404.
-      if (isQuantIdPath(rawPath) || isQuantIdAssetPath(rawPath)) {
+      const isAccountPortalPath = rawPath === '/account' || rawPath.startsWith('/account/');
+      if (isQuantIdPath(rawPath) || isQuantIdAssetPath(rawPath) || isAccountPortalPath) {
         const quantId = getQuantIdHandler();
         if (quantId) {
           let handler: QuantIdHandler;
@@ -2956,6 +3164,30 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         })
       ) {
         return;
+      }
+
+      // Quanty AI routes: /v1/ai/{summarize-thread,draft-assist,smart-search}.
+      if (pathname === '/v1/ai' || pathname.startsWith('/v1/ai/')) {
+        const ownerId = authenticatedOwnerId ?? null;
+        const handled = await handleAiMailRequest(req, res, pathname, {
+          ownerId,
+          loadThread: loadAiThread,
+          assistant: aiAssistant,
+        });
+        if (handled) return;
+      }
+
+      // Push notification device registration: POST/DELETE /v1/push/register.
+      if (pathname === '/v1/push/register') {
+        if (!authenticatedOwnerId) {
+          sendJson(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+          return;
+        }
+        const handled = await handlePushRequest(req, res, pathname, {
+          ownerId: authenticatedOwnerId,
+          store: getPushTokenStore(),
+        });
+        if (handled) return;
       }
 
       // POST /v1/auth/signup/start
@@ -3239,6 +3471,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
 
         const sessionToken = createSessionToken(user, jwtSecret);
         authSecurity.recordSession(sessionToken, req);
+        await establishQuantIdSso(user.id, req, res);
         sendJson(res, 200, {
           token: sessionToken,
           user: sanitizeUser(user),
@@ -3277,6 +3510,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const accounts = accountSync.listAccounts(user.id);
         const sessionToken = createSessionToken(user, jwtSecret);
         authSecurity.recordSession(sessionToken, req);
+        await establishQuantIdSso(user.id, req, res);
         sendJson(res, 200, {
           token: sessionToken,
           user: sanitizeUser(user),
@@ -3381,6 +3615,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const accounts = accountSync.listAccounts(user.id);
         const sessionToken = createSessionToken(user, jwtSecret);
         authSecurity.recordSession(sessionToken, req);
+        try {
+          await quantIdHandler.establishSsoSession(user.id, req, res);
+        } catch (error) {
+          console.error('[quant-id] failed to establish SSO cookie', error instanceof Error ? error.name : 'unknown');
+        }
         sendJson(res, 200, {
           token: sessionToken,
           user: sanitizeUser(user),
@@ -3444,6 +3683,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             // The new password is already stored; report success and leave the failure in the log.
             console.error('[quant-id] revoking sign-ins after a password change failed', error);
           }
+          try {
+            quantIdHandler.clearSsoSession(req, res);
+          } catch (error) {
+            console.error('[quant-id] clearing SSO cookie after a password change failed', error);
+          }
         }
         res.writeHead(204);
         res.end();
@@ -3461,6 +3705,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const { id, expiresAt } = sessionTokenRevocationKey(authenticatedSessionToken);
         userDataStore.revokeToken(id, expiresAt);
         authSecurity.onLogout(authenticatedSessionToken);
+        await clearQuantIdSso(req, res);
         sendJson(res, 200, { ok: true });
         return;
       }
@@ -5314,6 +5559,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     }
     if (ownsUserData) {
       userDataStore.close();
+    }
+    if (pushTokenStore) {
+      try {
+        pushTokenStore.close();
+      } catch {
+        // already closed
+      }
+      pushTokenStore = null;
     }
     authSecurityStore.close();
     if (retryStore) {

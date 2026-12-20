@@ -37,7 +37,7 @@ env:
 
 jobs:
   build-apk:
-    name: Build QuantMail Android (${{ inputs.build_type || 'release' }})
+    name: Build QuantMail Android (${{ github.event_name == 'push' && 'debug' || inputs.build_type || 'release' }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
@@ -87,7 +87,7 @@ jobs:
 
       - name: Restore or generate release keystore
         id: keystore
-        if: ${{ (inputs.build_type || 'release') == 'release' }}
+        if: ${{ github.event_name != 'push' && (inputs.build_type || 'release') == 'release' }}
         env:
           KEYSTORE_B64: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_PASSWORD }}
@@ -163,7 +163,7 @@ jobs:
       - name: Build Android APK
         id: build_apk
         env:
-          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+          BUILD_TYPE: ${{ github.event_name == 'push' && 'debug' || inputs.build_type || 'release' }}
           KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
           KEYSTORE_PASS: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_PASSWORD }}
         run: |
@@ -209,7 +209,7 @@ jobs:
           echo "apk_path=$APK_OUT" >> $GITHUB_OUTPUT
 
       - name: Upload debug APK artifact
-        if: ${{ (inputs.build_type || 'release') == 'debug' }}
+        if: ${{ github.event_name == 'push' || (inputs.build_type || 'release') == 'debug' }}
         uses: actions/upload-artifact@v4
         with:
           name: QuantMail-Android-debug.apk
@@ -218,7 +218,7 @@ jobs:
           retention-days: 30
 
       - name: Upload release APK artifact
-        if: ${{ (inputs.build_type || 'release') == 'release' }}
+        if: ${{ github.event_name != 'push' && (inputs.build_type || 'release') == 'release' }}
         uses: actions/upload-artifact@v4
         with:
           name: QuantMail-Android.apk
@@ -227,9 +227,9 @@ jobs:
           retention-days: 30
 
       - name: Deploy APK to live download endpoint on OCI
-        if: ${{ (inputs.build_type || 'release') == 'release' && inputs.deploy_live != false }}
+        if: ${{ github.event_name != 'push' && (inputs.build_type || 'release') == 'release' && inputs.deploy_live != false }}
         env:
-          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+          BUILD_TYPE: ${{ github.event_name == 'push' && 'debug' || inputs.build_type || 'release' }}
           SSH_KEY: ${{ secrets.QUANTMAIL_OCI_SSH_KEY || secrets.QUANT_OCI_SSH_KEY || secrets.QUANTZING_OCI_SSH_KEY }}
           VM_IP: ${{ vars.QUANTMAIL_VM_IP || vars.QUANT_VM_IP || '137.23.44.221' }}
           SSH_USER: ${{ vars.QUANTMAIL_SSH_USER || vars.QUANT_SSH_USER || 'ubuntu' }}

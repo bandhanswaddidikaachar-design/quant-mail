@@ -43,6 +43,7 @@ import {
   type ContactSuggestion,
 } from '@/lib/api-compose';
 import type { NotifyKind } from './ThreadView';
+import { ComposeQuantyBar } from './AiAssistBar';
 
 export interface ComposeAttachment {
   filename: string;
@@ -452,6 +453,7 @@ export default function ComposeModal({
   const [minimized, setMinimized] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
   const [editorEmpty, setEditorEmpty] = useState(true);
+  const [bodyText, setBodyText] = useState('');
   const [linkUrl, setLinkUrl] = useState('');
   const [active, setActive] = useState({ bold: false, italic: false, underline: false, ul: false, ol: false });
   const [dragging, setDragging] = useState(false);
@@ -488,6 +490,15 @@ export default function ComposeModal({
     setEditorEmpty(!hasText || onlySignature);
   }, []);
 
+  /** Plain user-written body (signature excluded) kept in sync for Quanty draft assist. */
+  const syncBodyText = useCallback(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const clone = editor.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll('[data-qm-signature]').forEach((node) => node.remove());
+    setBodyText((clone.innerText ?? clone.textContent ?? '').replace(/\u200b/g, '').trim());
+  }, []);
+
   const placeCaretAtStart = useCallback(() => {
     const editor = editorRef.current;
     if (!editor) return;
@@ -515,6 +526,7 @@ export default function ComposeModal({
     setBcc(prefill?.bcc ?? []);
     setFrom(defaultFrom || accounts[0]?.email || '');
     setSubject(prefill?.subject ?? '');
+    setBodyText(prefill?.body ?? '');
     setAttachments(prefill?.attachments ?? []);
     setScheduleMode('now');
     setCustomSchedule(toLocalInput(tomorrowAtNine()));
@@ -837,8 +849,9 @@ export default function ComposeModal({
       document.execCommand(command, false, value);
       touch();
       syncEmpty();
+      syncBodyText();
     },
-    [syncEmpty, touch],
+    [syncBodyText, syncEmpty, touch],
   );
 
   const applyLink = useCallback(() => {
@@ -916,6 +929,7 @@ export default function ComposeModal({
         editor.innerHTML = `${textToHtml(rewritten)}${sig ? sig.outerHTML : ''}`;
         touch();
         syncEmpty();
+        syncBodyText();
         notify(`Rewritten (${style}).`, 'ok');
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : 'Rewrite failed');
@@ -923,7 +937,23 @@ export default function ComposeModal({
         setBusyAction(null);
       }
     },
-    [busyAction, notify, syncEmpty, touch],
+    [busyAction, notify, syncBodyText, syncEmpty, touch],
+  );
+
+  const applyQuantyDraft = useCallback(
+    (next: { subject: string; body: string }) => {
+      const editor = editorRef.current;
+      setSubject(next.subject);
+      if (editor) {
+        const sig = editor.querySelector('[data-qm-signature]');
+        editor.innerHTML = `${textToHtml(next.body)}${sig ? sig.outerHTML : ''}`;
+      }
+      setBodyText(next.body.trim());
+      touch();
+      syncEmpty();
+      setError(null);
+    },
+    [syncEmpty, touch],
   );
 
   const chooseSchedule = (mode: ScheduleMode): void => {
@@ -1197,6 +1227,10 @@ export default function ComposeModal({
                 </FormatButton>
               </div>
 
+              <div style={{ marginBottom: 8 }}>
+                <ComposeQuantyBar subject={subject} body={bodyText} onApply={applyQuantyDraft} />
+              </div>
+
               <div className={`qc-editor-wrap${editorEmpty ? ' is-empty' : ''}`}>
                 <div
                   ref={editorRef}
@@ -1210,6 +1244,7 @@ export default function ComposeModal({
                   onInput={() => {
                     touch();
                     syncEmpty();
+                    syncBodyText();
                   }}
                   onPaste={(event) => {
                     event.preventDefault();

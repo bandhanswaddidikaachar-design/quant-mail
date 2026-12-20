@@ -2003,6 +2003,18 @@ export class SqliteMailStore {
     return row ? rowToUser(row) : null;
   }
 
+  /** Replaces a user's stored display name. Returns false when the user does not exist. */
+  updateUserDisplayName(id: string, displayName: string): boolean {
+    const name = displayName.trim();
+    if (!name) {
+      throw new SqliteStoreError('INVALID_DISPLAY_NAME', 'Display name is required');
+    }
+    const result = this.db
+      .prepare('UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?')
+      .run(name, new Date().toISOString(), id.trim());
+    return Number(result.changes) > 0;
+  }
+
   /** Replaces a user's stored password hash. Returns false when the user does not exist. */
   updateUserPassword(id: string, passwordHash: string): boolean {
     if (!passwordHash) {

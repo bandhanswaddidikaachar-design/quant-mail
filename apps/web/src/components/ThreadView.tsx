@@ -28,7 +28,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   MAIL_CATEGORIES,
   aiReplySuggestions,
-  aiSummarize,
   type MailAttachment,
   type MailCategory,
   type MailDraft,
@@ -38,6 +37,7 @@ import {
 import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { sanitizeMailHtml } from '@/lib/html-sanitizer';
+import { ThreadSummaryCard } from './AiAssistBar';
 
 export type NotifyKind = 'info' | 'ok' | 'error';
 
@@ -305,8 +305,6 @@ export default function ThreadView({
   const [draftSaved, setDraftSaved] = useState(false);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
-  const [summary, setSummary] = useState<{ summary: string; keyPoints: string[] } | null>(null);
-  const [summaryLoading, setSummaryLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
   const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<string>>(() => new Set());
@@ -332,7 +330,6 @@ export default function ThreadView({
   useEffect(() => {
     setReplyBody('');
     setSuggestions([]);
-    setSummary(null);
     setSnoozeOpen(false);
     setImagesAllowedFor(new Set());
   }, [threadId]);
@@ -372,23 +369,6 @@ export default function ThreadView({
   const messages = thread?.messages ?? [];
 
   const primaryMessage = useMemo(() => messages[messages.length - 1] ?? null, [messages]);
-
-  const runSummarize = useCallback(async () => {
-    if (!threadId || summaryLoading) return;
-    if (summary) {
-      setSummary(null);
-      return;
-    }
-    setSummaryLoading(true);
-    try {
-      const result = await aiSummarize({ threadId });
-      setSummary({ summary: result.summary, keyPoints: result.keyPoints });
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : 'Summary failed', 'error');
-    } finally {
-      setSummaryLoading(false);
-    }
-  }, [notify, summary, summaryLoading, threadId]);
 
   const submitReply = useCallback(
     async (mode: 'send' | 'draft') => {
@@ -746,28 +726,8 @@ export default function ThreadView({
           <span className="audit-score">risk {thread.highestPhishingRiskScore}</span>
         </div>
 
-        <div className="reply" style={{ marginTop: 0, marginBottom: 14 }}>
-          <div className="reply-head">
-            <Sparkles size={14} className="spark" aria-hidden />
-            Quanty
-            <span className="act-spacer" />
-            <button type="button" className="tool" onClick={runSummarize} disabled={summaryLoading}>
-              {summaryLoading ? <span className="spinner" aria-hidden /> : null}
-              {summary ? 'Hide summary' : 'Summarize thread'}
-            </button>
-          </div>
-          {summary ? (
-            <div className="reply-body">
-              <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6, color: 'var(--muted)' }}>{summary.summary}</p>
-              {summary.keyPoints.length > 0 ? (
-                <ul style={{ margin: '8px 0 0', paddingLeft: 18, fontSize: 12, color: 'var(--text)' }}>
-                  {summary.keyPoints.map((point, index) => (
-                    <li key={`${index}-${point.slice(0, 12)}`}>{point}</li>
-                  ))}
-                </ul>
-              ) : null}
-            </div>
-          ) : null}
+        <div style={{ marginBottom: 14 }}>
+          <ThreadSummaryCard threadId={thread.threadId} />
         </div>
 
         <div className="msg-list">

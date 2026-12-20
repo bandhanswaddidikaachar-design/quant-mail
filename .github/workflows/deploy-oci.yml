@@ -80,6 +80,7 @@ jobs:
             apps/web/next.config.ts \
             apps/web/tsconfig.json \
             apps/web/next-env.d.ts \
+            apps/web/public \
             apps/web/src
 
       - name: Deploy to Oracle Cloud VM via SSH
