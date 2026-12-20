@@ -2694,7 +2694,7 @@ a:hover {
 
 @media (max-width: 900px) {
   .toast-wrap {
-    bottom: calc(var(--tabbar-h, 56px) + 20px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(var(--tabbar-h, 56px) + 84px + env(safe-area-inset-bottom, 0px));
   }
 }
 

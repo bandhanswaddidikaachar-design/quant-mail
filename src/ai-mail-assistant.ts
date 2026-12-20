@@ -677,6 +677,7 @@ export function createAiMailAssistant(options: CreateAiMailAssistantOptions = {}
           headers: {
             'content-type': 'application/json',
             accept: 'application/json',
+            'user-agent': 'QuantMail/1.0 (+https://quantmail.in)',
             authorization: `Bearer ${apiKey}`,
             'x-bf-vk': apiKey,
           },
