@@ -1898,4 +1898,62 @@ describe('QuantID SSO upgrade: standalone login and /account portal', () => {
     expect(afterSignOut.status).toBe(303);
     expect(new URL(afterSignOut.headers.get('location') ?? '', mini.base).pathname).toBe('/oidc/login');
   }, 60_000);
+
+  it('enforces TOTP 2FA on POST /v1/auth/login before minting session or qid_sso cookie', async () => {
+    const dir = makeTempDir();
+    const dbPath = join(dir, 'qid.db');
+    const { url } = await startMailServer({
+      dev: true,
+      keySecret: KEY_SECRET,
+      cookieKeys: [KEY_SECRET],
+      dbPath,
+      dataDir: dir,
+      clients: [publicClient('totp-login-client', PUBLIC_REDIRECT)],
+    });
+    const { userId, email } = await signupMailUser(url, 'totploginuser');
+
+    // Enroll TOTP directly in the shared QuantID database.
+    const totpStore = new TotpStore({ dbPath, keySecret: KEY_SECRET });
+    const enrollment = totpStore.beginEnrollment(userId, email);
+    const step = Math.floor(Date.now() / 1000 / 30);
+    totpStore.confirmEnrollment(userId, generateTotp(enrollment.secret, { timeStep: step }));
+    totpStore.close();
+
+    // 1. Password only -> 401 TOTP_REQUIRED, no token, no qid_sso cookie.
+    const noCodeRes = await fetch(`${url}/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ identifier: 'totploginuser', password: PASSWORD }),
+    });
+    expect(noCodeRes.status).toBe(401);
+    const noCodeJson = (await noCodeRes.json()) as { error?: { code?: string }; token?: string; totpRequired?: boolean };
+    expect(noCodeJson.error?.code).toBe('TOTP_REQUIRED');
+    expect(noCodeJson.totpRequired).toBe(true);
+    expect(noCodeJson.token).toBeUndefined();
+    expect(noCodeRes.headers.getSetCookie().some((c) => c.startsWith('qid_sso='))).toBe(false);
+
+    // 2. Wrong TOTP code -> 401 INVALID_TOTP, no token, no qid_sso cookie.
+    const badCodeRes = await fetch(`${url}/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ identifier: 'totploginuser', password: PASSWORD, totpCode: '000000' }),
+    });
+    expect(badCodeRes.status).toBe(401);
+    const badCodeJson = (await badCodeRes.json()) as { error?: { code?: string }; token?: string };
+    expect(badCodeJson.error?.code).toBe('INVALID_TOTP');
+    expect(badCodeJson.token).toBeUndefined();
+    expect(badCodeRes.headers.getSetCookie().some((c) => c.startsWith('qid_sso='))).toBe(false);
+
+    // 3. Valid TOTP code -> 200, session token issued, qid_sso established.
+    const nextCode = generateTotp(enrollment.secret, { timeStep: step + 1 });
+    const okRes = await fetch(`${url}/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ identifier: 'totploginuser', password: PASSWORD, totpCode: nextCode }),
+    });
+    expect(okRes.status).toBe(200);
+    const okJson = (await okRes.json()) as { token?: string };
+    expect(typeof okJson.token).toBe('string');
+    expect(okRes.headers.getSetCookie().some((c) => c.startsWith('qid_sso='))).toBe(true);
+  }, 30_000);
 });

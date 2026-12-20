@@ -46,7 +46,7 @@ export const QUANTRINITY_APPS: readonly EcosystemApp[] = [
     id: 'quantcooks',
     label: 'QuantCooks',
     href: 'https://cooks.quantrinity.in',
-    keywords: ['quantcooks', 'cooks', 'recipes', 'quantrinity', 'open'],
+    keywords: ['quantcooks', 'cooks', 'video', 'studio', 'editor', 'render', 'quantrinity', 'open'],
   },
   {
     id: 'quantid',
@@ -80,7 +80,7 @@ export const QUANTOS_ECOSYSTEM: readonly EcosystemApp[] = [
     id: 'quantcooks',
     label: 'QuantCooks',
     href: 'https://cooks.quantrinity.in',
-    keywords: ['quantcooks', 'cooks', 'recipes', 'quantrinity', 'open'],
+    keywords: ['quantcooks', 'cooks', 'video', 'studio', 'editor', 'render', 'quantrinity', 'open'],
   },
 ];
 

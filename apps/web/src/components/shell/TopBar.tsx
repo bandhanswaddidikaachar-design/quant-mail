@@ -1,9 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { GitBranch, Mail, MessageSquare, ShieldCheck, Sparkles, UtensilsCrossed } from 'lucide-react';
+import { Clapperboard, GitBranch, Mail, MessageSquare, ShieldCheck, Sparkles } from 'lucide-react';
 import { QUANTRINITY_APPS, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
-import { MODULE_LABEL, ModuleIcon } from './icons';
+import { MODULE_LABEL, ModuleIcon, QuantMailLogo } from './icons';
 import SuiteSearch from './SuiteSearch';
 
 const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Sparkles> = {
@@ -11,7 +11,7 @@ const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Sparkles> = {
   quanty: Sparkles,
   quantgit: GitBranch,
   quantzing: MessageSquare,
-  quantcooks: UtensilsCrossed,
+  quantcooks: Clapperboard,
   quantid: ShieldCheck,
 };
 
@@ -216,7 +216,10 @@ export default function TopBar({
             </div>
           ) : null}
         </div>
-        <span className="qm-wordmark">QuantMail</span>
+        <span className="qm-brand">
+          <QuantMailLogo size={24} className="qm-brand-logo" />
+          <span className="qm-wordmark">QuantMail</span>
+        </span>
       </div>
 
       <SuiteSearch

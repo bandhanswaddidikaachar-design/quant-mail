@@ -7,7 +7,8 @@
  * cannot be dismissed without one.
  */
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, KeyRound, Loader2, Mail, Pencil, ShieldCheck } from 'lucide-react';
+import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, KeyRound, Loader2, Pencil, ShieldCheck } from 'lucide-react';
+import { QuantMailLogo } from './shell/icons';
 import { ApiError, type AuthSession } from '@/lib/api';
 import {
   checkHandle,
@@ -30,6 +31,7 @@ type Step =
   | 'welcome'
   | 'signin-id'
   | 'signin-password'
+  | 'signin-totp'
   | 'forgot-id'
   | 'reset-password'
   | 'su-handle'
@@ -42,6 +44,7 @@ type Step =
 const PREVIOUS: Partial<Record<Step, Step>> = {
   'signin-id': 'welcome',
   'signin-password': 'signin-id',
+  'signin-totp': 'signin-password',
   'forgot-id': 'signin-password',
   'reset-password': 'forgot-id',
   'su-handle': 'welcome',
@@ -55,6 +58,7 @@ const HELP: Record<Step, string> = {
   welcome: 'Create a free @quantmail.in address, or sign in if you already have one.',
   'signin-id': 'Enter your QuantMail address (name@quantmail.in), your username, or the email you signed up with.',
   'signin-password': 'Passwords are case sensitive. You can reset your password or sign in with a passkey.',
+  'signin-totp': 'Enter the 6-digit code from your authenticator app, or one of your saved recovery codes.',
   'forgot-id': 'Enter your QuantMail address, username or recovery email. We will send a code if an account exists.',
   'reset-password': 'The code expires after 15 minutes. Choose a password you do not use anywhere else.',
   'su-handle': 'Your address can use 3 to 30 lowercase letters, numbers, dots, dashes or underscores. It must start and end with a letter or number.',
@@ -83,6 +87,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
 
   const [identifier, setIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [totpCode, setTotpCode] = useState('');
   const [resetCode, setResetCode] = useState('');
   /** Identifies the reset request; earlier codes remain valid until their own expiry or a successful reset. */
   const [resetRequestId, setResetRequestId] = useState('');
@@ -199,6 +204,31 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         const result = await login(identifier.trim().toLowerCase(), loginPassword);
         finishAuthentication(result);
       } catch (err) {
+        if (err instanceof ApiError && err.code === 'TOTP_REQUIRED') {
+          setError(null);
+          setTotpCode('');
+          go('signin-totp');
+          return;
+        }
+        if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
+          throw new FlowError('Your account or password is incorrect.');
+        }
+        throw err;
+      }
+    });
+
+  const submitSigninTotp = () =>
+    run(async () => {
+      const trimmed = totpCode.trim();
+      if (!trimmed) throw new FlowError('Enter your authenticator or recovery code.');
+      try {
+        const result = await login(identifier.trim().toLowerCase(), loginPassword, trimmed);
+        setTotpCode('');
+        finishAuthentication(result);
+      } catch (err) {
+        if (err instanceof ApiError && err.code === 'INVALID_TOTP') {
+          throw new FlowError('That authenticator or recovery code is incorrect.');
+        }
         if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
           throw new FlowError('Your account or password is incorrect.');
         }
@@ -355,7 +385,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
     });
 
   const chip =
-    step === 'signin-password' || step === 'reset-password'
+    step === 'signin-password' || step === 'signin-totp' || step === 'reset-password'
       ? signinChip
       : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
         ? newAddress
@@ -369,6 +399,9 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         break;
       case 'signin-password':
         void submitSigninPassword();
+        break;
+      case 'signin-totp':
+        void submitSigninTotp();
         break;
       case 'forgot-id':
         void sendRecoveryCode();
@@ -430,9 +463,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         {step === 'welcome' ? <LandingPreview /> : null}
         <main className="auth-card">
           <div className="auth-brand">
-            <span className="auth-logo" aria-hidden>
-              <Mail size={16} />
-            </span>
+            <QuantMailLogo size={30} className="auth-logo-mark" />
             <span className="auth-wordmark">QuantMail</span>
           </div>
 
@@ -533,6 +564,32 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
               {passkeySupported ? (
                 <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
               ) : null}
+            </>
+          ) : null}
+
+          {step === 'signin-totp' ? (
+            <>
+              <div className="auth-sso-pill">
+                <ShieldCheck size={14} aria-hidden />
+                <span>Two-factor verification</span>
+              </div>
+              <h1 className="auth-h1">Enter your code</h1>
+              <p className="auth-helper">
+                Enter the 6-digit code from your authenticator app, or one of your saved recovery codes.
+              </p>
+              <Field
+                label="Authenticator or recovery code"
+                value={totpCode}
+                onChange={setTotpCode}
+                inputMode="text"
+                autoComplete="one-time-code"
+                autoFocus
+                className="auth-code"
+              />
+              <ErrorLine message={error} />
+              <Primary busy={busy} disabled={!totpCode.trim()}>
+                Verify &amp; sign in
+              </Primary>
             </>
           ) : null}
 
@@ -780,8 +837,8 @@ const PREVIEW_MAIL = [
     initials: 'QC',
     tone: 'mox',
     from: 'QuantCooks',
-    subject: 'Sunday menu prep',
-    snippet: 'Shopping list and three recipes lined up for the week ahead.',
+    subject: 'Launch trailer v3 rendered',
+    snippet: '4K timeline export finished with synced captions and studio voiceover.',
     time: '08:15',
   },
   {

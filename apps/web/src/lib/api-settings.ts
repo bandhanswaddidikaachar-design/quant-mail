@@ -212,12 +212,13 @@ export async function completeSignup(input: {
   return session;
 }
 
-export async function login(identifier: string, password: string): Promise<AuthSession> {
+export async function login(identifier: string, password: string, totpCode?: string): Promise<AuthSession> {
   const id = requireText(identifier, 'Email or address', 320);
   if (!password) throw new ApiError('Password is required', 400, 'INVALID_CREDENTIALS');
+  const code = totpCode?.trim();
   const data = await request<RawSession>('/v1/auth/login', {
     method: 'POST',
-    body: { identifier: id, password },
+    body: { identifier: id, password, ...(code ? { totpCode: code } : {}) },
   });
   const session = normalizeSession(data);
   persistSession(session);

@@ -1006,7 +1006,7 @@
 }
 .qa-trigger:hover { background: var(--hover); }
 .qa-trigger:focus-visible, .qa-item:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
-.qa-switch.is-compact .qa-trigger { width: auto; padding: 4px; border-radius: 50%; }
+.qa-switch.is-compact .qa-trigger { width: auto; min-width: 44px; min-height: 44px; justify-content: center; padding: 4px; border-radius: 50%; }
 .qa-avatar {
   flex: none; display: inline-flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; overflow: hidden; border-radius: 50%;

@@ -259,6 +259,8 @@ export default function MailApp() {
   const [authNotice, setAuthNotice] = useState<string | null>(null);
   const [owner, setOwner] = useState('');
   const [userName, setUserName] = useState('');
+  const [userHandle, setUserHandle] = useState('');
+  const [userEmail, setUserEmail] = useState('');
   const [view, setViewState] = useState<View>('mail');
   const [topSearch, setTopSearch] = useState('');
   // Item picked in the suite search; the destination module opens it, then clears it.
@@ -377,6 +379,8 @@ export default function MailApp() {
     setIdentityReady(false);
     setOwner('');
     setUserName('');
+    setUserHandle('');
+    setUserEmail('');
     setAccounts([]);
     setActiveAccount(undefined);
     setThreads([]);
@@ -417,8 +421,12 @@ export default function MailApp() {
         }
         const raw = user as typeof user & { displayName?: string };
         const nextOwner = user.id || user.handle || identity.ownerId;
+        const nextHandle = user.handle || '';
+        const nextEmail = user.email || (nextHandle ? `${nextHandle}@quantmail.in` : '');
         setOwnerId(nextOwner);
         setOwner(nextOwner);
+        setUserHandle(nextHandle);
+        setUserEmail(nextEmail);
         setUserName(raw.displayName || user.name || user.handle);
         setActiveAccount(identity.accountId);
         setAuthState('authed');
@@ -693,8 +701,12 @@ export default function MailApp() {
   const handleAuthenticated = useCallback(
     (session: AuthSession) => {
       const newOwner = session.user.id || session.user.handle;
+      const nextHandle = session.user.handle || '';
+      const nextEmail = session.user.email || (nextHandle ? `${nextHandle}@quantmail.in` : '');
       setOwner(newOwner);
       setOwnerId(newOwner);
+      setUserHandle(nextHandle);
+      setUserEmail(nextEmail);
       setUserName(session.user.name);
       if (session.account) {
         setActiveAccount(session.account.accountId);
@@ -1317,8 +1329,12 @@ export default function MailApp() {
 
   const defaultFrom = useMemo(() => {
     const account = accounts.find((entry) => entry.accountId === activeAccountId);
-    return account?.email ?? `${owner}@quantmail.in`;
-  }, [accounts, activeAccountId, owner]);
+    if (account?.email) return account.email;
+    if (userHandle) return `${userHandle}@quantmail.in`;
+    if (userEmail) return userEmail;
+    return owner ? `${owner}@quantmail.in` : '';
+  }, [accounts, activeAccountId, owner, userEmail, userHandle]);
+  const visibleAccountCount = accounts.length > 0 ? accounts.length : defaultFrom ? 1 : 0;
 
   const selectFolder = useCallback((key: FolderKey) => {
     setFolderKey(key);
@@ -1742,9 +1758,16 @@ export default function MailApp() {
   const renderAccountMenu = () => (
     <div className="account-list" role="menu" aria-label="Accounts">
       {accounts.length === 0 ? (
-        <span className="account-option" style={{ cursor: 'default' }}>
-          No accounts connected
-        </span>
+        defaultFrom ? (
+          <div className="account-option" role="menuitemradio" aria-checked={true} style={{ cursor: 'default' }}>
+            <span className="nav-dot" style={{ background: 'var(--accent)' }} aria-hidden />
+            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{defaultFrom}</span>
+          </div>
+        ) : (
+          <span className="account-option" style={{ cursor: 'default' }}>
+            No accounts connected
+          </span>
+        )
       ) : (
         accounts.map((account) => (
           <button
@@ -2132,7 +2155,7 @@ export default function MailApp() {
 
         <div className="nav-foot">
           <span className="nav-owner">
-            {accounts.length} account{accounts.length === 1 ? '' : 's'}
+            {visibleAccountCount} account{visibleAccountCount === 1 ? '' : 's'}
           </span>
         </div>
       </aside>

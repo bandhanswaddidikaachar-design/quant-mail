@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { SuiteModule } from '@/lib/app-shell';
 
 export const MODULE_LABEL: Record<SuiteModule, string> = {
@@ -6,6 +7,73 @@ export const MODULE_LABEL: Record<SuiteModule, string> = {
   people: 'People',
   files: 'Files',
 };
+
+/** Unified flagship QuantMail squircle mark: sapphire Q-orbit wrapping a precision envelope. */
+export function QuantMailLogo({ size = 24, className }: { size?: number; className?: string }) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const bgId = `qm-bg-${uid}`;
+  const orbitId = `qm-orbit-${uid}`;
+  const glowId = `qm-glow-${uid}`;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 512 512"
+      className={className}
+      aria-hidden="true"
+      focusable="false"
+      fill="none"
+    >
+      <defs>
+        <radialGradient id={bgId} cx="50%" cy="18%" r="82%">
+          <stop offset="0" stopColor="#1A3260" />
+          <stop offset="0.58" stopColor="#0E1729" />
+          <stop offset="1" stopColor="#080B12" />
+        </radialGradient>
+        <linearGradient id={orbitId} x1="88" y1="88" x2="424" y2="424" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#60A5FA" />
+          <stop offset="0.48" stopColor="#3B82F6" />
+          <stop offset="1" stopColor="#22D3EE" />
+        </linearGradient>
+        <linearGradient id={glowId} x1="160" y1="184" x2="352" y2="316" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#FFFFFF" />
+          <stop offset="1" stopColor="#DBEAFE" />
+        </linearGradient>
+      </defs>
+      <rect width="512" height="512" rx="116" fill={`url(#${bgId})`} />
+      <rect
+        x="12"
+        y="12"
+        width="488"
+        height="488"
+        rx="104"
+        stroke="#FFFFFF"
+        strokeOpacity="0.12"
+        strokeWidth="6"
+      />
+      <circle cx="252" cy="240" r="132" stroke={`url(#${orbitId})`} strokeWidth="38" />
+      <path d="M332 320L396 388" stroke={`url(#${orbitId})`} strokeWidth="42" strokeLinecap="round" />
+      <circle cx="360" cy="120" r="18" fill="#22D3EE" />
+      <rect
+        x="176"
+        y="190"
+        width="152"
+        height="100"
+        rx="20"
+        fill="#0A0F1C"
+        stroke={`url(#${glowId})`}
+        strokeWidth="18"
+      />
+      <path
+        d="M190 208L252 254L314 208"
+        stroke={`url(#${glowId})`}
+        strokeWidth="18"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
 
 export function ModuleIcon({ module, size = 20 }: { module: SuiteModule; size?: number }) {
   const common = {

@@ -198,6 +198,10 @@ export interface QuantIdHandler {
   exchangeAuthorizationCode(input: QuantIdCodeExchangeInput): Promise<QuantIdCodeExchangeResult>;
   /** Delete every grant, session, code and token of an account. Returns the number of rows removed. */
   revokeAccount(accountId: string): number;
+  /** True when TOTP two-factor authentication is enabled on the account. */
+  isTotpEnabled(accountId: string): boolean;
+  /** Verify an authenticator TOTP code or single-use recovery code for the account. */
+  verifyTotpOrRecovery(accountId: string, code: string): boolean;
   /** Establish a signed cross-subdomain `qid_sso` cookie for an authenticated account. */
   establishSsoSession(accountId: string, req: IncomingMessage, res: ServerResponse): Promise<void>;
   /** Expire the cross-subdomain `qid_sso` cookie on this response. */

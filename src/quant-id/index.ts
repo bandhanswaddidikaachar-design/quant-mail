@@ -1606,6 +1606,24 @@ export function createQuantIdHandler(
       }
       return removed;
     },
+    isTotpEnabled(accountId) {
+      if (closed) return false;
+      try {
+        return totp.isEnabled(accountId);
+      } catch {
+        return false;
+      }
+    },
+    verifyTotpOrRecovery(accountId, code) {
+      if (closed) return false;
+      const trimmed = typeof code === 'string' ? code.trim() : '';
+      if (!trimmed) return false;
+      try {
+        return totp.verifyCode(accountId, trimmed) || totp.verifyRecoveryCode(accountId, trimmed);
+      } catch {
+        return false;
+      }
+    },
     async establishSsoSession(accountId, req, res) {
       if (closed) return;
       const account = effectiveAccounts.findAccount(accountId);

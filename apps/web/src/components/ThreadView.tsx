@@ -38,6 +38,7 @@ import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { sanitizeMailHtml } from '@/lib/html-sanitizer';
 import { ThreadSummaryCard } from './AiAssistBar';
+import { QuantMailLogo } from './shell/icons';
 
 export type NotifyKind = 'info' | 'ok' | 'error';
 
@@ -502,10 +503,10 @@ export default function ThreadView({
       <section className="pane reader" aria-label="Reading pane">
         <div className="reader-empty">
           <div className="reader-empty-mark">
-            <Mail size={26} aria-hidden />
+            <QuantMailLogo size={42} />
           </div>
-          <h2>Select a thread</h2>
-          <p>Select a message to read it.</p>
+          <h2>Select a conversation</h2>
+          <p>Choose an email from the list to read it, reply, or run Quanty AI.</p>
           <div className="reader-kbd">
             <span>
               <kbd>c</kbd> compose

@@ -465,8 +465,8 @@ export default function CustomDomainWizard() {
         .cdw-input, .cdw-select { width: 100%; height: 38px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--obsidian, var(--card)); color: var(--text); font: inherit; font-size: 13px; }
         .cdw-input:focus, .cdw-select:focus { outline: none; border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft); }
         .cdw-input[aria-invalid='true'] { border-color: var(--danger); }
-        .cdw-inline { display: flex; align-items: stretch; gap: 8px; flex-wrap: wrap; }
-        .cdw-inline .cdw-input { flex: 1 1 220px; min-width: 0; }
+        .cdw-inline { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+        .cdw-inline > .cdw-input { flex: 1 1 220px; min-width: 0; }
         .cdw-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
         .cdw-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--card); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
         .cdw-btn:hover:not(:disabled) { background: var(--card-hover); }
@@ -797,9 +797,8 @@ export default function CustomDomainWizard() {
           <span className="cdw-muted">Third-party IMAP / SMTP clients and integrations</span>
         </div>
         <p className="cdw-muted">
-          QuantMail has no separate IMAP app-password endpoint yet; it issues API keys through{' '}
-          <code>/v1/api-keys</code> for third-party clients. Create a dedicated key per device or app. The full key
-          is shown only once, right after creation.
+          Create a dedicated app password for third-party mail clients (Apple Mail, Thunderbird, IMAP/SMTP) or
+          automations. For your security, the full password is shown once right after creation.
         </p>
         {keyActionError ? (
           <p className="cdw-error" role="alert">

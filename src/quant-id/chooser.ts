@@ -260,6 +260,7 @@ body{
   display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:0 4px;
   margin:14px 0 0;text-align:center;font-size:12.5px;line-height:1.5;color:#9CA3AF;
 }
+.qid-footer-links{display:inline-flex;align-items:center;justify-content:center;gap:4px;white-space:nowrap}
 .qid-footer a{color:#93C5FD;text-decoration:none}
 .qid-footer a:hover{text-decoration:underline}
 .qid-footer a:focus-visible{outline:2px solid #60A5FA;outline-offset:2px;border-radius:4px}
@@ -272,10 +273,15 @@ body{
   .acct-btn{padding:10px 10px;gap:10px}
   .acct-remove{padding:0 10px}
 }
+@media (max-width:460px){
+  .qid-footer{flex-direction:column;gap:2px}
+  .qid-footer-lead-sep{display:none}
+}
 @media (max-width:400px){
   body{padding:14px 10px}
   .qid-left{padding:22px 16px 18px}
-  .acct-badge{display:none}
+  .acct-btn{padding:10px 8px;gap:8px}
+  .acct-badge{padding:3px 7px;font-size:10.5px}
 }
 `;
 
@@ -378,12 +384,14 @@ ${accountRows}
 </div>
 <footer class="qid-footer" aria-label="Legal and help">
 <span>Protected by QuantID SSO (PKCE)</span>
-<span aria-hidden="true">&middot;</span>
+<span class="qid-footer-lead-sep" aria-hidden="true">&middot;</span>
+<span class="qid-footer-links">
 <a href="mailto:support@quantmail.in">Help</a>
 <span aria-hidden="true">&middot;</span>
 <a href="https://quantmail.in/privacy">Privacy</a>
 <span aria-hidden="true">&middot;</span>
 <a href="https://quantmail.in/terms">Terms</a>
+</span>
 </footer>
 </main>
 </body>

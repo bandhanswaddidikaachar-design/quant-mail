@@ -181,7 +181,7 @@ const styles: Record<string, CSSProperties> = {
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: 6,
-    padding: '8px 10px',
+    padding: '5px 8px',
     borderRadius: 10,
     border: '1px solid var(--border, #232836)',
     background: 'var(--card-raised, #191E2A)',
@@ -202,25 +202,26 @@ const styles: Record<string, CSSProperties> = {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    minHeight: 36,
-    padding: '0 10px',
-    borderRadius: 8,
+    gap: 4,
+    minHeight: 30,
+    padding: '0 9px',
+    borderRadius: 999,
     border: '1px solid var(--border, #232836)',
     background: 'var(--card, #151923)',
     color: 'var(--text, #F3F4F6)',
-    fontSize: 12,
+    fontSize: 11.5,
     fontWeight: 600,
     lineHeight: 1.2,
     cursor: 'pointer',
   },
   customRow: {
     display: 'flex',
-    flex: '1 1 160px',
+    width: '100%',
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: 6,
     minWidth: 0,
+    paddingTop: 4,
   },
   input: {
     flex: '1 1 120px',
@@ -541,6 +542,7 @@ const TONE_MODES: ReadonlyArray<{ mode: DraftAssistMode; label: string }> = [
 
 export function ComposeQuantyBar({ subject, body, onApply, replyContext }: ComposeQuantyBarProps) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [customOpen, setCustomOpen] = useState(false);
   const [customPrompt, setCustomPrompt] = useState('');
   const [result, setResult] = useState<QuantyDraftAssistResult | null>(null);
   const [applied, setApplied] = useState(false);
@@ -620,6 +622,28 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
           );
         })}
 
+        <button
+          type="button"
+          onClick={() => setCustomOpen((open) => !open)}
+          aria-expanded={customOpen}
+          aria-label="Toggle custom Quanty instruction"
+          style={{
+            ...styles.toneButton,
+            ...(customOpen
+              ? { borderColor: 'var(--accent-line, rgba(59, 130, 246, 0.45))', background: 'var(--accent-soft, rgba(59, 130, 246, 0.16))' }
+              : {}),
+          }}
+        >
+          <Wand2 size={12} aria-hidden="true" />
+          <span>Custom</span>
+        </button>
+
+        <span role="status" aria-live="polite" style={{ ...styles.mutedSmall, marginLeft: 'auto', fontSize: 11.5 }}>
+          {loading ? 'Quanty is writing…' : applied ? 'Applied' : !canRun ? 'Start typing to use Quanty' : ''}
+        </span>
+      </div>
+
+      {customOpen ? (
         <div style={styles.customRow}>
           <input
             type="text"
@@ -634,27 +658,24 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
               }
             }}
             maxLength={1000}
-            placeholder="Custom instruction…"
+            placeholder="Ask Quanty how to rewrite…"
             aria-label="Custom instruction for Quanty"
             disabled={!canRun || loading}
-            style={styles.input}
+            style={{ ...styles.input, minHeight: 32 }}
+            autoFocus
           />
           <button
             type="button"
             onClick={() => void run('formal', 'custom', customPrompt)}
             disabled={!canRun || loading || customPrompt.trim().length === 0}
             aria-label="Run custom Quanty instruction"
-            style={disabledStyle(!canRun || loading || customPrompt.trim().length === 0, styles.ghostButton)}
+            style={disabledStyle(!canRun || loading || customPrompt.trim().length === 0, { ...styles.ghostButton, minHeight: 32 })}
           >
-            {busyAction === 'custom' ? <Loader2 size={14} aria-hidden="true" /> : <Wand2 size={14} aria-hidden="true" />}
+            {busyAction === 'custom' ? <Loader2 size={13} aria-hidden="true" /> : <Wand2 size={13} aria-hidden="true" />}
             <span>Run</span>
           </button>
         </div>
-
-        <span role="status" aria-live="polite" style={styles.mutedSmall}>
-          {loading ? 'Quanty is writing…' : applied ? 'Suggestion applied.' : !canRun ? 'Write a draft to use Quanty.' : ''}
-        </span>
-      </div>
+      ) : null}
 
       {failure ? (
         <div

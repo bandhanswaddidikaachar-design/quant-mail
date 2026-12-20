@@ -60,6 +60,15 @@ import {
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { dateGroupHeaders } from '@/lib/date-groups';
 import { undoGroupsFor } from '@/lib/mail-undo';
+import {
+  PULL_TRIGGER_PX,
+  SWIPE_TRIGGER_PX,
+  computePullOffset,
+  computeSwipeOffset,
+  detectSwipeIntent,
+  resolveSwipeAction,
+  type SwipeIntent,
+} from '@/lib/swipe-physics';
 
 export type FocusFilter = '' | InboxFocus;
 
@@ -347,11 +356,24 @@ export default function MailList({
   const [batchBusy, setBatchBusy] = useState(false);
   const [starPending, setStarPending] = useState<Set<string>>(() => new Set());
   const [fromDraft, setFromDraft] = useState(filters.from);
+  const [swipeState, setSwipeState] = useState<{ threadId: string; offsetX: number } | null>(null);
+  const [pullOffset, setPullOffset] = useState(0);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const rowMenuRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
   const prevSelectedIdRef = useRef<string | null>(selectedId);
+  const swipeGestureRef = useRef<{
+    threadId: string;
+    startX: number;
+    startY: number;
+    intent: SwipeIntent;
+    offsetX: number;
+    folder: string;
+  } | null>(null);
+  const swipeSuppressClickRef = useRef(false);
+  const pullGestureRef = useRef<{ startY: number; pulling: boolean; offset: number } | null>(null);
 
   useEffect(() => {
     setFromDraft(filters.from);
@@ -1041,8 +1063,92 @@ export default function MailList({
     [hideThreads, runBatch, unhideThreads],
   );
 
+  const handleRowTouchStart = useCallback((event: React.TouchEvent<HTMLDivElement>, thread: MailThread) => {
+    const touch = event.touches[0];
+    if (!touch) return;
+    swipeGestureRef.current = {
+      threadId: thread.threadId,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      intent: 'pending',
+      offsetX: 0,
+      folder: thread.folder,
+    };
+  }, []);
+
+  const handleRowTouchMove = useCallback((event: React.TouchEvent<HTMLDivElement>, thread: MailThread) => {
+    const gesture = swipeGestureRef.current;
+    const touch = event.touches[0];
+    if (!gesture || !touch || gesture.threadId !== thread.threadId) return;
+    const dx = touch.clientX - gesture.startX;
+    const dy = touch.clientY - gesture.startY;
+    if (gesture.intent === 'pending') {
+      const nextIntent = detectSwipeIntent(dx, dy);
+      gesture.intent = nextIntent;
+      if (nextIntent === 'vertical') return;
+    }
+    if (gesture.intent !== 'horizontal') return;
+    const offsetX = computeSwipeOffset(dx);
+    gesture.offsetX = offsetX;
+    setSwipeState({ threadId: thread.threadId, offsetX });
+  }, []);
+
+  const finishRowSwipe = useCallback(
+    (thread: MailThread) => {
+      const gesture = swipeGestureRef.current;
+      swipeGestureRef.current = null;
+      if (!gesture || gesture.threadId !== thread.threadId) return;
+      const finalX = gesture.offsetX;
+      setSwipeState((current) => (current?.threadId === thread.threadId ? null : current));
+      if (gesture.intent !== 'horizontal' || Math.abs(finalX) < 16) return;
+      swipeSuppressClickRef.current = true;
+      window.setTimeout(() => {
+        swipeSuppressClickRef.current = false;
+      }, 280);
+      const action = resolveSwipeAction(finalX, gesture.folder);
+      if (action === 'archive') runHoverAction('archive', thread);
+      else if (action === 'trash') runHoverAction('trash', thread);
+      else if (action === 'read') runHoverAction('read', thread);
+    },
+    [runHoverAction],
+  );
+
+  const handleListTouchStart = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
+    const scroller = listScrollRef.current;
+    const touch = event.touches[0];
+    if (!scroller || !touch || scroller.scrollTop > 0) return;
+    pullGestureRef.current = { startY: touch.clientY, pulling: false, offset: 0 };
+  }, []);
+
+  const handleListTouchMove = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
+    const pull = pullGestureRef.current;
+    const scroller = listScrollRef.current;
+    const touch = event.touches[0];
+    if (!pull || !scroller || !touch) return;
+    if (swipeGestureRef.current?.intent === 'horizontal') {
+      pullGestureRef.current = null;
+      setPullOffset(0);
+      return;
+    }
+    if (scroller.scrollTop > 0) return;
+    const dy = touch.clientY - pull.startY;
+    if (dy <= 12) return;
+    pull.pulling = true;
+    const offset = computePullOffset(dy);
+    pull.offset = offset;
+    setPullOffset(offset);
+  }, []);
+
+  const handleListTouchEnd = useCallback(() => {
+    const pull = pullGestureRef.current;
+    pullGestureRef.current = null;
+    if (pull?.pulling && pull.offset >= PULL_TRIGGER_PX * 0.72) {
+      onRefresh();
+    }
+    setPullOffset(0);
+  }, [onRefresh]);
+
   useEffect(() => {
-    if (!rowMenu) return;
     const onPointerDown = (event: globalThis.MouseEvent) => {
       const target = event.target as Node | null;
       if (target && rowMenuRef.current?.contains(target)) return;
@@ -1549,7 +1655,26 @@ export default function MailList({
         </div>
       ) : null}
 
-      <div className="list-scroll" role="list" aria-label="Threads">
+      <div
+        ref={listScrollRef}
+        className="list-scroll"
+        role="list"
+        aria-label="Threads"
+        onTouchStart={handleListTouchStart}
+        onTouchMove={handleListTouchMove}
+        onTouchEnd={handleListTouchEnd}
+        onTouchCancel={handleListTouchEnd}
+      >
+        {pullOffset > 0 ? (
+          <div
+            className={`ptr-indicator${pullOffset >= PULL_TRIGGER_PX * 0.72 ? ' ready' : ''}`}
+            style={{ height: pullOffset }}
+            aria-live="polite"
+          >
+            <RefreshCw size={14} className={pullOffset >= PULL_TRIGGER_PX * 0.72 ? 'ptr-spin' : undefined} aria-hidden />
+            <span>{pullOffset >= PULL_TRIGGER_PX * 0.72 ? 'Release to sync' : 'Pull to refresh'}</span>
+          </div>
+        ) : null}
         {error ? (
           <div className="center-state" role="alert">
             <ShieldAlert size={22} aria-hidden />
@@ -1632,6 +1757,10 @@ export default function MailList({
               const category = categoryMeta(thread.category);
               const CategoryIcon = category.icon;
               const groupHeader = groupHeaders[index];
+              const rowOffsetX = swipeState?.threadId === thread.threadId ? swipeState.offsetX : 0;
+              const leftActionIsTrash =
+                thread.folder === 'ARCHIVE' || thread.folder === 'TRASH' || thread.folder === 'SPAM';
+              const swipeReady = Math.abs(rowOffsetX) >= SWIPE_TRIGGER_PX;
               return (
                 <Fragment key={thread.threadId}>
                 {groupHeader ? (
@@ -1639,15 +1768,39 @@ export default function MailList({
                     {groupHeader}
                   </div>
                 ) : null}
+                <div className="thread-swipe-wrap">
+                  {rowOffsetX > 0 ? (
+                    <div className={`swipe-bg swipe-bg-right${swipeReady ? ' ready' : ''}`} aria-hidden>
+                      {unread ? <MailOpen size={17} /> : <Mail size={17} />}
+                      <span>{unread ? 'Read' : 'Unread'}</span>
+                    </div>
+                  ) : null}
+                  {rowOffsetX < 0 ? (
+                    <div
+                      className={`swipe-bg swipe-bg-left${leftActionIsTrash ? ' danger' : ''}${swipeReady ? ' ready' : ''}`}
+                      aria-hidden
+                    >
+                      <span>{leftActionIsTrash ? 'Delete' : 'Archive'}</span>
+                      {leftActionIsTrash ? <Trash2 size={17} /> : <Archive size={17} />}
+                    </div>
+                  ) : null}
                 <div
                   role="listitem"
                   ref={(node) => {
                     if (node) rowRefs.current.set(thread.threadId, node);
                     else rowRefs.current.delete(thread.threadId);
                   }}
-                  className={`thread-row${unread ? ' unread' : ''}${selected ? ' is-selected' : ''}${active ? ' is-active' : ''}`}
+                  className={`thread-row${unread ? ' unread' : ''}${selected ? ' is-selected' : ''}${active ? ' is-active' : ''}${rowOffsetX !== 0 ? ' is-swiping' : ''}`}
+                  style={rowOffsetX !== 0 ? { transform: `translate3d(${rowOffsetX}px, 0, 0)` } : undefined}
                   aria-current={active ? 'true' : undefined}
-                  onClick={() => onSelect(thread)}
+                  onTouchStart={(event) => handleRowTouchStart(event, thread)}
+                  onTouchMove={(event) => handleRowTouchMove(event, thread)}
+                  onTouchEnd={() => finishRowSwipe(thread)}
+                  onTouchCancel={() => finishRowSwipe(thread)}
+                  onClick={() => {
+                    if (swipeSuppressClickRef.current) return;
+                    onSelect(thread);
+                  }}
                   title={thread.subject || '(no subject)'}
                 >
                   <button
@@ -1889,6 +2042,7 @@ export default function MailList({
                   >
                     <Star size={15} fill={thread.flagged ? 'currentColor' : 'none'} aria-hidden />
                   </button>
+                </div>
                 </div>
                 </Fragment>
               );

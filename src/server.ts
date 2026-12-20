@@ -3483,7 +3483,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       // POST /v1/auth/login
       if (method === 'POST' && pathname === '/v1/auth/login') {
         const rawBuf = await readRawBody(req);
-        const body = parseOwnedBody<{ identifier?: string; password?: string }>(rawBuf);
+        const body = parseOwnedBody<{
+          identifier?: string;
+          password?: string;
+          totpCode?: string;
+          recoveryCode?: string;
+        }>(rawBuf);
         const identifier = body.identifier?.trim();
         const password = body.password;
 
@@ -3504,6 +3509,42 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             },
           });
           return;
+        }
+
+        // Enforce QuantID TOTP / recovery code before minting session or qid_sso cookie.
+        const quantIdLoad = getQuantIdHandler();
+        if (quantIdLoad) {
+          const qid = await quantIdLoad;
+          if (qid.isTotpEnabled(user.id)) {
+            const rawCode = (
+              typeof body.totpCode === 'string'
+                ? body.totpCode
+                : typeof body.recoveryCode === 'string'
+                  ? body.recoveryCode
+                  : ''
+            ).trim();
+            if (!rawCode) {
+              sendJson(res, 401, {
+                error: {
+                  code: 'TOTP_REQUIRED',
+                  message: 'Two-factor authentication code is required',
+                },
+                totpRequired: true,
+              });
+              return;
+            }
+            if (!qid.verifyTotpOrRecovery(user.id, rawCode)) {
+              authSecurity.recordLoginFailure(identifier, req);
+              sendJson(res, 401, {
+                error: {
+                  code: 'INVALID_TOTP',
+                  message: 'Invalid authenticator or recovery code',
+                },
+                totpRequired: true,
+              });
+              return;
+            }
+          }
         }
 
         authSecurity.recordLoginSuccess(identifier);
