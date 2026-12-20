@@ -53,6 +53,317 @@ function stripCrLf(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
 }
 
+const STRICT_UTF8_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+const CP1252_BYTE_BY_CHAR: Readonly<Record<string, number>> = {
+  '\u20AC': 0x80,
+  '\u201A': 0x82,
+  '\u0192': 0x83,
+  '\u201E': 0x84,
+  '\u2026': 0x85,
+  '\u2020': 0x86,
+  '\u2021': 0x87,
+  '\u02C6': 0x88,
+  '\u2030': 0x89,
+  '\u0160': 0x8a,
+  '\u2039': 0x8b,
+  '\u0152': 0x8c,
+  '\u017D': 0x8e,
+  '\u2018': 0x91,
+  '\u2019': 0x92,
+  '\u201C': 0x93,
+  '\u201D': 0x94,
+  '\u2022': 0x95,
+  '\u2013': 0x96,
+  '\u2014': 0x97,
+  '\u02DC': 0x98,
+  '\u2122': 0x99,
+  '\u0161': 0x9a,
+  '\u203A': 0x9b,
+  '\u0153': 0x9c,
+  '\u017E': 0x9e,
+  '\u0178': 0x9f,
+};
+
+function mojibakeCharToByte(ch: string): number {
+  const code = ch.codePointAt(0);
+  if (code === undefined) return -1;
+  if (code <= 0xff) return code;
+  return CP1252_BYTE_BY_CHAR[ch] ?? -1;
+}
+
+/**
+ * Repairs UTF-8 bytes that were decoded as latin1/Windows-1252 (e.g. "â€”" -> "—",
+ * "Ã©" -> "é"). Only valid, multi-byte UTF-8 sequences are rewritten; ordinary
+ * Latin-1 text such as "Café" is left untouched.
+ */
+export function repairUtf8Mojibake(value: string): string {
+  if (!/[\u00c2-\u00f4]/.test(value)) return value;
+  let current = value;
+  for (let pass = 0; pass < 3; pass += 1) {
+    let out = '';
+    let changed = false;
+    for (let i = 0; i < current.length; i += 1) {
+      const lead = current.charCodeAt(i);
+      if (lead < 0xc2 || lead > 0xf4) {
+        out += current[i];
+        continue;
+      }
+      let length = 2;
+      let minSecond = 0x80;
+      let maxSecond = 0xbf;
+      if (lead <= 0xdf) {
+        length = 2;
+      } else if (lead <= 0xef) {
+        length = 3;
+        if (lead === 0xe0) minSecond = 0xa0;
+        if (lead === 0xed) maxSecond = 0x9f;
+      } else {
+        length = 4;
+        if (lead === 0xf0) minSecond = 0x90;
+        if (lead === 0xf4) maxSecond = 0x8f;
+      }
+      const bytes: number[] = [lead];
+      let valid = true;
+      for (let j = 1; j < length; j += 1) {
+        const ch = current[i + j];
+        if (!ch) {
+          valid = false;
+          break;
+        }
+        const next = mojibakeCharToByte(ch);
+        if (next < 0x80 || next > 0xbf || (j === 1 && (next < minSecond || next > maxSecond))) {
+          valid = false;
+          break;
+        }
+        bytes.push(next);
+      }
+      if (!valid) {
+        out += current[i];
+        continue;
+      }
+      try {
+        const decoded = STRICT_UTF8_DECODER.decode(Uint8Array.from(bytes));
+        const codePoint = decoded.codePointAt(0) ?? 0;
+        if (decoded.length === 0 || codePoint < 0x20 || codePoint === 0x7f || decoded.includes('\uFFFD')) {
+          out += current[i];
+          continue;
+        }
+        out += decoded;
+        i += length - 1;
+        changed = true;
+      } catch {
+        out += current[i];
+      }
+    }
+    if (!changed || out === current) return current;
+    current = out;
+  }
+  return current;
+}
+
+function normalizeMimeCharset(raw: string): string {
+  const cleaned = (raw ?? '').trim().replace(/^["']|["']$/g, '').toLowerCase();
+  const star = cleaned.indexOf('*');
+  return (star === -1 ? cleaned : cleaned.slice(0, star)).trim();
+}
+
+const UTF8_CHARSETS = new Set(['', 'utf-8', 'utf8', 'utf_8', 'csutf8', 'unicode-1-1-utf-8']);
+const CP1252_DECODE_EXTRA: Readonly<Record<number, string>> = {
+  0x80: '\u20AC', 0x82: '\u201A', 0x83: '\u0192', 0x84: '\u201E', 0x85: '\u2026',
+  0x86: '\u2020', 0x87: '\u2021', 0x88: '\u02C6', 0x89: '\u2030', 0x8a: '\u0160',
+  0x8b: '\u2039', 0x8c: '\u0152', 0x8e: '\u017D', 0x91: '\u2018', 0x92: '\u2019',
+  0x93: '\u201C', 0x94: '\u201D', 0x95: '\u2022', 0x96: '\u2013', 0x97: '\u2014',
+  0x98: '\u02DC', 0x99: '\u2122', 0x9a: '\u0161', 0x9b: '\u203A', 0x9c: '\u0153',
+  0x9e: '\u017E', 0x9f: '\u0178',
+};
+const CP1252_CHARSETS = new Set([
+  'windows-1252',
+  'cp1252',
+  'x-cp1252',
+  'iso-8859-1',
+  'iso8859-1',
+  'iso_8859-1',
+  'latin1',
+  'latin-1',
+  'us-ascii',
+  'ascii',
+  'ansi_x3.4-1968',
+]);
+
+function decodeCp1252Bytes(bytes: Uint8Array): string {
+  let out = '';
+  for (const byte of bytes) {
+    out += CP1252_DECODE_EXTRA[byte] ?? String.fromCharCode(byte);
+  }
+  return out;
+}
+
+function decodeMimeBytes(bytes: Uint8Array, charset: string): string {
+  const cs = normalizeMimeCharset(charset);
+  if (UTF8_CHARSETS.has(cs)) {
+    try {
+      return STRICT_UTF8_DECODER.decode(bytes);
+    } catch {
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+  }
+  if (CP1252_CHARSETS.has(cs)) return decodeCp1252Bytes(bytes);
+  try {
+    return new TextDecoder(cs).decode(bytes);
+  } catch {
+    try {
+      return Buffer.from(bytes).toString('utf8');
+    } catch {
+      return '';
+    }
+  }
+}
+
+function decodeQEncodedBytes(data: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < data.length; i += 1) {
+    const ch = data[i] ?? '';
+    if (ch === '_') {
+      bytes.push(0x20);
+    } else if (ch === '=' && /^[0-9a-fA-F]{2}$/.test(data.slice(i + 1, i + 3))) {
+      bytes.push(Number.parseInt(data.slice(i + 1, i + 3), 16));
+      i += 2;
+    } else if (ch.charCodeAt(0) <= 0x7f) {
+      bytes.push(ch.charCodeAt(0));
+    } else {
+      for (const byte of Buffer.from(ch, 'utf8')) bytes.push(byte);
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+
+function decodeBEncodedBytes(data: string): Uint8Array {
+  const cleaned = data.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(Buffer.from(cleaned, 'base64'));
+}
+
+type MimeHeaderToken =
+  | { kind: 'text'; value: string }
+  | { kind: 'word'; charset: string; encoding: 'B' | 'Q'; data: string; raw: string };
+
+/**
+ * Decodes RFC 2047 encoded words in MIME headers with charset-aware byte decoding,
+ * adjacent/folded word joining, and conservative UTF-8 mojibake repair.
+ */
+export function decodeMimeHeader(input: string): string {
+  if (typeof input !== 'string' || input.length === 0) return '';
+  const unfolded = input.replace(/\r?\n[ \t]+/g, ' ');
+  if (!unfolded.includes('=?')) return repairUtf8Mojibake(unfolded);
+
+  const wordRe = /=\?([^?\s]+)\?([bBqQ])\?([^?]*)\?=/g;
+  const tokens: MimeHeaderToken[] = [];
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = wordRe.exec(unfolded)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push({ kind: 'text', value: unfolded.slice(lastIndex, match.index) });
+    }
+    tokens.push({
+      kind: 'word',
+      charset: match[1] ?? 'utf-8',
+      encoding: (match[2] ?? 'B').toUpperCase() === 'Q' ? 'Q' : 'B',
+      data: match[3] ?? '',
+      raw: match[0],
+    });
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < unfolded.length) {
+    tokens.push({ kind: 'text', value: unfolded.slice(lastIndex) });
+  }
+
+  const trimmed: MimeHeaderToken[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    const previous = trimmed[trimmed.length - 1];
+    const next = tokens[i + 1];
+    if (token.kind === 'text' && /^\s*$/.test(token.value) && previous?.kind === 'word' && next?.kind === 'word') {
+      continue;
+    }
+    trimmed.push(token);
+  }
+
+  let out = '';
+  let index = 0;
+  while (index < trimmed.length) {
+    const token = trimmed[index]!;
+    if (token.kind === 'text') {
+      out += token.value;
+      index += 1;
+      continue;
+    }
+    const charset = normalizeMimeCharset(token.charset);
+    const parts: Uint8Array[] = [];
+    let rawFallback = '';
+    let cursor = index;
+    while (cursor < trimmed.length) {
+      const word = trimmed[cursor]!;
+      if (word.kind !== 'word' || normalizeMimeCharset(word.charset) !== charset) break;
+      try {
+        parts.push(word.encoding === 'B' ? decodeBEncodedBytes(word.data) : decodeQEncodedBytes(word.data));
+      } catch {
+        rawFallback += word.raw;
+      }
+      cursor += 1;
+    }
+    if (rawFallback.length > 0 || parts.length === 0) {
+      out += rawFallback;
+    } else {
+      const total = parts.reduce((sum, part) => sum + part.length, 0);
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const part of parts) {
+        merged.set(part, offset);
+        offset += part.length;
+      }
+      out += decodeMimeBytes(merged, charset);
+    }
+    index = cursor;
+  }
+  return repairUtf8Mojibake(out);
+}
+
+export const decodeRfc2047Header = decodeMimeHeader;
+
+/** Decodes base64 / quoted-printable MIME bodies using the declared charset. */
+export function decodeTransferEncodedText(
+  input: string,
+  encoding: string | undefined,
+  charset = 'utf-8',
+): string {
+  const enc = (encoding ?? '').trim().toLowerCase();
+  if (enc === 'base64') {
+    try {
+      const bytes = decodeBEncodedBytes(input);
+      return repairUtf8Mojibake(decodeMimeBytes(bytes, charset));
+    } catch {
+      return input;
+    }
+  }
+  if (enc === 'quoted-printable') {
+    const unwrapped = input.replace(/=\r?\n/g, '');
+    const bytes: number[] = [];
+    for (let i = 0; i < unwrapped.length; i += 1) {
+      const ch = unwrapped[i] ?? '';
+      if (ch === '=' && /^[0-9a-fA-F]{2}$/.test(unwrapped.slice(i + 1, i + 3))) {
+        bytes.push(Number.parseInt(unwrapped.slice(i + 1, i + 3), 16));
+        i += 2;
+      } else if (ch.charCodeAt(0) <= 0x7f) {
+        bytes.push(ch.charCodeAt(0));
+      } else {
+        for (const byte of Buffer.from(ch, 'utf8')) bytes.push(byte);
+      }
+    }
+    return repairUtf8Mojibake(decodeMimeBytes(Uint8Array.from(bytes), charset));
+  }
+  return repairUtf8Mojibake(input);
+}
+
 /**
  * True when a relay refused the sender address itself (envelope or header From),
  * e.g. OCI Email Delivery: "535 Authorization failed: Envelope From address <x> not authorized".
@@ -2338,7 +2649,8 @@ export function buildDeliveryStatusNotification(
   const now = options.now ?? new Date();
   const boundary = `qm-dsn-${randomUUID()}`;
   const subjectMatch = /^Subject:[ \t]*(.*(?:\r\n[ \t].*)*)/im.exec(bounce.originalHeaders);
-  const originalSubject = subjectMatch?.[1]?.replace(/\r\n[ \t]+/g, ' ').trim();
+  const rawOriginalSubject = subjectMatch?.[1]?.replace(/\r\n[ \t]+/g, ' ').trim();
+  const originalSubject = rawOriginalSubject ? decodeMimeHeader(rawOriginalSubject) : '';
   const subject = originalSubject ? `Undeliverable: ${originalSubject}` : 'Undeliverable message';
   const expired = bounce.reason === 'expired';
   const lines = bounce.recipients.map(

@@ -1,0 +1,172 @@
+.page {
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 14px;
+  box-sizing: border-box;
+  background-color: var(--obsidian);
+  background-image: radial-gradient(
+    ellipse 80% 50% at 50% -10%,
+    color-mix(in srgb, var(--brand) 16%, transparent),
+    transparent 72%
+  );
+  color: var(--text);
+  font-family: var(--font-sans);
+}
+
+.card {
+  width: 100%;
+  max-width: 428px;
+  padding: 32px 24px 24px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--card);
+  box-shadow: var(--shadow-lg);
+  box-sizing: border-box;
+  text-align: center;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  margin-bottom: 22px;
+}
+
+.logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--brand) 0%, var(--brand-pressed) 100%);
+  color: var(--brand-text);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--brand) 35%, transparent);
+}
+
+.wordmark {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.code {
+  margin: 0 0 6px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  color: var(--brand-hover);
+}
+
+.title {
+  margin: 0 0 10px;
+  font-size: 26px;
+  line-height: 32px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.helper {
+  margin: 0 0 22px;
+  font-size: 15px;
+  line-height: 23px;
+  color: var(--muted);
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.primary,
+.secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  font-size: 15px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.primary {
+  border: 1px solid var(--brand);
+  background: var(--brand);
+  color: var(--brand-text);
+}
+
+.primary:hover {
+  border-color: var(--brand-hover);
+  background: var(--brand-hover);
+}
+
+.secondary {
+  border: 1px solid var(--border);
+  background: var(--card-raised);
+  color: var(--text);
+}
+
+.secondary:hover {
+  border-color: color-mix(in srgb, var(--brand) 35%, var(--border));
+  background: var(--card-hover);
+}
+
+.primary:focus-visible,
+.secondary:focus-visible,
+.ecoLink:focus-visible,
+.legal a:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.ecosystem {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2px 12px;
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.ecoLink {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 2px;
+  font-size: 13px;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.ecoLink:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+.legal {
+  margin: 4px 0 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.legal a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 4px;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.legal a:hover {
+  color: var(--text);
+  text-decoration: underline;
+}

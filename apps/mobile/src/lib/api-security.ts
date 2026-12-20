@@ -8,6 +8,8 @@
 import { apiClient, AuthSessionResponse, isApiError } from './api-client';
 import { PREFS_CACHE_KEY } from './api-settings';
 import { storage } from './storage';
+import { unregisterPushNotifications } from './push';
+import { clearOfflineCache } from './offline-cache';
 
 // ============================================================================
 // Password recovery
@@ -87,6 +89,11 @@ export async function revokeOtherSessions(): Promise<number> {
  */
 export async function signOutEverywhere(): Promise<void> {
   try {
+    await unregisterPushNotifications();
+  } catch {
+    // Best-effort; sign-out continues below.
+  }
+  try {
     await apiClient.call<unknown>('/v1/auth/sign-out-everywhere', { method: 'POST' });
   } catch {
     // Best-effort: the local session is cleared below either way.
@@ -94,6 +101,11 @@ export async function signOutEverywhere(): Promise<void> {
   await storage.removeItem(PREFS_CACHE_KEY);
   // Clears token, owner, profile and accounts; auth listeners return to sign-in.
   await apiClient.clearSession();
+  try {
+    await clearOfflineCache();
+  } catch {
+    // Best-effort cleanup.
+  }
 }
 
 // ============================================================================

@@ -492,7 +492,7 @@ export function ThreadCard({
             <TouchableOpacity
               onPress={() => onAction('toggleFlag', thread)}
               disabled={selectionMode}
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
               style={styles.starToggle}
               accessibilityRole="button"
               accessibilityLabel={thread.flagged ? 'Remove flag' : 'Flag conversation'}
@@ -679,7 +679,7 @@ const useStyles = makeStyles((colors) => ({
     flexDirection: 'row',
     alignItems: 'flex-start',
     backgroundColor: colors.background,
-    paddingVertical: 10,
+    paddingVertical: 11,
     paddingRight: 14,
   },
   cardSelected: {
@@ -757,6 +757,7 @@ const useStyles = makeStyles((colors) => ({
   time: {
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
+    flexShrink: 0,
   },
   timeUnread: {
     color: colors.unread,
@@ -781,12 +782,18 @@ const useStyles = makeStyles((colors) => ({
   },
   snippet: {
     flex: 1,
+    minWidth: 0,
     color: colors.muted,
     fontSize: typography.fontSizes.sm,
     lineHeight: typography.lineHeights.sm,
   },
   starToggle: {
-    paddingLeft: 2,
+    minWidth: 44,
+    minHeight: 44,
+    marginVertical: -12,
+    marginRight: -12,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   draftTag: {
     color: colors.danger,

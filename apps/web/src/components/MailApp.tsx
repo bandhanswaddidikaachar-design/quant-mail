@@ -144,8 +144,6 @@ const FOLDERS = [
 
 type FolderKey = (typeof FOLDERS)[number]['key'];
 
-const FAVORITE_FOLDERS: readonly FolderKey[] = ['INBOX', 'DRAFTS', 'SENT'];
-
 const CATEGORY_META: Array<{ value: MailCategory; label: string; icon: typeof Mail }> = [
   { value: 'PRIMARY', label: 'Primary', icon: Mail },
   { value: 'UPDATES', label: 'Updates', icon: Bell },
@@ -1619,18 +1617,21 @@ export default function MailApp() {
 
   const avatarLabel = avatarInitials((activeAccount?.displayName || owner).split('@')[0] || '?');
 
+  // Favorite labels live under Favorites, so they are excluded from the Labels tree.
+  const regularLabels = useMemo(() => labels.filter((entry) => !entry.favorite), [labels]);
+
   // Labels nest by parentId. Orphans (unknown parent) render at the root.
   const labelChildren = useMemo(() => {
-    const known = new Set(labels.map((entry) => entry.id));
+    const known = new Set(regularLabels.map((entry) => entry.id));
     const map = new Map<string | null, Label[]>();
-    for (const entry of labels) {
+    for (const entry of regularLabels) {
       const parent = entry.parentId && known.has(entry.parentId) && entry.parentId !== entry.id ? entry.parentId : null;
       const bucket = map.get(parent) ?? [];
       bucket.push(entry);
       map.set(parent, bucket);
     }
     return map;
-  }, [labels]);
+  }, [regularLabels]);
 
   const favoriteLabels = useMemo(() => labels.filter((entry) => entry.favorite), [labels]);
 
@@ -1898,15 +1899,18 @@ export default function MailApp() {
               onClick={() => setAccountMenuOpen((open) => !open)}
               aria-expanded={accountMenuOpen}
               aria-haspopup="menu"
+              title={activeAccount?.email || defaultFrom || undefined}
             >
               <span className="avatar" aria-hidden>
                 {avatarLabel}
               </span>
               <span className="account-meta">
                 <span className="account-name">{userName || activeAccount?.displayName || 'Owner inbox'}</span>
-                <span className="account-addr">{activeAccount?.email || defaultFrom}</span>
               </span>
               <ChevronDown size={14} aria-hidden style={{ color: 'var(--dim)' }} />
+              <span className="account-addr" title={activeAccount?.email || defaultFrom || undefined}>
+                {activeAccount?.email || defaultFrom}
+              </span>
             </button>
             <button
               type="button"
@@ -1977,41 +1981,24 @@ export default function MailApp() {
             if ((event.target as HTMLElement).closest('.nav-item')) setNavDrawerOpen(false);
           }}
         >
-          <div className="nav-section nav-favorites">
-            <div className="nav-label">Favorites</div>
-            {FAVORITE_FOLDERS.map((key) => {
-              const item = FOLDERS.find((entry) => entry.key === key);
-              if (!item) return null;
-              const Icon = item.icon;
-              const count = key === 'INBOX' ? counts.inboxUnread : 0;
-              return (
+          {favoriteLabels.length > 0 ? (
+            <div className="nav-section nav-favorites">
+              <div className="nav-label">Favorites</div>
+              {favoriteLabels.map((entry) => (
                 <button
-                  key={`fav-${key}`}
+                  key={`fav-label-${entry.id}`}
                   type="button"
                   className="nav-item"
-                  aria-current={folderKey === key && !activeLabelId && !activeViewId && !category}
-                  onClick={() => selectFolder(key)}
+                  aria-current={activeLabelId === entry.id}
+                  onClick={() => selectLabel(entry.id)}
+                  onContextMenu={(event) => openLabelMenu(event, entry.id)}
                 >
-                  <Icon size={15} aria-hidden />
-                  <span>{item.label}</span>
-                  {count > 0 ? <span className="nav-count strong">{count}</span> : null}
+                  <span className="label-dot" style={{ background: labelColorVar(entry.color) }} aria-hidden />
+                  <span>{entry.name}</span>
                 </button>
-              );
-            })}
-            {favoriteLabels.map((entry) => (
-              <button
-                key={`fav-label-${entry.id}`}
-                type="button"
-                className="nav-item"
-                aria-current={activeLabelId === entry.id}
-                onClick={() => selectLabel(entry.id)}
-                onContextMenu={(event) => openLabelMenu(event, entry.id)}
-              >
-                <span className="label-dot" style={{ background: labelColorVar(entry.color) }} aria-hidden />
-                <span>{entry.name}</span>
-              </button>
-            ))}
-          </div>
+              ))}
+            </div>
+          ) : null}
 
           <div className="nav-section">
             <div className="nav-label">Folders</div>
@@ -2081,7 +2068,7 @@ export default function MailApp() {
               </button>
             </div>
             {labelsOpen ? (
-              labels.length === 0 ? (
+              regularLabels.length === 0 ? (
                 <div className="nav-empty">No labels yet</div>
               ) : (
                 renderLabelBranch(null, 0)
@@ -2304,8 +2291,9 @@ export default function MailApp() {
       ) : null}
 
       {view === 'mail' && !readerOpen ? (
-        <button type="button" className="qm-fab" onClick={() => openCompose(null)} aria-label="New mail" title="New mail">
-          <ComposeIcon size={22} />
+        <button type="button" className="qm-fab" onClick={() => openCompose(null)} aria-label="Compose" title="Compose">
+          <ComposeIcon size={20} />
+          <span className="qm-fab-label">Compose</span>
         </button>
       ) : null}
 

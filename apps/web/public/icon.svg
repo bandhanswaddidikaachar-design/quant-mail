@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="QuantMail">
+  <defs>
+    <linearGradient id="qm-orbit" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#60A5FA"/>
+    </linearGradient>
+    <radialGradient id="qm-bg" cx="50%" cy="22%" r="78%">
+      <stop offset="0" stop-color="#13203A"/>
+      <stop offset="1" stop-color="#0B0D12"/>
+    </radialGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#qm-bg)"/>
+  <rect x="10" y="10" width="492" height="492" rx="102" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="3"/>
+  <circle cx="256" cy="242" r="122" fill="none" stroke="url(#qm-orbit)" stroke-width="44"/>
+  <path d="M320 312 L392 390" fill="none" stroke="url(#qm-orbit)" stroke-width="44" stroke-linecap="round"/>
+  <rect x="186" y="198" width="140" height="88" rx="18" fill="#0B0D12" stroke="#F3F4F6" stroke-width="16"/>
+  <path d="M198 214 L256 256 L314 214" fill="none" stroke="#F3F4F6" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

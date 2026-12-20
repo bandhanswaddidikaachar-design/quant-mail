@@ -993,21 +993,31 @@
     border-top: 1px solid var(--border-soft);
   }
   .qm-fab {
-    display: grid;
-    place-items: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
     position: fixed;
     right: 16px;
     bottom: calc(var(--tabbar-h) + 16px + env(safe-area-inset-bottom, 0px));
     z-index: 30;
-    width: 56px;
+    width: auto;
     height: 56px;
-    padding: 0;
+    padding: 0 20px 0 16px;
     border: 0;
-    border-radius: 16px;
+    border-radius: 999px;
     background: var(--brand);
     color: var(--brand-text);
+    font: inherit;
+    font-size: 15px;
+    font-weight: 600;
+    white-space: nowrap;
     box-shadow: var(--shadow-lg);
     cursor: pointer;
+  }
+
+  .qm-fab-label {
+    line-height: 1;
   }
   .qm-fab:active {
     background: var(--brand-pressed);

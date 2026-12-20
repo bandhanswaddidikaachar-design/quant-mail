@@ -87,6 +87,7 @@ jobs:
 
       - name: Restore or generate release keystore
         id: keystore
+        if: ${{ (inputs.build_type || 'release') == 'release' }}
         env:
           KEYSTORE_B64: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.QUANTMAIL_RELEASE_KEYSTORE_PASSWORD }}
@@ -172,10 +173,15 @@ jobs:
           mkdir -p /tmp/artifacts
 
           if [ "$BUILD_TYPE" = "debug" ]; then
-            echo "Building Debug APK..."
+            echo "Building Debug APK (signed with the debug keystore; no release secrets needed)..."
             ./gradlew assembleDebug -Pandroid.kotlinVersion=1.9.25 -PkotlinVersion=1.9.25 --no-daemon --max-workers=2
             APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
-            cp "$APK_SRC" /tmp/artifacts/QuantMail-Android.apk
+            if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+              echo "::error::Debug APK was not produced"
+              exit 1
+            fi
+            cp "$APK_SRC" /tmp/artifacts/QuantMail-Android-debug.apk
+            APK_OUT="/tmp/artifacts/QuantMail-Android-debug.apk"
           else
             echo "Building Release APK..."
             ./gradlew assembleRelease -Pandroid.kotlinVersion=1.9.25 -PkotlinVersion=1.9.25 --no-daemon --max-workers=2 || ./gradlew app:assembleRelease -Pandroid.kotlinVersion=1.9.25 -PkotlinVersion=1.9.25 --no-daemon --max-workers=2
@@ -196,12 +202,23 @@ jobs:
 
             echo "Verifying APK signature..."
             apksigner verify --verbose /tmp/artifacts/QuantMail-Android.apk || true
+            APK_OUT="/tmp/artifacts/QuantMail-Android.apk"
           fi
 
-          ls -lh /tmp/artifacts/QuantMail-Android.apk
-          echo "apk_path=/tmp/artifacts/QuantMail-Android.apk" >> $GITHUB_OUTPUT
+          ls -lh "$APK_OUT"
+          echo "apk_path=$APK_OUT" >> $GITHUB_OUTPUT
 
-      - name: Upload APK artifact
+      - name: Upload debug APK artifact
+        if: ${{ (inputs.build_type || 'release') == 'debug' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuantMail-Android-debug.apk
+          path: /tmp/artifacts/QuantMail-Android-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload release APK artifact
+        if: ${{ (inputs.build_type || 'release') == 'release' }}
         uses: actions/upload-artifact@v4
         with:
           name: QuantMail-Android.apk
@@ -210,13 +227,18 @@ jobs:
           retention-days: 30
 
       - name: Deploy APK to live download endpoint on OCI
-        if: ${{ inputs.deploy_live != false }}
+        if: ${{ (inputs.build_type || 'release') == 'release' && inputs.deploy_live != false }}
         env:
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
           SSH_KEY: ${{ secrets.QUANTMAIL_OCI_SSH_KEY || secrets.QUANT_OCI_SSH_KEY || secrets.QUANTZING_OCI_SSH_KEY }}
           VM_IP: ${{ vars.QUANTMAIL_VM_IP || vars.QUANT_VM_IP || '137.23.44.221' }}
           SSH_USER: ${{ vars.QUANTMAIL_SSH_USER || vars.QUANT_SSH_USER || 'ubuntu' }}
           APK_PATH: ${{ steps.build_apk.outputs.apk_path }}
         run: |
+          if [ "$BUILD_TYPE" != "release" ]; then
+            echo "Skipping OCI deployment for non-release build ($BUILD_TYPE)."
+            exit 0
+          fi
           if [ -z "$SSH_KEY" ]; then
             echo "Skipping OCI deployment (QUANTMAIL_OCI_SSH_KEY is not configured)."
             exit 0

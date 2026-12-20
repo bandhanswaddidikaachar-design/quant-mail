@@ -1,4 +1,4 @@
-/* QuantMail sign-in and account creation: flagship Obsidian Dark elevated card. Theme variables only. */
+﻿/* QuantMail sign-in and account creation: flagship Obsidian Dark elevated card. Theme variables only. */
 .auth-page {
   position: fixed;
   inset: 0;
@@ -37,6 +37,7 @@
   color: var(--muted);
   cursor: pointer;
   border-radius: var(--radius-sm);
+  text-decoration: none;
 }
 
 .auth-icon-btn {
@@ -308,6 +309,34 @@
   cursor: default;
 }
 
+.auth-legal-note {
+  margin: 14px 0 0;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.auth-legal-note a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 4px;
+  color: var(--brand);
+  text-decoration: none;
+}
+
+.auth-legal-note a:hover {
+  color: var(--brand-hover);
+  text-decoration: underline;
+}
+
+.auth-legal-note a:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 .auth-muted {
   color: var(--muted);
 }
@@ -347,19 +376,19 @@
 }
 
 .auth-primary {
-  border: 1px solid var(--brand);
-  background: var(--brand);
+  border: 1px solid #2F6FEB;
+  background: #2F6FEB;
   color: var(--brand-text);
 }
 
 .auth-primary:hover:not(:disabled) {
-  border-color: var(--brand-hover);
-  background: var(--brand-hover);
+  border-color: #2563EB;
+  background: #2563EB;
 }
 
 .auth-primary:active:not(:disabled) {
-  border-color: var(--brand-pressed);
-  background: var(--brand-pressed);
+  border-color: #1D4ED8;
+  background: #1D4ED8;
 }
 
 .auth-primary:disabled {
@@ -387,7 +416,7 @@
   align-items: center;
   gap: 12px;
   margin: 0 0 14px;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -466,26 +495,72 @@
 
 .auth-footer {
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  padding: 12px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  gap: 2px 10px;
+  padding: 4px 16px calc(4px + env(safe-area-inset-bottom, 0px));
   flex-shrink: 0;
 }
 
-.auth-ecosystem-nav {
+.auth-legal-nav {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: center;
-  gap: 2px 12px;
+  gap: 0 10px;
+}
+
+.auth-nav-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0 10px;
+}
+
+.auth-footer-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  flex: none;
+}
+
+/* Mobile: keep one legal row + one ecosystem row (<=2 rows) at 390px while every link
+   keeps its 44px hit height. */
+@media (max-width: 720px) {
+  .auth-footer {
+    padding: 4px 8px calc(4px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .auth-legal-nav {
+    flex-direction: column;
+    flex-wrap: nowrap;
+    gap: 0;
+    width: 100%;
+  }
+
+  .auth-nav-group {
+    flex-wrap: wrap;
+    gap: 0 2px;
+    width: 100%;
+  }
+
+  .auth-footer-sep {
+    display: none;
+  }
+
+  .auth-footer .auth-footer-link {
+    padding: 10px 5px;
+    font-size: 12.5px;
+  }
 }
 
 .auth-footer-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 44px;
   min-height: 44px;
   padding: 10px 8px;
   border: 0;
@@ -495,6 +570,7 @@
   font-size: 13px;
   color: var(--muted);
   text-decoration: none;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -541,7 +617,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted);
 }
 
@@ -552,9 +628,9 @@
   flex: none;
   padding: 5px 10px;
   border-radius: 999px;
-  background: var(--brand);
+  background: #2563EB;
   color: var(--brand-text);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
 }
 
@@ -589,7 +665,7 @@
   border: 1px solid var(--border);
   background: var(--card-raised);
   color: var(--text);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.02em;
 }
@@ -639,13 +715,13 @@
 }
 
 .auth-preview-snippet {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted);
 }
 
 .auth-preview-time {
   padding-top: 1px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--dim);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -731,7 +807,8 @@
   }
 
   .auth-capability,
-  .auth-ecosystem-hint {
+  .auth-ecosystem-hint,
+  .auth-legal-note {
     text-align: left;
   }
 
@@ -774,6 +851,34 @@
     width: 100%;
     max-width: 428px;
     margin: 0;
+  }
+}
+
+/* Mobile: auth card first so the primary CTA is inside the first 844px fold; preview follows below. */
+@media (max-width: 767px) {
+  .auth-hero {
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+  }
+
+  .auth-hero--welcome .auth-card {
+    order: -1;
+    margin-top: 12px;
+    margin-bottom: 16px;
+  }
+
+  .auth-hero--welcome .auth-preview {
+    order: 1;
+    width: calc(100% - 28px);
+    margin: 0 auto 8px;
+    box-sizing: border-box;
+  }
+
+  .auth-hero--welcome .auth-card .auth-brand {
+    margin-bottom: 12px;
   }
 }
 

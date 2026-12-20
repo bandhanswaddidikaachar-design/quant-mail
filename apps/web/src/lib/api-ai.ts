@@ -1,0 +1,276 @@
+/**
+ * Quanty AI mail assistant client (web).
+ *
+ * Talks to the `/v1/ai/*` routes mounted by the QuantMail backend. Auth and base URL follow
+ * the same conventions as `lib/api.ts` (bearer session token + `apiBase()`).
+ * Failures are returned as structured values so callers keep the `code` and `retryAfter`.
+ */
+import { apiBase, clearSession, getSessionToken, UNAUTHORIZED_EVENT } from '@/lib/api';
+
+export type AiFailureCode =
+  | 'AI_UNAVAILABLE'
+  | 'AI_QUOTA_EXCEEDED'
+  | 'UNAUTHORIZED'
+  | (string & {});
+
+export interface QuantyAiFailure {
+  ok: false;
+  code: AiFailureCode;
+  message: string;
+  retryAfter: number | null;
+}
+
+export interface QuantyDetectedEvent {
+  title: string;
+  dateHint: string;
+  startDate?: string;
+}
+
+export type QuantyThreadSummarySuccess = {
+  ok: true;
+  summaryBullets: string[];
+  actionItems: string[];
+  detectedOtp: string | null;
+  detectedEvents: QuantyDetectedEvent[];
+};
+
+export type QuantyThreadSummaryResult =
+  | QuantyThreadSummarySuccess
+  | (QuantyAiFailure & { detectedOtp: string | null });
+
+export const DRAFT_ASSIST_MODES = ['formal', 'concise', 'friendly', 'hinglish', 'reply'] as const;
+export type DraftAssistMode = (typeof DRAFT_ASSIST_MODES)[number];
+
+export interface DraftAssistInput {
+  mode: DraftAssistMode;
+  subject: string;
+  currentBody: string;
+  replyContext?: string;
+  customPrompt?: string;
+}
+
+export type QuantyDraftAssistResult =
+  | { ok: true; subject: string; body: string }
+  | QuantyAiFailure;
+
+export interface QuantySmartSearchSuccess {
+  ok: true;
+  query: string;
+  hasFiles?: boolean;
+  from?: string;
+  afterDate?: string;
+  beforeDate?: string;
+}
+
+export type QuantySmartSearchResult = QuantySmartSearchSuccess | QuantyAiFailure;
+
+const UNAVAILABLE_MESSAGE = 'Quanty AI is temporarily unavailable.';
+const QUOTA_MESSAGE = 'Quanty AI daily limit reached. Try again after the quota resets.';
+
+type InternalFailure = QuantyAiFailure & { detectedOtp?: string | null };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function unavailableFailure(): InternalFailure {
+  return { ok: false, code: 'AI_UNAVAILABLE', message: UNAVAILABLE_MESSAGE, retryAfter: null };
+}
+
+function retryAfterFromResponse(response: Response): number | null {
+  const header = response.headers.get('retry-after');
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    return Number.isFinite(seconds) && seconds > 0 ? Math.ceil(seconds) : null;
+  }
+  const at = Date.parse(trimmed);
+  if (Number.isFinite(at)) {
+    const diff = Math.ceil((at - Date.now()) / 1000);
+    return diff > 0 ? diff : null;
+  }
+  return null;
+}
+
+function failureFrom(parsed: unknown, response: Response): InternalFailure {
+  if (isRecord(parsed) && parsed['ok'] === false && typeof parsed['code'] === 'string') {
+    const retryRaw = parsed['retryAfter'];
+    const retryAfter =
+      typeof retryRaw === 'number' && Number.isFinite(retryRaw) && retryRaw >= 0
+        ? retryRaw
+        : retryAfterFromResponse(response);
+    const message =
+      typeof parsed['message'] === 'string' && parsed['message'].trim()
+        ? parsed['message']
+        : UNAVAILABLE_MESSAGE;
+    const failure: InternalFailure = { ok: false, code: parsed['code'], message, retryAfter };
+    if ('detectedOtp' in parsed) {
+      failure.detectedOtp = typeof parsed['detectedOtp'] === 'string' ? parsed['detectedOtp'] : null;
+    }
+    return failure;
+  }
+  const envelope = isRecord(parsed) && isRecord(parsed['error']) ? parsed['error'] : null;
+  if (envelope && typeof envelope['code'] === 'string') {
+    const retryRaw = envelope['retryAfterSeconds'];
+    const retryAfter =
+      typeof retryRaw === 'number' && Number.isFinite(retryRaw) && retryRaw >= 0
+        ? retryRaw
+        : retryAfterFromResponse(response);
+    const message =
+      typeof envelope['message'] === 'string' && envelope['message'].trim()
+        ? envelope['message']
+        : UNAVAILABLE_MESSAGE;
+    return { ok: false, code: envelope['code'], message, retryAfter };
+  }
+  if (response.status === 429) {
+    return {
+      ok: false,
+      code: 'AI_QUOTA_EXCEEDED',
+      message: QUOTA_MESSAGE,
+      retryAfter: retryAfterFromResponse(response),
+    };
+  }
+  if (response.status === 401) {
+    return { ok: false, code: 'UNAUTHORIZED', message: 'Sign in required', retryAfter: null };
+  }
+  return { ...unavailableFailure(), retryAfter: retryAfterFromResponse(response) };
+}
+
+async function aiPost(
+  path: string,
+  body: unknown,
+): Promise<{ ok: true; parsed: unknown } | { ok: false; failure: InternalFailure }> {
+  const url = `${apiBase()}${path}`;
+  const headers: Record<string, string> = {
+    accept: 'application/json',
+    'content-type': 'application/json',
+  };
+  const token = getSessionToken();
+  if (token) headers['authorization'] = `Bearer ${token}`;
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers,
+      cache: 'no-store',
+      body: JSON.stringify(body),
+    });
+  } catch {
+    return { ok: false, failure: unavailableFailure() };
+  }
+
+  const text = await response.text().catch(() => '');
+  let parsed: unknown;
+  if (text) {
+    try {
+      parsed = JSON.parse(text) as unknown;
+    } catch {
+      parsed = undefined;
+    }
+  }
+
+  if (response.status === 401) {
+    if (token && typeof window !== 'undefined') {
+      clearSession();
+      window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
+    }
+    if (isRecord(parsed)) return { ok: false, failure: failureFrom(parsed, response) };
+    return { ok: false, failure: { ok: false, code: 'UNAUTHORIZED', message: 'Sign in required', retryAfter: null } };
+  }
+
+  if (!response.ok) {
+    return { ok: false, failure: isRecord(parsed) ? failureFrom(parsed, response) : failureFrom(undefined, response) };
+  }
+  if (parsed === undefined) return { ok: false, failure: unavailableFailure() };
+  if (isRecord(parsed) && parsed['ok'] === false) {
+    return { ok: false, failure: failureFrom(parsed, response) };
+  }
+  return { ok: true, parsed };
+}
+
+function toPublicFailure(failure: InternalFailure): QuantyAiFailure {
+  return { ok: false, code: failure.code, message: failure.message, retryAfter: failure.retryAfter };
+}
+
+function normalizeEvents(value: unknown): QuantyDetectedEvent[] {
+  if (!Array.isArray(value)) return [];
+  const events: QuantyDetectedEvent[] = [];
+  for (const item of value) {
+    if (!isRecord(item)) continue;
+    const title = item['title'];
+    const dateHint = item['dateHint'];
+    if (typeof title !== 'string' || !title.trim()) continue;
+    const event: QuantyDetectedEvent = {
+      title: title.trim(),
+      dateHint: typeof dateHint === 'string' ? dateHint.trim() : '',
+    };
+    if (typeof item['startDate'] === 'string' && item['startDate'].trim()) {
+      event.startDate = item['startDate'].trim();
+    }
+    events.push(event);
+  }
+  return events;
+}
+
+export async function summarizeThreadWithQuanty(threadId: string): Promise<QuantyThreadSummaryResult> {
+  const outcome = await aiPost('/v1/ai/summarize-thread', { threadId: threadId.trim() });
+  if (!outcome.ok) {
+    return { ...outcome.failure, detectedOtp: outcome.failure.detectedOtp ?? null };
+  }
+  const parsed = outcome.parsed;
+  if (
+    !isRecord(parsed) ||
+    parsed['ok'] !== true ||
+    !Array.isArray(parsed['summaryBullets']) ||
+    !Array.isArray(parsed['actionItems'])
+  ) {
+    return { ...unavailableFailure(), detectedOtp: null };
+  }
+  return {
+    ok: true,
+    summaryBullets: parsed['summaryBullets'].filter((item): item is string => typeof item === 'string'),
+    actionItems: parsed['actionItems'].filter((item): item is string => typeof item === 'string'),
+    detectedOtp: typeof parsed['detectedOtp'] === 'string' ? parsed['detectedOtp'] : null,
+    detectedEvents: normalizeEvents(parsed['detectedEvents']),
+  };
+}
+
+export async function assistDraftWithQuanty(input: DraftAssistInput): Promise<QuantyDraftAssistResult> {
+  const payload: DraftAssistInput = {
+    mode: input.mode,
+    subject: input.subject,
+    currentBody: input.currentBody,
+    ...(input.replyContext ? { replyContext: input.replyContext } : {}),
+    ...(input.customPrompt ? { customPrompt: input.customPrompt } : {}),
+  };
+  const outcome = await aiPost('/v1/ai/draft-assist', payload);
+  if (!outcome.ok) return toPublicFailure(outcome.failure);
+  const parsed = outcome.parsed;
+  if (
+    !isRecord(parsed) ||
+    parsed['ok'] !== true ||
+    typeof parsed['subject'] !== 'string' ||
+    typeof parsed['body'] !== 'string' ||
+    !parsed['body'].trim()
+  ) {
+    return unavailableFailure();
+  }
+  return { ok: true, subject: parsed['subject'], body: parsed['body'] };
+}
+
+export async function smartSearchWithQuanty(query: string): Promise<QuantySmartSearchResult> {
+  const outcome = await aiPost('/v1/ai/smart-search', { query: query.trim() });
+  if (!outcome.ok) return toPublicFailure(outcome.failure);
+  const parsed = outcome.parsed;
+  if (!isRecord(parsed) || parsed['ok'] !== true || typeof parsed['query'] !== 'string') {
+    return unavailableFailure();
+  }
+  const result: QuantySmartSearchSuccess = { ok: true, query: parsed['query'] };
+  if (typeof parsed['hasFiles'] === 'boolean') result.hasFiles = parsed['hasFiles'];
+  if (typeof parsed['from'] === 'string' && parsed['from'].trim()) result.from = parsed['from'].trim();
+  if (typeof parsed['afterDate'] === 'string' && parsed['afterDate'].trim()) result.afterDate = parsed['afterDate'].trim();
+  if (typeof parsed['beforeDate'] === 'string' && parsed['beforeDate'].trim()) result.beforeDate = parsed['beforeDate'].trim();
+  return result;
+}

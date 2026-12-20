@@ -80,7 +80,6 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   const [step, setStep] = useState<Step>(notice ? 'signin-id' : 'welcome');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [helpOpen, setHelpOpen] = useState(false);
 
   const [identifier, setIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -118,6 +117,13 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   }, []);
 
   useEffect(() => {
+    const auth = new URLSearchParams(window.location.search).get('auth');
+    if (auth === 'forgot') setStep('forgot-id');
+    else if (auth === 'signin') setStep('signin-id');
+    else if (auth === 'signup') setStep('su-handle');
+  }, []);
+
+  useEffect(() => {
     if (step !== 'signin-id' || !passkeySupported) return;
     let active = true;
 
@@ -151,7 +157,6 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
 
   const go = (next: Step) => {
     setError(null);
-    setHelpOpen(false);
     setShowPassword(false);
     setStep(next);
   };
@@ -258,7 +263,9 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       const result = await signInWithPasskey();
       if (result) finishAuthentication(result);
     } catch (err) {
-      if (!isPasskeyCancelled(err)) setError("That passkey didn't work. Try again or use your password.");
+      if (!isPasskeyCancelled(err)) {
+        setError("This browser couldn't verify a passkey. Sign in with your password instead, or add a passkey later in Settings.");
+      }
     } finally {
       modalPasskeyRef.current = false;
       setPasskeyBusy(false);
@@ -409,15 +416,14 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
         >
           <ChevronLeft size={22} aria-hidden />
         </button>
-        <button
-          type="button"
+        <a
           className="auth-icon-btn"
-          onClick={() => setHelpOpen((open) => !open)}
-          aria-label="Help"
-          aria-expanded={helpOpen}
+          href="mailto:support@quantmail.in?subject=QuantMail%20help"
+          aria-label="Email QuantMail support"
+          title="Email support@quantmail.in"
         >
           <CircleHelp size={20} aria-hidden />
-        </button>
+        </a>
       </header>
 
       <div className={`auth-hero${step === 'welcome' ? ' auth-hero--welcome' : ''}`}>
@@ -431,12 +437,6 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
           </div>
 
           {chip ? <div className="auth-chip">{chip}</div> : null}
-
-          {helpOpen ? (
-            <div className="auth-help" role="note">
-              {HELP[step]}
-            </div>
-          ) : null}
 
           <form className="auth-form" onSubmit={onSubmit} noValidate>
             {step === 'welcome' ? (
@@ -458,7 +458,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                   </button>
                 </div>
                 <p className="auth-ecosystem-hint">
-                  One QuantID for Mail, Calendar, Quanty AI, QuantGit, QuantZing &amp; QuantCooks
+                  One QuantID for Mail, Calendar, Quanty, QuantGit, QuantZing &amp; QuantCooks
                 </p>
                 {passkeySupported ? (
                   <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
@@ -489,6 +489,11 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 New to QuantMail?{' '}
                 <button type="button" className="auth-link" onClick={() => go('su-handle')}>
                   Create an account
+                </button>
+              </p>
+              <p className="auth-link-row">
+                <button type="button" className="auth-link" onClick={() => go('forgot-id')} disabled={busy}>
+                  Forgot password?
                 </button>
               </p>
               <Primary busy={busy}>Next</Primary>
@@ -617,9 +622,14 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 autoComplete="off"
                 autoFocus
                 suffix={`@${QUANT_DOMAIN}`}
+                required
+                minLength={3}
+                maxLength={30}
+                pattern="[a-z0-9._-]+"
               />
               <p className="auth-muted auth-small">{HELP['su-handle']}</p>
               <ErrorLine message={error} />
+              <LegalNote consent />
               <p className="auth-link-row">
                 Already have an account?{' '}
                 <button type="button" className="auth-link" onClick={() => go('signin-id')}>
@@ -706,6 +716,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
               />
               <p className="auth-muted auth-small">At least {MIN_PASSWORD_LENGTH} characters.</p>
               <ErrorLine message={error} />
+              <LegalNote consent />
               <Primary busy={busy}>Create account</Primary>
             </>
           ) : null}
@@ -728,15 +739,26 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       </div>
 
       <footer className="auth-footer">
-        <button type="button" className="auth-footer-link" onClick={() => setHelpOpen(true)}>
-          Help and feedback
-        </button>
-        <nav className="auth-ecosystem-nav" aria-label="Quant ecosystem">
-          {QUANTOS_ECOSYSTEM.map((item) => (
-            <a key={item.id} href={item.href} className="auth-footer-link">
-              {item.label}
+        <nav className="auth-legal-nav" aria-label="Help, legal and Quant ecosystem">
+          <div className="auth-nav-group auth-nav-legal">
+            <a href="mailto:support@quantmail.in?subject=QuantMail%20feedback" className="auth-footer-link">
+              Help and feedback
             </a>
-          ))}
+            <a href="/terms" className="auth-footer-link">
+              Terms
+            </a>
+            <a href="/privacy" className="auth-footer-link">
+              Privacy
+            </a>
+          </div>
+          <span className="auth-footer-sep" aria-hidden />
+          <div className="auth-nav-group auth-nav-eco">
+            {QUANTOS_ECOSYSTEM.map((item) => (
+              <a key={item.id} href={item.href} className="auth-footer-link">
+                {item.id === 'quanty' ? 'Quanty' : item.label}
+              </a>
+            ))}
+          </div>
         </nav>
       </footer>
     </div>
@@ -786,7 +808,7 @@ const PREVIEW_POINTS = [
   'Private, fast email with your own @quantmail.in address',
   'One QuantID account for Mail, Calendar, Quanty, QuantGit, QuantZing & QuantCooks',
   'Passkey-ready — sign in without a password',
-  'End-to-end session security (QuantID SSO)',
+  'Protected by QuantID single sign-on (PKCE)',
 ] as const;
 
 function LandingPreview() {
@@ -839,13 +861,31 @@ interface FieldProps {
   autoComplete?: string;
   inputMode?: React.HTMLAttributes<HTMLInputElement>['inputMode'];
   maxLength?: number;
+  minLength?: number;
+  pattern?: string;
+  required?: boolean;
   autoFocus?: boolean;
   suffix?: string;
   trailing?: React.ReactNode;
   className?: string;
 }
 
-function Field({ label, value, onChange, type = 'text', autoComplete, inputMode, maxLength, autoFocus, suffix, trailing, className }: FieldProps) {
+function Field({
+  label,
+  value,
+  onChange,
+  type = 'text',
+  autoComplete,
+  inputMode,
+  maxLength,
+  minLength,
+  pattern,
+  required,
+  autoFocus,
+  suffix,
+  trailing,
+  className,
+}: FieldProps) {
   const id = useId();
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -864,6 +904,9 @@ function Field({ label, value, onChange, type = 'text', autoComplete, inputMode,
           autoComplete={autoComplete}
           inputMode={inputMode}
           maxLength={maxLength}
+          minLength={minLength}
+          pattern={pattern}
+          required={required}
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}
@@ -889,6 +932,23 @@ function ErrorLine({ message }: { message: string | null }) {
   return (
     <p className="auth-error" role="alert">
       {message}
+    </p>
+  );
+}
+
+function LegalNote({ consent = false }: { consent?: boolean }) {
+  return (
+    <p className="auth-legal-note">
+      {consent ? (
+        <>
+          By creating an account, you agree to our <a href="/terms">Terms</a> and <a href="/privacy">Privacy Policy</a>.
+        </>
+      ) : (
+        <>
+          <a href="/terms">Terms</a> <span aria-hidden>·</span> <a href="/privacy">Privacy</a>{' '}
+          <span aria-hidden>·</span> <a href="mailto:support@quantmail.in">Help</a>
+        </>
+      )}
     </p>
   );
 }

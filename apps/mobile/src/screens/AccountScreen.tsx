@@ -13,6 +13,7 @@ import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, AccountProvider } from '../types';
 import { storage } from '../lib/storage';
+import { clearOfflineCache } from '../lib/offline-cache';
 import { avatarColor, initialsFor } from '../lib/mail-utils';
 import { disconnectAccount, errorText, listAccounts, resumeAccount, syncAccount } from '../lib/api-settings';
 import { InlineState, SettingsSection, SheetHeader } from '../components/settings/SettingsPrimitives';
@@ -166,6 +167,7 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
     setDisconnectError(null);
     try {
       await disconnectAccount(disconnectTarget.accountId);
+      await clearOfflineCache(disconnectTarget.accountId).catch(() => undefined);
       const remaining = accounts.filter((a) => a.accountId !== disconnectTarget.accountId);
       setAccounts(remaining);
       await storage.saveAccounts(remaining);

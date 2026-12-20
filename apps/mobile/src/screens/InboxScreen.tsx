@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   FlatList,
   Modal,
   Platform,
@@ -38,6 +39,7 @@ import {
   X,
 } from 'lucide-react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useFocusEffect } from '@react-navigation/native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, Category, Draft, Focus, Folder, Thread, ThreadPatch } from '../types';
@@ -55,6 +57,15 @@ import { withDateHeaders } from '../lib/thread-groups';
 import type { DateGroup } from '../lib/thread-groups';
 import type { MailLabel, MailView, MoveFolder, ThreadListQuery } from '../lib/api-mail';
 import { storage } from '../lib/storage';
+import { sendMail } from '../lib/api-compose';
+import {
+  countOutbox,
+  flushOutbox,
+  isOfflineError,
+  loadCachedThreads,
+  saveCachedThreads,
+} from '../lib/offline-cache';
+import type { OutboxItem } from '../lib/offline-cache';
 import {
   avatarColor,
   errorMessage,
@@ -226,12 +237,31 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const [activeLabelId, setActiveLabelId] = useState<string | null>(null);
   const [activeViewId, setActiveViewId] = useState<string | null>(null);
   const [listsError, setListsError] = useState<string | null>(null);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [outboxCount, setOutboxCount] = useState(0);
+  const [outboxNotice, setOutboxNotice] = useState<string | null>(null);
+  const [undoBar, setUndoBar] = useState<{
+    message: string;
+    items: Array<{ threadId: string; previousFolder: Folder }>;
+  } | null>(null);
 
   const requestSeq = useRef(0);
   const rawCountRef = useRef(0);
   const threadsRef = useRef<Thread[]>([]);
   threadsRef.current = threads;
   const lift = useRef(new rn.Animated.Value(0)).current;
+  const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const outboxNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const outboxFlushing = useRef(false);
+  const flushOutboxRef = useRef<() => Promise<void>>(async () => {});
+
+  useEffect(
+    () => () => {
+      if (undoTimer.current) clearTimeout(undoTimer.current);
+      if (outboxNoticeTimer.current) clearTimeout(outboxNoticeTimer.current);
+    },
+    [],
+  );
 
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
 
@@ -310,19 +340,33 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     let cancelled = false;
     void loadSwipePrefs();
     void loadLists();
-    apiClient
-      .getAccounts()
-      .then((rows) => {
+    const pickActive = (rows: Account[], saved: string | null): string | null => {
+      if (saved && rows.some((row) => row.accountId === saved)) return saved;
+      return rows[0]?.accountId ?? null;
+    };
+    void (async () => {
+      const [savedActive, cachedAccounts] = await Promise.all([
+        storage.getActiveAccountId().catch(() => null),
+        storage.getAccounts().catch(() => [] as Account[]),
+      ]);
+      try {
+        const rows = await apiClient.getAccounts();
         if (cancelled) return;
         setAccounts(rows);
-        setActiveAccountId((current) => current ?? rows[0]?.accountId ?? null);
-      })
-      .catch((cause) => {
-        if (!cancelled) setError(errorMessage(cause));
-      })
-      .finally(() => {
+        setActiveAccountId((current) => current ?? pickActive(rows, savedActive));
+      } catch (cause) {
+        if (cancelled) return;
+        if (cachedAccounts.length > 0) {
+          setAccounts((current) => (current.length > 0 ? current : cachedAccounts));
+          setActiveAccountId((current) => current ?? pickActive(cachedAccounts, savedActive));
+          if (!isOfflineError(cause)) setError(errorMessage(cause));
+        } else {
+          setError(errorMessage(cause));
+        }
+      } finally {
         if (!cancelled) setAccountsReady(true);
-      });
+      }
+    })();
     return () => {
       cancelled = true;
       requestSeq.current += 1;
@@ -372,6 +416,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     setDrafts([]);
     setHasMore(false);
     setError(null);
+    setOfflineMode(false);
     setSelectedIds(new Set());
     setLoading(true);
     rawCountRef.current = 0;
@@ -452,15 +497,33 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         setThreads(visibleInStarred(rows));
         setDrafts([]);
         setHasMore(rows.length >= PAGE_SIZE);
+        setOfflineMode(false);
+        if (viewFilter === 'ALL' && !scopedByList && !debouncedQuery) {
+          void saveCachedThreads(activeAccountId, folder, rows);
+        }
       }
       setError(null);
     } catch (cause) {
       if (requestSeq.current !== seq) return;
+      if (!isDrafts && isOfflineError(cause)) {
+        const cached = await loadCachedThreads(activeAccountId, folder).catch(() => []);
+        if (requestSeq.current !== seq) return;
+        if (cached.length > 0) {
+          rawCountRef.current = cached.length;
+          setThreads(visibleInStarred(cached));
+          setDrafts([]);
+          setHasMore(false);
+          setError(null);
+          setOfflineMode(true);
+          return;
+        }
+      }
       if (!silent) {
         setThreads([]);
         setDrafts([]);
         setHasMore(false);
       }
+      setOfflineMode(false);
       setError(errorMessage(cause));
     } finally {
       if (requestSeq.current === seq) setLoading(false);
@@ -495,10 +558,80 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     void loadRows();
   }, [accountsReady, activeAccountId, folder, viewFilter, category, focus, queryDep, activeLabelId, activeViewId]);
 
+  const refreshOutbox = useCallback(async (): Promise<number> => {
+    try {
+      const count = await countOutbox();
+      setOutboxCount(count);
+      return count;
+    } catch {
+      return 0;
+    }
+  }, []);
+
+  const flushQueuedOutbox = async (): Promise<void> => {
+    if (outboxFlushing.current) return;
+    outboxFlushing.current = true;
+    try {
+      const result = await flushOutbox(async (item: OutboxItem) => {
+        await sendMail(item.payload);
+      });
+      const count = await countOutbox().catch(() => result.remaining);
+      setOutboxCount(count);
+      if (result.sent > 0) {
+        const message =
+          count > 0
+            ? `Outbox: sent ${result.sent}, ${count} still waiting`
+            : `Outbox: sent ${result.sent} ${result.sent === 1 ? 'message' : 'messages'}`;
+        setOutboxNotice(message);
+        if (outboxNoticeTimer.current) clearTimeout(outboxNoticeTimer.current);
+        outboxNoticeTimer.current = setTimeout(() => {
+          outboxNoticeTimer.current = null;
+          setOutboxNotice(null);
+        }, 4000);
+        void loadRows(true);
+        void loadInboxUnread();
+      } else if (result.failed > 0 || count > 0) {
+        const waiting = count > 0 ? count : result.remaining;
+        setOutboxNotice(`${waiting} ${waiting === 1 ? 'message' : 'messages'} waiting — will retry when back online`);
+      } else {
+        setOutboxNotice(null);
+      }
+    } catch {
+      // Best-effort; the next refresh/focus/foreground retries.
+    } finally {
+      outboxFlushing.current = false;
+    }
+  };
+  flushOutboxRef.current = flushQueuedOutbox;
+
+  useEffect(() => {
+    void refreshOutbox();
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        void refreshOutbox();
+        void flushOutboxRef.current();
+      }
+    });
+    return () => subscription.remove();
+  }, [refreshOutbox]);
+
+  useFocusEffect(
+    useCallback(() => {
+      void refreshOutbox();
+      void flushOutboxRef.current();
+    }, [refreshOutbox, activeAccountId]),
+  );
+
   const refresh = async (): Promise<void> => {
     setRefreshing(true);
     try {
-      await Promise.all([loadRows(true), loadInboxUnread(), loadSwipePrefs(), loadLists()]);
+      await Promise.all([
+        loadRows(true),
+        loadInboxUnread(),
+        loadSwipePrefs(),
+        loadLists(),
+        flushQueuedOutbox(),
+      ]);
     } finally {
       setRefreshing(false);
     }
@@ -615,6 +748,55 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     return failed;
   };
 
+  const dismissUndoBar = () => {
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    undoTimer.current = null;
+    setUndoBar(null);
+  };
+
+  const showUndoBar = (message: string, ids: string[]) => {
+    const items = ids
+      .map((threadId) => {
+        const current = threadsRef.current.find((thread) => thread.threadId === threadId);
+        if (!current) return null;
+        return { threadId, previousFolder: current.folder };
+      })
+      .filter((item): item is { threadId: string; previousFolder: Folder } => item !== null);
+    if (items.length === 0) return;
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    setUndoBar({ message, items });
+    undoTimer.current = setTimeout(() => {
+      undoTimer.current = null;
+      setUndoBar(null);
+    }, 5000);
+  };
+
+  const undoLastAction = async (): Promise<void> => {
+    const bar = undoBar;
+    if (!bar) return;
+    dismissUndoBar();
+    const outcomes = await Promise.all(
+      bar.items.map(async (entry) => {
+        try {
+          const target: MoveFolder =
+            entry.previousFolder === 'ARCHIVE' ||
+            entry.previousFolder === 'TRASH' ||
+            entry.previousFolder === 'SPAM'
+              ? entry.previousFolder
+              : 'INBOX';
+          await moveThread(entry.threadId, target);
+          return true;
+        } catch {
+          return false;
+        }
+      }),
+    );
+    if (outcomes.some((ok) => !ok)) {
+      setError('Could not undo that action for every conversation.');
+    }
+    await Promise.all([loadRows(true), loadInboxUnread()]);
+  };
+
   const handleAction = (action: ThreadAction, thread: Thread): void => {
     const ids = [thread.threadId];
     switch (action) {
@@ -632,11 +814,19 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         return;
       case 'archive':
         if (thread.folder === 'ARCHIVE') return;
-        void updateThreads(ids, { folder: 'ARCHIVE' }).then(() => loadInboxUnread());
+        showUndoBar('Conversation archived', ids);
+        void updateThreads(ids, { folder: 'ARCHIVE' }).then((failed) => {
+          if (failed > 0) dismissUndoBar();
+          return loadInboxUnread();
+        });
         return;
       case 'trash':
         if (thread.folder === 'TRASH') return;
-        void updateThreads(ids, { folder: 'TRASH' }).then(() => loadInboxUnread());
+        showUndoBar('Conversation moved to Trash', ids);
+        void updateThreads(ids, { folder: 'TRASH' }).then((failed) => {
+          if (failed > 0) dismissUndoBar();
+          return loadInboxUnread();
+        });
         return;
       default:
         return;
@@ -647,8 +837,17 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     if (batchActing || selectedIds.size === 0) return;
     setBatchActing(true);
     const ids = Array.from(selectedIds);
+    if (patch.folder === 'ARCHIVE' || patch.folder === 'TRASH') {
+      showUndoBar(
+        patch.folder === 'ARCHIVE'
+          ? `Archived ${ids.length} ${ids.length === 1 ? 'conversation' : 'conversations'}`
+          : `Moved ${ids.length} ${ids.length === 1 ? 'conversation' : 'conversations'} to Trash`,
+        ids,
+      );
+    }
     try {
-      await updateThreads(ids, patch);
+      const failed = await updateThreads(ids, patch);
+      if (failed > 0) dismissUndoBar();
     } finally {
       setBatchActing(false);
     }
@@ -1195,6 +1394,33 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
   const renderListHeader = () => (
     <View>
+      {offlineMode ? (
+        <View style={styles.offlineBanner} accessibilityLiveRegion="polite">
+          <Info size={15} color={colors.headerText} />
+          <Text style={styles.offlineBannerText}>Offline — showing cached mail</Text>
+        </View>
+      ) : null}
+
+      {outboxCount > 0 || outboxNotice ? (
+        <View style={styles.outboxBanner} accessibilityLiveRegion="polite">
+          <Send size={14} color={colors.accent} />
+          <Text style={styles.outboxBannerText} numberOfLines={2}>
+            {outboxNotice ??
+              `${outboxCount} ${outboxCount === 1 ? 'message' : 'messages'} in outbox — will send when back online`}
+          </Text>
+          {outboxCount > 0 ? (
+            <TouchableOpacity
+              onPress={() => void flushQueuedOutbox()}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityRole="button"
+              accessibilityLabel="Send queued mail now"
+            >
+              <Text style={styles.errorBannerAction}>Send now</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+      ) : null}
+
       {error && rows.length > 0 ? (
         <View style={styles.errorBanner}>
           <AlertTriangle size={16} color={colors.warning} />
@@ -1468,6 +1694,26 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         showsVerticalScrollIndicator={false}
       />
 
+      {undoBar ? (
+        <View
+          style={[styles.undoBar, { bottom: isSelectionMode ? insets.bottom + 16 : 84 }]}
+          accessibilityLiveRegion="polite"
+        >
+          <Text style={styles.undoText} numberOfLines={1}>
+            {undoBar.message}
+          </Text>
+          <TouchableOpacity
+            onPress={() => void undoLastAction()}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            style={styles.undoButton}
+            accessibilityRole="button"
+            accessibilityLabel="Undo"
+          >
+            <Text style={styles.undoAction}>Undo</Text>
+          </TouchableOpacity>
+        </View>
+      ) : null}
+
       {!isSelectionMode ? (
         <rn.Animated.View style={[styles.bottomBar, { transform: [{ translateY: lift }] }]}>
           <View style={styles.searchPill}>
@@ -1677,7 +1923,7 @@ const useStyles = makeStyles((colors) => ({
     flex: 1,
   },
   listContent: {
-    paddingBottom: 110,
+    paddingBottom: 126,
   },
 
   // Header
@@ -1771,15 +2017,15 @@ const useStyles = makeStyles((colors) => ({
     fontWeight: typography.fontWeights.bold,
   },
   headerButton: {
-    width: 36,
-    height: 36,
+    width: 44,
+    height: 44,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
   },
   accountAvatar: {
-    width: 32,
-    height: 32,
+    width: 40,
+    height: 40,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1927,6 +2173,46 @@ const useStyles = makeStyles((colors) => ({
     borderColor: colors.warning,
     backgroundColor: colors.warningSubtle,
   },
+  offlineBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginHorizontal: spacing.base,
+    marginTop: spacing.xs,
+    marginBottom: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    backgroundColor: colors.surface,
+  },
+  offlineBannerText: {
+    flex: 1,
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.medium,
+  },
+  outboxBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    marginHorizontal: spacing.base,
+    marginTop: spacing.xs,
+    marginBottom: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    backgroundColor: colors.accentSubtle,
+  },
+  outboxBannerText: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.xs,
+    lineHeight: typography.lineHeights.xs,
+  },
   errorBannerText: {
     flex: 1,
     color: colors.textSecondary,
@@ -2055,6 +2341,46 @@ const useStyles = makeStyles((colors) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    zIndex: 10,
+  },
+  undoBar: {
+    position: 'absolute',
+    left: spacing.md,
+    right: spacing.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: 48,
+    paddingHorizontal: spacing.base,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceElevated,
+    shadowColor: '#000000',
+    shadowOpacity: 0.3,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 8,
+    zIndex: 20,
+  },
+  undoText: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.medium,
+  },
+  undoButton: {
+    minHeight: 36,
+    minWidth: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.sm,
+  },
+  undoAction: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.base,
+    fontWeight: typography.fontWeights.bold,
   },
   barButton: {
     width: 46,
@@ -2089,18 +2415,25 @@ const useStyles = makeStyles((colors) => ({
   },
   searchPill: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    height: 46,
+    height: 48,
     paddingHorizontal: spacing.md,
     borderRadius: radii.full,
-    backgroundColor: colors.surface,
+    backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
     borderColor: colors.border,
+    shadowColor: '#000000',
+    shadowOpacity: 0.2,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 2 },
+    elevation: 4,
   },
   searchInput: {
     flex: 1,
+    minWidth: 0,
     color: colors.text,
     fontSize: typography.fontSizes.base,
     paddingVertical: 0,
@@ -2108,15 +2441,17 @@ const useStyles = makeStyles((colors) => ({
   composeButton: {
     width: 56,
     height: 56,
-    borderRadius: radii.lg,
+    borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
     backgroundColor: colors.brand,
+    borderWidth: 1,
+    borderColor: colors.brand,
     shadowColor: '#000000',
-    shadowOpacity: 0.25,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 3 },
-    elevation: 6,
+    shadowOpacity: 0.3,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 8,
   },
 
   // Sheets

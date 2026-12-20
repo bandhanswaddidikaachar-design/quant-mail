@@ -23,6 +23,7 @@ import { createSubmissionServer, submissionConfigFromEnv } from './smtp-submissi
 import { SqliteRetryStore } from './delivery-queue-store.js';
 import { DirectMxController, parseDirectMxMode } from './direct-mx.js';
 import {
+  isQuantIdAssetPath,
   isQuantIdPath,
   resolveQuantIdConfig,
   type QuantIdAccount,
@@ -2684,7 +2685,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     try {
       // Quant ID handles its own sessions and client auth, so it runs before the auth gate and
       // before any body is read. With the flag off this falls through to the normal 404.
-      if (isQuantIdPath(rawPath)) {
+      if (isQuantIdPath(rawPath) || isQuantIdAssetPath(rawPath)) {
         const quantId = getQuantIdHandler();
         if (quantId) {
           let handler: QuantIdHandler;

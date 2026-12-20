@@ -42,6 +42,12 @@ const quantIdOptions = {
       token_endpoint_auth_method: 'client_secret_basic' as const,
       grant_types: ['authorization_code'],
     },
+    {
+      client_id: 'quanty-agent',
+      redirect_uris: ['https://quanty.test/auth/callback'],
+      token_endpoint_auth_method: 'none' as const,
+      grant_types: ['authorization_code', 'refresh_token'],
+    },
   ],
 };
 
@@ -535,6 +541,86 @@ describe('Quant ID OIDC provider', () => {
       >;
     expect((await introspectAs(auth))['active']).toBe(true);
     expect(await introspectAs(basicAuth('other-rp', OTHER_SECRET))).toEqual({ active: false });
+  }, 30_000);
+
+  it('issues offline_access refresh tokens and profile/email ID token claims without prompt=consent', async () => {
+    const base = await startServer();
+    const issuer = `${base}/oidc`;
+    const userId = await signup(base, 'quantyoidc');
+    const { verifier, challenge } = pkcePair();
+    const redirectUri = 'https://quanty.test/auth/callback';
+
+    const callback = await authorize(
+      base,
+      {
+        client_id: 'quanty-agent',
+        response_type: 'code',
+        redirect_uri: redirectUri,
+        scope: 'openid profile email offline_access',
+        state: 'state-q',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      },
+      { identifier: 'quantyoidc', redirectUri },
+    );
+    expect(callback.searchParams.get('error')).toBeNull();
+    const code = callback.searchParams.get('code') ?? '';
+    expect(code).toBeTruthy();
+
+    const tokenRes = await postForm(`${issuer}/token`, {
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: redirectUri,
+      client_id: 'quanty-agent',
+      code_verifier: verifier,
+    });
+    expect(tokenRes.status).toBe(200);
+    const tokens = (await tokenRes.json()) as {
+      access_token: string;
+      id_token: string;
+      refresh_token?: string;
+      token_type: string;
+    };
+    expect(tokens.token_type).toBe('Bearer');
+    expect(tokens.refresh_token).toBeTruthy();
+
+    const idPayload = decodeJwt(tokens.id_token).payload;
+    expect(idPayload['sub']).toBe(userId);
+    expect(idPayload['email']).toBe('quantyoidc@example.com');
+    expect(idPayload['email_verified']).toBe(true);
+    expect(idPayload['preferred_username']).toBe('quantyoidc');
+    expect(idPayload['name']).toBe('quantyoidc');
+
+    const refreshRes = await postForm(`${issuer}/token`, {
+      grant_type: 'refresh_token',
+      refresh_token: tokens.refresh_token ?? '',
+      client_id: 'quanty-agent',
+    });
+    expect(refreshRes.status).toBe(200);
+    const refreshed = (await refreshRes.json()) as { access_token: string; id_token: string; refresh_token?: string };
+    expect(refreshed.access_token).toBeTruthy();
+    expect(refreshed.refresh_token).toBeTruthy();
+    expect(refreshed.refresh_token).not.toBe(tokens.refresh_token);
+    const refreshedPayload = decodeJwt(refreshed.id_token).payload;
+    expect(refreshedPayload['sub']).toBe(userId);
+    expect(refreshedPayload['email']).toBe('quantyoidc@example.com');
+    expect(refreshedPayload['name']).toBe('quantyoidc');
+  }, 30_000);
+
+  it('renders the interaction page as clean UTF-8 without double-encoded mojibake', async () => {
+    const base = await startServer();
+    const { challenge } = pkcePair();
+    const { pageUrl, jar } = await startInteraction(base, publicAuthParams(challenge));
+    const res = await fetch(pageUrl, { headers: { cookie: jar.header() } });
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('charset=utf-8');
+    const bytes = Buffer.from(await res.arrayBuffer());
+    expect(bytes.includes(Buffer.from([0xc3, 0x82, 0xc2, 0xb7]))).toBe(false);
+    expect(bytes.includes(Buffer.from([0xc3, 0x82]))).toBe(false);
+    expect(bytes.includes(Buffer.from([0xc3, 0xa2, 0xe2, 0x82, 0xac]))).toBe(false);
+    const html = bytes.toString('utf8');
+    expect(html).toContain('qid-footer');
+    expect(html).toContain('&middot;');
   }, 30_000);
 
   it('uses client_name on the login page and sends no body for HEAD', async () => {

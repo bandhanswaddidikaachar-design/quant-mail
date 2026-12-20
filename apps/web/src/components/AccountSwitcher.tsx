@@ -114,7 +114,7 @@ export default function AccountSwitcher({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        title={compact ? `${shownName} (${shownEmail})` : undefined}
+        title={`${shownName} (${shownEmail})`}
         onClick={() => setOpen((value) => !value)}
       >
         <span className="qa-avatar" aria-hidden>
@@ -124,7 +124,7 @@ export default function AccountSwitcher({
           <>
             <span className="qa-ident">
               <span className="qa-name">{shownName}</span>
-              <span className="qa-email">{shownEmail}</span>
+              <span className="qa-email" title={shownEmail}>{shownEmail}</span>
             </span>
             <ChevronDown size={14} aria-hidden className="qa-chevron" />
           </>

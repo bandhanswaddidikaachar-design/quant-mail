@@ -1,5 +1,5 @@
 /**
- * QuantMail Mobile - Quant ID OIDC Authorization Code + PKCE (S256) sign-in (S1-04 / ADR-025).
+ * QuantMail Mobile - QuantID OIDC Authorization Code + PKCE (S256) sign-in (S1-04 / ADR-025).
  *
  * Uses the system browser (ASWebAuthenticationSession on iOS, Custom Tabs on Android) via
  * expo-auth-session so credentials never enter an embedded WebView and sessions are shared
@@ -45,7 +45,7 @@ export type QuantIdSignInResult =
   | { status: 'cancelled' };
 
 /**
- * Runs the native Quant ID OIDC PKCE (S256) flow and stores the resulting QuantMail session.
+ * Runs the native QuantID OIDC PKCE (S256) flow and stores the resulting QuantMail session.
  */
 export async function signInWithQuantId(): Promise<QuantIdSignInResult> {
   const baseUrl = (await apiClient.getBaseUrl()).replace(/\/+$/, '');
@@ -61,7 +61,8 @@ export async function signInWithQuantId(): Promise<QuantIdSignInResult> {
 
   const request = new AuthSession.AuthRequest({
     clientId: QUANT_ID_MOBILE_CLIENT_ID,
-    scopes: ['openid', 'email', 'profile'],
+    // offline_access requests a refresh token so the QuantID session lasts 30 days.
+    scopes: ['openid', 'offline_access', 'email', 'profile'],
     redirectUri,
     responseType: AuthSession.ResponseType.Code,
     usePKCE: true,
@@ -71,7 +72,7 @@ export async function signInWithQuantId(): Promise<QuantIdSignInResult> {
 
   await request.makeAuthUrlAsync(discovery);
   if (!request.codeVerifier) {
-    throw new Error('Could not initialize PKCE verifier for Quant ID.');
+    throw new Error('Could not initialize PKCE verifier for QuantID.');
   }
 
   const result = await request.promptAsync(discovery);
@@ -79,17 +80,17 @@ export async function signInWithQuantId(): Promise<QuantIdSignInResult> {
     return { status: 'cancelled' };
   }
   if (result.type === 'error') {
-    const desc = result.params?.error_description || result.error?.message || 'Quant ID sign-in failed.';
+    const desc = result.params?.error_description || result.error?.message || 'QuantID sign-in failed.';
     throw new Error(desc);
   }
   if (result.type !== 'success') {
-    throw new Error('Quant ID sign-in did not complete.');
+    throw new Error('QuantID sign-in did not complete.');
   }
 
   const code = result.params?.code;
   const returnedState = result.params?.state;
   if (!code || (request.state && returnedState !== request.state)) {
-    throw new Error('Quant ID returned an invalid authorization response.');
+    throw new Error('QuantID returned an invalid authorization response.');
   }
 
   const session = await apiClient.exchangeQuantIdCode({

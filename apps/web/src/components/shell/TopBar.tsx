@@ -1,16 +1,18 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { GitBranch, MessageSquare, Sparkles, UtensilsCrossed } from 'lucide-react';
-import { QUANTOS_ECOSYSTEM, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
+import { GitBranch, Mail, MessageSquare, ShieldCheck, Sparkles, UtensilsCrossed } from 'lucide-react';
+import { QUANTRINITY_APPS, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
 import { MODULE_LABEL, ModuleIcon } from './icons';
 import SuiteSearch from './SuiteSearch';
 
 const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Sparkles> = {
+  quantmail: Mail,
   quanty: Sparkles,
   quantgit: GitBranch,
   quantzing: MessageSquare,
   quantcooks: UtensilsCrossed,
+  quantid: ShieldCheck,
 };
 
 interface TopBarProps {
@@ -173,10 +175,10 @@ export default function TopBar({
                 ))}
               </div>
               <div className="qm-launcher-divider" role="separator" />
-              <div className="qm-launcher-title">QuantOS Ecosystem</div>
+              <div className="qm-launcher-title">Quantrinity apps</div>
               <div className="qm-launcher-grid">
-                {QUANTOS_ECOSYSTEM.map((item) => {
-                  const Icon = ECOSYSTEM_ICON[item.id];
+                {QUANTRINITY_APPS.map((item) => {
+                  const Icon = ECOSYSTEM_ICON[item.id] ?? Sparkles;
                   return (
                     <a
                       key={item.id}

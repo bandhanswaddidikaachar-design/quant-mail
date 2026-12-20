@@ -635,6 +635,7 @@
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+  min-width: 0;
   padding: 8px 12px;
   border-top: 1px solid var(--border-soft);
   background: var(--card);
@@ -657,7 +658,12 @@
 .qc-send-split {
   position: relative;
   display: inline-flex;
+  flex: 0 0 auto;
   margin-right: 8px;
+}
+
+.qc-send-label {
+  display: inline;
 }
 
 .qc-send,
@@ -829,7 +835,116 @@
   }
 
   .qc-account-chip {
-    max-width: 120px;
+    max-width: 200px;
+  }
+
+  .qc-account-email {
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .qc-titlebar {
+    height: 52px;
+    padding: 0 6px 0 12px;
+    gap: 6px;
+  }
+
+  .qc-title-opt {
+    display: none;
+  }
+
+  .qc-title-actions {
+    gap: 0;
+  }
+
+  .qc-titlebar .qc-icon-btn,
+  .qc-foot .qc-icon-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .qc-btn {
+    height: 44px;
+    white-space: nowrap;
+  }
+
+  .qc-format {
+    gap: 0;
+    padding: 4px 8px;
+  }
+
+  .qc-fmt {
+    width: 44px;
+    height: 44px;
+  }
+
+  .qc-foot {
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 4px;
+    row-gap: 0;
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    min-width: 0;
+  }
+
+  .qc-foot .qc-foot-extra {
+    display: none;
+  }
+
+  .qc-foot .qc-menu-host {
+    flex: 0 0 auto;
+  }
+
+  .qc-foot .qc-popover.qc-menu-up {
+    left: auto;
+    right: 0;
+  }
+
+  .qc-foot-btn {
+    width: 44px;
+    height: 44px;
+    flex: 0 0 44px;
+  }
+
+  .qc-foot .qc-spacer {
+    display: none;
+  }
+
+  .qc-foot .qc-btn-quiet {
+    margin-left: auto;
+    height: 44px;
+    padding: 0 10px;
+    white-space: nowrap;
+    flex: 0 0 auto;
+    font-size: 13px;
+  }
+
+  .qc-send,
+  .qc-send-caret {
+    height: 44px;
+    flex: 0 0 auto;
+  }
+
+  .qc-send {
+    padding: 0 12px;
+    white-space: nowrap;
+    font-size: 13px;
+  }
+
+  .qc-send-caret {
+    width: 44px;
+  }
+
+  .qc-send-split {
+    flex: 0 0 auto;
+    margin-right: 0;
+  }
+
+  .qc-link-btn {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0 6px;
   }
 
   .qc-root.is-minimized .qc-window {
@@ -838,6 +953,17 @@
 
   .qc-suggest {
     width: 100%;
+  }
+}
+
+@media (max-width: 379px) {
+  .qc-send-label {
+    display: none;
+  }
+
+  .qc-send {
+    width: 44px;
+    padding: 0;
   }
 }
 

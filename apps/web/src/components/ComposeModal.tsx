@@ -1001,17 +1001,7 @@ export default function ComposeModal({
           <div className="qc-title-actions">
             <button
               type="button"
-              className="qc-icon-btn qc-send-top"
-              onClick={() => void handleSend()}
-              disabled={sending}
-              aria-label={scheduled ? 'Schedule' : 'Send'}
-              title={scheduled ? 'Schedule' : 'Send (Ctrl+Enter)'}
-            >
-              {sending ? <span className="qc-spinner qc-spinner-dark" aria-hidden /> : <Send size={15} aria-hidden />}
-            </button>
-            <button
-              type="button"
-              className="qc-icon-btn"
+              className="qc-icon-btn qc-title-opt"
               onClick={() => setMinimized((value) => !value)}
               aria-label={minimized ? 'Restore' : 'Minimize'}
               title={minimized ? 'Restore' : 'Minimize'}
@@ -1020,7 +1010,7 @@ export default function ComposeModal({
             </button>
             <button
               type="button"
-              className="qc-icon-btn"
+              className="qc-icon-btn qc-title-opt"
               onClick={() => {
                 setMinimized(false);
                 setExpanded((value) => !value);
@@ -1317,7 +1307,7 @@ export default function ComposeModal({
                   title="Send (Ctrl+Enter)"
                 >
                   {sending ? <span className="qc-spinner" aria-hidden /> : <Send size={14} aria-hidden />}
-                  {scheduled ? 'Schedule' : 'Send'}
+                  <span className="qc-send-label">{scheduled ? 'Schedule' : 'Send'}</span>
                 </button>
                 <button
                   type="button"
@@ -1325,7 +1315,8 @@ export default function ComposeModal({
                   onClick={() => setMenu((current) => (current === 'send' ? null : 'send'))}
                   aria-haspopup="menu"
                   aria-expanded={menu === 'send'}
-                  aria-label="More send options"
+                  aria-label="Schedule send options"
+                  title="Schedule send"
                   disabled={sending}
                 >
                   <ChevronDown size={14} aria-hidden />
@@ -1379,7 +1370,7 @@ export default function ComposeModal({
               />
               <button
                 type="button"
-                className="qc-icon-btn qc-foot-btn"
+                className="qc-icon-btn qc-foot-btn qc-foot-extra"
                 onClick={() => void insertAvailability()}
                 disabled={busyAction !== null}
                 aria-label="Insert available times"
@@ -1388,7 +1379,7 @@ export default function ComposeModal({
                 {busyAction === 'slots' ? <span className="qc-spinner qc-spinner-dark" aria-hidden /> : <CalendarDays size={16} aria-hidden />}
               </button>
 
-              <div className="qc-menu-host" data-qc-menu>
+              <div className="qc-menu-host qc-foot-extra" data-qc-menu>
                 <button
                   type="button"
                   className={`qc-icon-btn qc-foot-btn${importance !== 'normal' ? ' is-on' : ''}`}
@@ -1427,14 +1418,14 @@ export default function ComposeModal({
                   disabled={busyAction !== null}
                   aria-haspopup="menu"
                   aria-expanded={menu === 'assist'}
-                  aria-label="Quanty rewrite"
-                  title="Quanty rewrite"
+                  aria-label="Quanty AI rewrite"
+                  title="Quanty AI rewrite"
                 >
                   {busyAction === 'rewrite' ? <span className="qc-spinner qc-spinner-dark" aria-hidden /> : <Wand2 size={16} aria-hidden />}
                 </button>
                 {menu === 'assist' ? (
                   <div className="qc-popover qc-menu qc-menu-up" role="menu">
-                    <div className="qc-menu-title">Rewrite with Quanty</div>
+                    <div className="qc-menu-title">Rewrite with Quanty AI</div>
                     {REWRITE_STYLES.map((option) => (
                       <MenuItem key={option.style} onRun={() => void handleRewrite(option.style)} label={option.label} />
                     ))}

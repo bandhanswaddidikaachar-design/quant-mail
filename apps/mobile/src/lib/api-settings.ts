@@ -6,6 +6,8 @@
 
 import { apiClient, AuthSessionResponse, UserProfile } from './api-client';
 import { storage } from './storage';
+import { unregisterPushNotifications } from './push';
+import { clearOfflineCache } from './offline-cache';
 import { Account, AccountProvider, Thread } from '../types';
 
 // ============================================================================
@@ -344,6 +346,12 @@ export async function changePassword(currentPassword: string, newPassword: strin
 export async function logout(): Promise<{ revoked: boolean; error?: string }> {
   let revoked = true;
   let error: string | undefined;
+  // Unbind this device's push token while the bearer token is still valid.
+  try {
+    await unregisterPushNotifications();
+  } catch {
+    // Best-effort; never block sign-out.
+  }
   try {
     await apiClient.call<unknown>('/v1/auth/logout', { method: 'POST' });
   } catch (err) {
@@ -353,6 +361,11 @@ export async function logout(): Promise<{ revoked: boolean; error?: string }> {
   await storage.removeItem(PREFS_CACHE_KEY);
   // Clears token, owner, profile and accounts; auth listeners return to sign-in.
   await apiClient.clearSession();
+  try {
+    await clearOfflineCache();
+  } catch {
+    // Best-effort cleanup of cached mail and queued sends on this device.
+  }
   return { revoked, error };
 }
 

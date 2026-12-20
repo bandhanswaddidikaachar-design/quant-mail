@@ -5,7 +5,10 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 
+import type { PortalActivity, PortalPasskey, PortalSession } from './account-portal.js';
 import { DEFAULT_LOGIN_LIMITS, type QuantIdLoginLimits } from './rate-limit.js';
 
 export const QUANT_ID_MOUNT = '/oidc';
@@ -38,6 +41,10 @@ export interface QuantIdClientConfig {
   scope?: string;
   /** Name shown on the login and consent pages. Defaults to client_id. */
   client_name?: string;
+  /** OIDC back-channel logout endpoint (https; http only for loopback in non-production). */
+  backchannel_logout_uri?: string;
+  /** Whether logout tokens must carry the `sid` claim. */
+  backchannel_logout_session_required?: boolean;
 }
 
 export interface QuantIdResourceServerConfig {
@@ -63,6 +70,10 @@ export interface QuantIdOptions {
   trustProxy?: boolean;
   /** Login throttling. Code only (tests); production uses DEFAULT_LOGIN_LIMITS. */
   loginLimits?: Partial<QuantIdLoginLimits>;
+  /** Directory for QuantID portal state and avatars. */
+  dataDir?: string;
+  /** Parent domain for the cross-subdomain `qid_sso` cookie. Defaults to quantmail.in. */
+  ssoCookieDomain?: string;
 }
 
 export interface QuantIdResolvedClient {
@@ -77,6 +88,8 @@ export interface QuantIdResolvedClient {
   pkceExempt: boolean;
   resources: string[];
   scopes: string[] | null;
+  backchannelLogoutUri?: string;
+  backchannelLogoutSessionRequired?: boolean;
 }
 
 export interface QuantIdResolvedConfig {
@@ -92,6 +105,10 @@ export interface QuantIdResolvedConfig {
   loginLimits: QuantIdLoginLimits;
   /** True unless dev mode is on. Production rules apply to every NODE_ENV except an explicit dev opt-in. */
   production: boolean;
+  /** Directory for portal/avatar storage. */
+  dataDir: string;
+  /** Parent domain used for the signed cross-subdomain SSO cookie. */
+  ssoCookieDomain: string;
 }
 
 export interface QuantIdAccount {
@@ -136,6 +153,30 @@ export interface QuantIdAccountPort {
     credential: unknown,
     issuerOrigin: string,
   ): Promise<QuantIdPasskeyVerifyResult> | QuantIdPasskeyVerifyResult;
+  /** Groups/roles claim exposed in `groups` (default []). */
+  groupsForAccount?(accountId: string): string[];
+  /** Avatar metadata for the `picture` claim; defaults to readAvatar(dataDir, id). */
+  avatarInfo?(accountId: string): QuantIdAvatarInfo | null;
+  /** Account revision time (milliseconds or seconds); exposed as `updated_at` seconds. */
+  updatedAtForAccount?(accountId: string): number | undefined;
+  updateDisplayName?(accountId: string, displayName: string): { ok: boolean; message?: string };
+  changePassword?(
+    accountId: string,
+    currentPassword: string,
+    newPassword: string,
+  ): Promise<{ ok: boolean; message?: string }> | { ok: boolean; message?: string };
+  listPasskeys?(accountId: string): PortalPasskey[];
+  renamePasskey?(accountId: string, credentialId: string, name: string): boolean;
+  deletePasskey?(accountId: string, credentialId: string): boolean;
+  listPortalActivity?(accountId: string): PortalActivity[];
+  listBrowserSessions?(accountId: string): PortalSession[];
+  revokeBrowserSession?(accountId: string, sessionId: string): boolean;
+  revokeAllAuthSessions?(accountId: string): void | Promise<void>;
+}
+
+export interface QuantIdAvatarInfo {
+  rev: number;
+  hasAvatar: boolean;
 }
 
 export interface QuantIdCodeExchangeInput {
@@ -157,6 +198,12 @@ export interface QuantIdHandler {
   exchangeAuthorizationCode(input: QuantIdCodeExchangeInput): Promise<QuantIdCodeExchangeResult>;
   /** Delete every grant, session, code and token of an account. Returns the number of rows removed. */
   revokeAccount(accountId: string): number;
+  /** Establish a signed cross-subdomain `qid_sso` cookie for an authenticated account. */
+  establishSsoSession(accountId: string, req: IncomingMessage, res: ServerResponse): Promise<void>;
+  /** Expire the cross-subdomain `qid_sso` cookie on this response. */
+  clearSsoSession(req: IncomingMessage, res: ServerResponse): void;
+  /** Best-effort back-channel logout notification to clients with a backchannel_logout_uri. */
+  notifyBackchannelLogout(accountId: string): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -173,6 +220,20 @@ const MIN_SECRET_LENGTH = 32;
 
 export function isQuantIdPath(rawPath: string): boolean {
   return rawPath === QUANT_ID_MOUNT || rawPath.startsWith(`${QUANT_ID_MOUNT}/`);
+}
+
+const QUANT_ID_ASSET_PATHS = new Set([
+  '/favicon.ico',
+  '/icon.svg',
+  '/apple-touch-icon.png',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/manifest.webmanifest',
+]);
+
+/** Brand assets served on the issuer host root (id.quantmail.in). */
+export function isQuantIdAssetPath(rawPath: string): boolean {
+  return QUANT_ID_ASSET_PATHS.has(rawPath);
 }
 
 export function isQuantIdEnabled(option: QuantIdOptions | false | undefined, env: Env = process.env): boolean {
@@ -257,11 +318,36 @@ export function resolveQuantIdConfig(
     problems.push('QUANTID_TRUST_PROXY must be set when the issuer is https behind a proxy');
   }
 
+  const dataDirRaw =
+    nonEmpty(opts.dataDir) ??
+    nonEmpty(env['QUANTID_DATA_DIR']) ??
+    nonEmpty(env['QUANTMAIL_DATA_DIR']);
+  const dataDir =
+    dataDirRaw ?? (dbPath && dbPath !== ':memory:' ? dirname(dbPath) : join(tmpdir(), 'quant-id'));
+  const ssoCookieDomainRaw =
+    nonEmpty(opts.ssoCookieDomain) ?? nonEmpty(env['QUANTID_SSO_COOKIE_DOMAIN']) ?? 'quantmail.in';
+  const ssoCookieDomain = ssoCookieDomainRaw.toLowerCase();
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(ssoCookieDomain)) {
+    problems.push('QUANTID_SSO_COOKIE_DOMAIN must be a valid domain name');
+  }
+
   if (problems.length > 0) {
-    throw new Error(`Quant ID configuration is invalid: ${problems.join('; ')}`);
+    throw new Error(`QuantID configuration is invalid: ${problems.join('; ')}`);
   }
   const loginLimits = { ...DEFAULT_LOGIN_LIMITS, ...(opts.loginLimits ?? {}) };
-  return { issuer, dbPath, keySecret, cookieKeys, clients, resourceServers, trustProxy, loginLimits, production };
+  return {
+    issuer,
+    dbPath,
+    keySecret,
+    cookieKeys,
+    clients,
+    resourceServers,
+    trustProxy,
+    loginLimits,
+    production,
+    dataDir,
+    ssoCookieDomain,
+  };
 }
 
 function validateIssuer(raw: string, production: boolean, problems: string[]): string | null {
@@ -546,6 +632,53 @@ function resolveClients(
       return;
     }
 
+    const rawBackchannelUri = c['backchannel_logout_uri'];
+    let backchannelLogoutUri: string | undefined;
+    if (rawBackchannelUri !== undefined) {
+      if (typeof rawBackchannelUri !== 'string' || !URL.canParse(rawBackchannelUri)) {
+        problems.push(`client ${clientId} backchannel_logout_uri must be an absolute URL`);
+        return;
+      }
+      let url: URL;
+      try {
+        url = new URL(rawBackchannelUri);
+      } catch {
+        problems.push(`client ${clientId} backchannel_logout_uri must be an absolute URL`);
+        return;
+      }
+      if (url.username || url.password) {
+        problems.push(`client ${clientId} backchannel_logout_uri must not contain credentials`);
+        return;
+      }
+      if (url.hash) {
+        problems.push(`client ${clientId} backchannel_logout_uri must not contain a fragment`);
+        return;
+      }
+      if (url.protocol === 'https:') {
+        backchannelLogoutUri = url.href;
+      } else if (url.protocol === 'http:') {
+        if (!LOOPBACK_HOSTS.has(url.hostname)) {
+          problems.push(`client ${clientId} backchannel_logout_uri must use https`);
+          return;
+        }
+        if (production) {
+          problems.push(`client ${clientId} backchannel_logout_uri must use https in production`);
+          return;
+        }
+        backchannelLogoutUri = url.href;
+      } else {
+        problems.push(`client ${clientId} backchannel_logout_uri must use https`);
+        return;
+      }
+    }
+    const rawBackchannelSession = c['backchannel_logout_session_required'];
+    if (rawBackchannelSession !== undefined && typeof rawBackchannelSession !== 'boolean') {
+      problems.push(`client ${clientId} backchannel_logout_session_required must be a boolean`);
+      return;
+    }
+    const backchannelLogoutSessionRequired =
+      rawBackchannelSession === true ? true : rawBackchannelSession === false ? false : undefined;
+
     clients.push({
       clientId,
       clientName: typeof rawName === 'string' ? rawName.trim() : clientId,
@@ -557,6 +690,8 @@ function resolveClients(
       pkceExempt,
       resources: resources as string[],
       scopes: typeof rawScope === 'string' ? rawScope.split(/\s+/).filter(Boolean) : null,
+      ...(backchannelLogoutUri ? { backchannelLogoutUri } : {}),
+      ...(backchannelLogoutSessionRequired !== undefined ? { backchannelLogoutSessionRequired } : {}),
     });
   });
   return clients;

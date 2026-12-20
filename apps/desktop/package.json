@@ -1,0 +1,20 @@
+{
+  "name": "@quant-os/quant-mail-desktop",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "QuantMail desktop shell (Tauri v2) wrapping the QuantMail Sovereign Obsidian webmail client",
+  "type": "module",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "tauri": "tauri",
+    "icons": "node scripts/gen-icons.mjs",
+    "prepare:dist": "node scripts/ensure-dist.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
+    "typescript": "5.7.3"
+  }
+}

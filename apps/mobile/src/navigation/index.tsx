@@ -55,6 +55,7 @@ import {
 } from '../types';
 import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
+import { registerPushNotifications } from '../lib/push';
 import { OnboardingScreen } from '../screens/OnboardingScreen';
 import { InboxScreen } from '../screens/InboxScreen';
 import { ThreadScreen } from '../screens/ThreadScreen';
@@ -1095,16 +1096,23 @@ export function RootNavigator() {
     apiClient
       .restoreSession()
       .then((user) => {
-        if (isMounted) setIsAuthenticated(!!user);
+        if (isMounted) {
+          setIsAuthenticated(!!user);
+          if (user) void registerPushNotifications();
+        }
       })
       .catch(async () => {
         const token = await storage.getAuthToken();
-        if (isMounted) setIsAuthenticated(!!token);
+        if (isMounted) {
+          setIsAuthenticated(!!token);
+          if (token) void registerPushNotifications();
+        }
       });
 
     const unsubscribe = storage.onAuthChange((token) => {
       if (isMounted) {
         setIsAuthenticated(!!token);
+        if (token) void registerPushNotifications();
       }
     });
 

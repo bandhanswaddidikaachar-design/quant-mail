@@ -10,36 +10,77 @@ export type SuiteModule = 'mail' | 'calendar' | 'people' | 'files';
 export const SUITE_MODULES: readonly SuiteModule[] = ['mail', 'calendar', 'people', 'files'];
 
 export interface EcosystemApp {
-  id: 'quanty' | 'quantgit' | 'quantzing' | 'quantcooks';
+  id: string;
   label: string;
   href: string;
   keywords: string[];
 }
 
-export const QUANTOS_ECOSYSTEM: readonly EcosystemApp[] = [
+/** Active Quantrinity consumer destinations shown in the 9-dot app launcher. */
+export const QUANTRINITY_APPS: readonly EcosystemApp[] = [
+  {
+    id: 'quantmail',
+    label: 'QuantMail',
+    href: 'https://quantmail.in',
+    keywords: ['quantmail', 'mail', 'email', 'inbox', 'quantrinity', 'open'],
+  },
   {
     id: 'quanty',
-    label: 'Quanty AI',
+    label: 'Quanty',
     href: 'https://quanty.quantrinity.in',
-    keywords: ['quanty', 'ai', 'assistant', 'quantos', 'open'],
+    keywords: ['quanty', 'ai', 'assistant', 'quantrinity', 'open'],
   },
   {
     id: 'quantgit',
     label: 'QuantGit',
     href: 'https://git.quantrinity.in',
-    keywords: ['quantgit', 'git', 'code', 'repos', 'quantos', 'open'],
+    keywords: ['quantgit', 'git', 'code', 'repos', 'quantrinity', 'open'],
   },
   {
     id: 'quantzing',
     label: 'QuantZing',
     href: 'https://quantzing.quantrinity.in',
-    keywords: ['quantzing', 'zing', 'social', 'quantos', 'open'],
+    keywords: ['quantzing', 'zing', 'social', 'quantrinity', 'open'],
   },
   {
     id: 'quantcooks',
     label: 'QuantCooks',
     href: 'https://cooks.quantrinity.in',
-    keywords: ['quantcooks', 'cooks', 'recipes', 'quantos', 'open'],
+    keywords: ['quantcooks', 'cooks', 'recipes', 'quantrinity', 'open'],
+  },
+  {
+    id: 'quantid',
+    label: 'QuantID Account',
+    href: 'https://id.quantmail.in/account',
+    keywords: ['quantid', 'account', 'sso', 'login', 'security', 'quantrinity', 'open'],
+  },
+];
+
+/** Legacy alias kept for existing shell consumers (footer, command palette). */
+export const QUANTOS_ECOSYSTEM: readonly EcosystemApp[] = [
+  {
+    id: 'quanty',
+    label: 'Quanty',
+    href: 'https://quanty.quantrinity.in',
+    keywords: ['quanty', 'ai', 'assistant', 'quantrinity', 'open'],
+  },
+  {
+    id: 'quantgit',
+    label: 'QuantGit',
+    href: 'https://git.quantrinity.in',
+    keywords: ['quantgit', 'git', 'code', 'repos', 'quantrinity', 'open'],
+  },
+  {
+    id: 'quantzing',
+    label: 'QuantZing',
+    href: 'https://quantzing.quantrinity.in',
+    keywords: ['quantzing', 'zing', 'social', 'quantrinity', 'open'],
+  },
+  {
+    id: 'quantcooks',
+    label: 'QuantCooks',
+    href: 'https://cooks.quantrinity.in',
+    keywords: ['quantcooks', 'cooks', 'recipes', 'quantrinity', 'open'],
   },
 ];
 

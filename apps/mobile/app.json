@@ -29,6 +29,6 @@
     "web": {
       "bundler": "metro"
     },
-    "plugins": []
+    "plugins": ["expo-notifications"]
   }
 }

@@ -9,10 +9,12 @@
  * - Only the `code` response type is enabled, so the implicit grant (`id_token`, `code id_token`)
  *   is unavailable. Grants are limited to authorization_code and refresh_token (config.ts).
  */
+import type { IncomingMessage } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
 import Provider, { errors } from 'oidc-provider';
 import type { AdapterConstructor, UnknownObject } from 'oidc-provider';
 
+import { readAvatar } from './account-portal.js';
 import { createQuantIdAdapterClass, revokeGrantEverywhere } from './adapter.js';
 import type { QuantIdAccountPort, QuantIdResolvedClient, QuantIdResolvedConfig } from './config.js';
 import { QUANT_ID_MOUNT } from './config.js';
@@ -60,8 +62,14 @@ function clientMetadata(client: QuantIdResolvedClient): UnknownObject {
     // oidc-provider defaults every client to `web` (consts/client_attributes.js DEFAULTS) and
     // then rejects app-scheme/loopback redirects. config.ts derives or validates this value.
     application_type: client.applicationType,
+    ...(client.backchannelLogoutUri ? { backchannel_logout_uri: client.backchannelLogoutUri } : {}),
+    ...(client.backchannelLogoutSessionRequired !== undefined
+      ? { backchannel_logout_session_required: client.backchannelLogoutSessionRequired }
+      : {}),
   };
 }
+
+const BACKCHANNEL_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantIdProviderFactory {
   const { config, db, keys, accounts } = deps;
@@ -97,12 +105,18 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
   };
 
   // Built fresh for every Provider: oidc-provider may normalise the objects it is given.
-  const buildConfiguration = (): UnknownObject => ({
+  const buildConfiguration = (issuer: string): UnknownObject => {
+    const issuerOrigin = new URL(issuer).origin;
+    return {
     adapter: Adapter as unknown as AdapterConstructor,
     clients: config.clients.map(clientMetadata),
     jwks: structuredClone(jwks),
     cookies: { keys: [...config.cookieKeys] },
     clientDefaults: { id_token_signed_response_alg: 'ES256' },
+    // oidc-provider's default keeps profile/email claims out of the ID token and expects
+    // relying parties to call userinfo; clients that only read the ID token (self-hosted OIDC)
+    // need the requested claims in the ID token itself.
+    conformIdTokenClaims: false,
     // oidc-provider defaults to ['code id_token', 'code', 'id_token', 'none'], which enables the
     // implicit grant and front-channel id_token delivery. Only Authorization Code (+ PKCE) is allowed.
     responseTypes: ['code'],
@@ -117,29 +131,64 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
       sid: null,
       openid: ['sub'],
       email: ['email', 'email_verified'],
-      profile: ['name', 'preferred_username'],
+      profile: ['name', 'preferred_username', 'picture', 'groups', 'updated_at'],
     },
     findAccount: async (_ctx: unknown, sub: string) => {
       const account = accounts.findAccount(sub);
       if (!account) return undefined;
       return {
         accountId: account.id,
-        claims: async () => ({
-          sub: account.id,
-          email: account.email,
-          // Sign-up verifies the address with an emailed code before the account exists, and
-          // QuantMail has no way to change an email afterwards, so this is always true.
-          email_verified: true,
-          name: account.displayName,
-          preferred_username: account.handle,
-        }),
+        claims: async () => {
+          const avatar =
+            accounts.avatarInfo?.(account.id) ??
+            (() => {
+              try {
+                const stored = readAvatar(config.dataDir, account.id);
+                return stored ? { hasAvatar: true, rev: stored.rev } : null;
+              } catch {
+                return null;
+              }
+            })();
+          const rawGroups = accounts.groupsForAccount?.(account.id) ?? [];
+          const groups = Array.isArray(rawGroups)
+            ? rawGroups.filter((group): group is string => typeof group === 'string' && group.length > 0 && group.length <= 128)
+            : [];
+          let updatedAt: number | undefined;
+          const rawUpdated = accounts.updatedAtForAccount?.(account.id);
+          if (typeof rawUpdated === 'number' && Number.isFinite(rawUpdated) && rawUpdated > 0) {
+            updatedAt = Math.floor(rawUpdated > 1e12 ? rawUpdated / 1000 : rawUpdated);
+          }
+          const picture =
+            avatar && avatar.hasAvatar && typeof avatar.rev === 'number' && Number.isFinite(avatar.rev)
+              ? `${issuerOrigin}${QUANT_ID_MOUNT}/avatar/${encodeURIComponent(account.id)}?v=${avatar.rev}`
+              : undefined;
+          return {
+            sub: account.id,
+            email: account.email,
+            // Sign-up verifies the address with an emailed code before the account exists, and
+            // QuantMail has no way to change an email afterwards, so this is always true.
+            email_verified: true,
+            name: account.displayName,
+            preferred_username: account.handle,
+            groups,
+            ...(picture !== undefined ? { picture } : {}),
+            ...(updatedAt !== undefined ? { updated_at: updatedAt } : {}),
+          };
+        },
       };
     },
     interactions: {
-      url: (_ctx: unknown, interaction: { uid: string }) => `${QUANT_ID_MOUNT}/interaction/${interaction.uid}`,
+      url: (ctx: unknown, interaction: { uid: string }) => {
+        const req = (ctx as { req?: IncomingMessage }).req;
+        const raw = req?.headers['x-quantid-select-account'];
+        const selectAccount = raw === '1' || (Array.isArray(raw) && raw.includes('1'));
+        return `${QUANT_ID_MOUNT}/interaction/${interaction.uid}${selectAccount ? '?select_account=1' : ''}`;
+      },
     },
     features: {
       devInteractions: { enabled: false },
+      // Discovery advertises backchannel_logout_supported and backchannel_logout_session_supported.
+      backchannelLogout: { enabled: true },
       introspection: {
         enabled: true,
         // A client may only introspect tokens issued to itself (inactive otherwise), so one
@@ -162,6 +211,23 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
         getResourceServerInfo,
       },
     },
+    // oidc-provider adds an SSRF-protected undici dispatcher that blocks special-use addresses.
+    // QuantID clients are admin-configured static entries (config.ts requires https, or http on
+    // loopback in dev/test), so keep loopback receivers reachable outside production.
+    fetch: (url: string, options?: RequestInit & { dispatcher?: unknown }) => {
+      if (!config.production && options && 'dispatcher' in options) {
+        try {
+          const target = new URL(String(url));
+          if (BACKCHANNEL_LOOPBACK_HOSTS.has(target.hostname)) {
+            const { dispatcher: _dispatcher, ...rest } = options;
+            return fetch(target, rest as RequestInit);
+          }
+        } catch {
+          // fall through to the default fetch call
+        }
+      }
+      return fetch(url, options as RequestInit | undefined);
+    },
     clientBasedCORS: (_ctx: unknown, origin: string, client: ClientLike) =>
       (client.redirectUris ?? []).some((uri) => URL.canParse(uri) && new URL(uri).origin === origin),
     ttl: {
@@ -180,18 +246,19 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
       ctx.set('X-Content-Type-Options', 'nosniff');
       ctx.set('X-Frame-Options', 'DENY');
       ctx.set('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
-      ctx.body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Quant ID error</title></head><body><h1>Sign-in error</h1>${Object.entries(
+      ctx.body = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>QuantID error</title></head><body><h1>Sign-in error</h1>${Object.entries(
         out,
       )
         .map(([key, value]) => `<p><strong>${escapeHtml(key)}</strong>: ${escapeHtml(value)}</p>`)
         .join('')}</body></html>`;
     },
-  });
+  };
+  };
 
   return {
     clients,
     create(issuer: string): Provider {
-      const provider = new Provider(issuer, buildConfiguration());
+      const provider = new Provider(issuer, buildConfiguration(issuer));
       provider.proxy = config.trustProxy;
       provider.on('server_error', (_ctx: unknown, error: unknown) => {
         console.error('[quant-id] server_error', error);

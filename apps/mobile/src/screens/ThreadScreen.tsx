@@ -36,6 +36,8 @@ import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { Account, Message, RootStackParamList } from '../types';
 import { apiClient } from '../lib/api-client';
+import { storage } from '../lib/storage';
+import { isOfflineError, loadCachedThread, saveCachedThread } from '../lib/offline-cache';
 import { isSystemSender } from '../lib/thread-groups';
 import {
   aiReplySuggestions,
@@ -198,8 +200,28 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         setAccounts(accountRows);
         setHideSignatures(prefs.hideSignatures === true);
         setExpandedMessages({});
+        void storage
+          .getActiveAccountId()
+          .catch(() => null)
+          .then((activeId) =>
+            saveCachedThread(activeId ?? result.thread.accountIds?.[0] ?? 'default', result.thread, resolved),
+          )
+          .catch(() => undefined);
       })
-      .catch((cause: unknown) => {
+      .catch(async (cause: unknown) => {
+        if (cancelled) return;
+        if (isOfflineError(cause)) {
+          const activeId = await storage.getActiveAccountId().catch(() => null);
+          const cached = await loadCachedThread(activeId, threadId).catch(() => null);
+          if (!cancelled && cached) {
+            setThread(cached.thread as LabeledThread);
+            setMessages(cached.messages);
+            const cachedAccounts = await storage.getAccounts().catch(() => []);
+            setAccounts(cachedAccounts);
+            setError(null);
+            return;
+          }
+        }
         if (!cancelled) setError(errorMessage(cause));
       })
       .finally(() => {

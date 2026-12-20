@@ -14,6 +14,8 @@ export const STORAGE_KEYS = {
   OFFLINE_DRAFTS: 'quantmail:drafts',
   AUTH_TOKEN: 'quantmail:auth_token',
   USER_PROFILE: 'quantmail:user_profile',
+  PUSH_TOKEN: 'quantmail:push_token',
+  PUSH_TOKEN_TYPE: 'quantmail:push_token_type',
 } as const;
 
 export class StorageClient {

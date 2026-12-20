@@ -831,6 +831,30 @@ export class ApiClient {
     await storage.setUserProfile(res.user);
     return res.user;
   }
+
+  // ==========================================================================
+  // Push notifications
+  // ==========================================================================
+
+  /** POST /v1/push/register: binds this device's push token to the signed-in owner. */
+  async registerPushToken(input: {
+    token: string;
+    platform: 'ios' | 'android' | 'web';
+    deviceLabel?: string;
+  }): Promise<{ ok: boolean; id?: string }> {
+    return this.request<{ ok: boolean; id?: string }>('/v1/push/register', {
+      method: 'POST',
+      body: input,
+    });
+  }
+
+  /** DELETE /v1/push/register: owner-scoped removal of this device's push token. */
+  async unregisterPushToken(token: string): Promise<{ ok: boolean; removed?: boolean }> {
+    return this.request<{ ok: boolean; removed?: boolean }>('/v1/push/register', {
+      method: 'DELETE',
+      body: { token },
+    });
+  }
 }
 
 export const apiClient = new ApiClient();

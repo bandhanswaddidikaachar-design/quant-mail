@@ -83,6 +83,13 @@ declare module 'react-native' {
     isHighTextContrastEnabled?: () => Promise<boolean>;
     isReduceMotionEnabled: () => Promise<boolean>;
   };
+  export const AppState: {
+    currentState: string;
+    addEventListener: (
+      event: 'change',
+      handler: (state: string) => void,
+    ) => { remove: () => void };
+  };
   export type ViewStyle = any;
   export type TextStyle = any;
   export type ImageStyle = any;
@@ -92,6 +99,7 @@ declare module '@react-navigation/native' {
   export const NavigationContainer: any;
   export const useNavigation: <T = any>() => T;
   export const useRoute: <T = any>() => T;
+  export const useFocusEffect: (effect: () => void | (() => void)) => void;
   export const DefaultTheme: any;
   export const DarkTheme: any;
 }

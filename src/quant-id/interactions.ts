@@ -16,13 +16,25 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type Provider from 'oidc-provider';
 import type { InteractionDetails } from 'oidc-provider';
 
-import type { QuantIdAccountPort } from './config.js';
+import {
+  markAccountSignedOut,
+  readAccountsCookie,
+  removeRememberedAccount,
+  renderAccountChooserPage,
+  upsertRememberedAccount,
+  writeAccountsCookie,
+  type RememberedAccount,
+} from './chooser.js';
+import type { QuantIdAccount, QuantIdAccountPort } from './config.js';
 import { QUANT_ID_MOUNT } from './config.js';
 import { clientIp, type LoginThrottle } from './rate-limit.js';
+import type { TotpStore } from './totp.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
 const UID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:$/;
+const PENDING_TOTP_TTL_MS = 5 * 60 * 1000;
+const MAX_TOTP_FAILURES = 5;
 
 const PASSKEY_BROWSER_SCRIPT = `'use strict';
 (function () {
@@ -203,6 +215,48 @@ const PASSKEY_BROWSER_SCRIPT = `'use strict';
 })();
 `;
 
+const INTERACTION_BROWSER_SCRIPT = `'use strict';
+(function () {
+  var toggle = document.querySelector('[data-quantid="password-toggle"]');
+  var input = document.getElementById('password');
+  if (!toggle || !input) return;
+  var labelEl = toggle.querySelector('[data-quantid="password-toggle-label"]');
+  function setShown(shown) {
+    input.type = shown ? 'text' : 'password';
+    toggle.setAttribute('aria-pressed', shown ? 'true' : 'false');
+    toggle.setAttribute('aria-label', shown ? 'Hide password' : 'Show password');
+    toggle.setAttribute('title', shown ? 'Hide password' : 'Show password');
+    if (labelEl) labelEl.textContent = shown ? 'Hide' : 'Show';
+  }
+  toggle.addEventListener('click', function () {
+    setShown(input.type === 'password');
+    input.focus();
+  });
+  setShown(false);
+})();
+`;
+
+export function sendInteractionScript(req: IncomingMessage, res: ServerResponse): void {
+  const method = (req.method ?? 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.statusCode = 405;
+    res.setHeader('Allow', 'GET, HEAD');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.end('Method not allowed');
+    return;
+  }
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(INTERACTION_BROWSER_SCRIPT);
+}
+
 export function sendPasskeyScript(req: IncomingMessage, res: ServerResponse): void {
   const method = (req.method ?? 'GET').toUpperCase();
   if (method !== 'GET' && method !== 'HEAD') {
@@ -224,12 +278,169 @@ export function sendPasskeyScript(req: IncomingMessage, res: ServerResponse): vo
   res.end(PASSKEY_BROWSER_SCRIPT);
 }
 
+export interface QuantIdPendingTotp {
+  accountId: string;
+  expiresAt: number;
+  failures: number;
+  returnTo?: string;
+}
+
+export type QuantIdPendingTotpMap = Map<string, QuantIdPendingTotp>;
+
+export interface QuantIdLoginEvent {
+  account: QuantIdAccount;
+  method: 'password' | 'totp' | 'recovery_code' | 'passkey' | 'chooser';
+  req: IncomingMessage;
+  res: ServerResponse;
+}
+
 export interface QuantIdInteractionDeps {
   accounts: QuantIdAccountPort;
   throttle: LoginThrottle;
   trustProxy: boolean;
   /** Display name for a client_id. */
   clientName(clientId: string): string;
+  /** TOTP store sharing the provider database; absent disables the TOTP gate. */
+  totp?: TotpStore;
+  /** Signing secret for `__Host-qid_accounts` (config.cookieKeys[0]). */
+  accountsCookieSecret?: string;
+  /** Pending TOTP challenges keyed by interaction uid (shared with standalone login). */
+  pendingTotp?: QuantIdPendingTotpMap;
+  now?: () => number;
+  /** Called after a login completes (activity logging, SSO cookie, ...). */
+  onLoginSuccess?(event: QuantIdLoginEvent): void | Promise<void>;
+}
+
+const fallbackPendingTotp: QuantIdPendingTotpMap = new Map();
+
+export function clearPendingTotp(map: QuantIdPendingTotpMap | undefined, accountId?: string): void {
+  const target = map ?? fallbackPendingTotp;
+  if (!accountId) {
+    target.clear();
+    return;
+  }
+  for (const [key, pending] of target) {
+    if (pending.accountId === accountId) target.delete(key);
+  }
+}
+
+/** Append a Set-Cookie header without clobbering headers already queued on the response. */
+export function appendSetCookie(res: ServerResponse, cookie: string): void {
+  const existing = res.getHeader('Set-Cookie');
+  const list: string[] =
+    existing === undefined
+      ? []
+      : Array.isArray(existing)
+        ? existing.map((item) => String(item))
+        : [String(existing)];
+  res.setHeader('Set-Cookie', [...list, cookie]);
+}
+
+/** Escape small standalone-page copy. */
+export const escapeHtml = (value: unknown): string =>
+  String(value ?? '').replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
+
+function nowMs(deps: Pick<QuantIdInteractionDeps, 'now'>): number {
+  return (deps.now ?? Date.now)();
+}
+
+function pendingMap(deps: QuantIdInteractionDeps): QuantIdPendingTotpMap {
+  return deps.pendingTotp ?? fallbackPendingTotp;
+}
+
+function getPendingTotp(deps: QuantIdInteractionDeps, uid: string): QuantIdPendingTotp | null {
+  const map = pendingMap(deps);
+  const pending = map.get(uid);
+  if (!pending) return null;
+  if (pending.expiresAt <= nowMs(deps)) {
+    map.delete(uid);
+    return null;
+  }
+  return pending;
+}
+
+function readRemembered(req: IncomingMessage, deps: QuantIdInteractionDeps): RememberedAccount[] {
+  const secret = deps.accountsCookieSecret;
+  if (!secret) return [];
+  return readAccountsCookie(req.headers.cookie, secret);
+}
+
+export function setRememberedAccountCookie(
+  req: IncomingMessage,
+  res: ServerResponse,
+  secret: string,
+  account: QuantIdAccount,
+  avatarInfo?: { rev: number; hasAvatar: boolean } | null,
+): RememberedAccount[] {
+  const existing = readAccountsCookie(req.headers.cookie, secret);
+  const updated = upsertRememberedAccount(
+    existing,
+    {
+      sub: account.id,
+      email: account.email,
+      name: account.displayName,
+      handle: account.handle,
+      ...(avatarInfo && avatarInfo.hasAvatar ? { avatarRev: avatarInfo.rev } : {}),
+    },
+    true,
+  );
+  appendSetCookie(res, writeAccountsCookie(updated, secret));
+  return updated;
+}
+
+export function markRememberedSignedOutCookie(
+  req: IncomingMessage,
+  res: ServerResponse,
+  secret: string,
+  accountId: string,
+): void {
+  const existing = readAccountsCookie(req.headers.cookie, secret);
+  if (!existing.some((entry) => entry.sub === accountId)) return;
+  const updated = markAccountSignedOut(existing, accountId);
+  appendSetCookie(res, writeAccountsCookie(updated, secret));
+}
+
+function rememberLogin(
+  req: IncomingMessage,
+  res: ServerResponse,
+  deps: QuantIdInteractionDeps,
+  account: QuantIdAccount,
+): void {
+  if (!deps.accountsCookieSecret) return;
+  const avatar = deps.accounts.avatarInfo?.(account.id) ?? null;
+  setRememberedAccountCookie(req, res, deps.accountsCookieSecret, account, avatar);
+}
+
+function sendChooserResponse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  clientName: string,
+  accounts: RememberedAccount[],
+  details: InteractionDetails,
+  status = 200,
+): void {
+  const html = renderAccountChooserPage({
+    clientName,
+    accounts,
+    actionBase: `${QUANT_ID_MOUNT}/interaction/${details.uid}`,
+    uid: details.uid,
+  });
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  );
+  if ((req.method ?? 'GET').toUpperCase() === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(html);
 }
 
 class HttpError extends Error {
@@ -240,9 +451,6 @@ class HttpError extends Error {
     this.status = status;
   }
 }
-
-const escapeHtml = (value: unknown): string =>
-  String(value).replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 
 function formActionSources(details: InteractionDetails | null): string {
   const sources = ["'self'"];
@@ -258,9 +466,16 @@ function formActionSources(details: InteractionDetails | null): string {
   return sources.join(' ');
 }
 
-const QUANTID_SHIELD_SVG = `<svg class="qid-shield" width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-<path d="M14 2.5L23.5 6.4V13.4C23.5 19.3 19.5 24.3 14 25.8C8.5 24.3 4.5 19.3 4.5 13.4V6.4L14 2.5Z" fill="#172554" stroke="#3B82F6" stroke-width="1.5"/>
-<path d="M10.2 14.2L12.9 16.9L18.1 11.4" stroke="#60A5FA" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+const QUANTID_MARK_SVG = `<svg class="qid-mark" width="32" height="32" viewBox="0 0 512 512" fill="none" aria-hidden="true">
+<defs><linearGradient id="qid-orbit-mark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7C5CFF"/><stop offset="0.55" stop-color="#4F8BFF"/><stop offset="1" stop-color="#22D3EE"/></linearGradient></defs>
+<rect width="512" height="512" rx="112" fill="#141821"/>
+<rect x="10" y="10" width="492" height="492" rx="102" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="6"/>
+<circle cx="256" cy="242" r="122" fill="none" stroke="url(#qid-orbit-mark)" stroke-width="54"/>
+<path d="M320 312L392 390" fill="none" stroke="url(#qid-orbit-mark)" stroke-width="54" stroke-linecap="round"/>
+<circle cx="352" cy="110" r="24" fill="#22D3EE"/>
+<circle cx="146" cy="356" r="17" fill="#7C5CFF"/>
+<circle cx="256" cy="242" r="26" fill="#F3F4F6"/>
+<circle cx="256" cy="242" r="12" fill="#0B0D12"/>
 </svg>`;
 
 const PASSKEY_ICON_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -296,8 +511,9 @@ body{
 .qid-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:20px}
 .qid-brand{display:flex;align-items:center;gap:10px}
 .qid-brand-text{display:flex;flex-direction:column}
-.qid-brand-name{font-size:15px;font-weight:600;letter-spacing:-0.01em;color:#F3F4F6}
-.qid-brand-sub{font-size:11.5px;color:#9CA3AF}
+.qid-brand-name{font-size:16px;font-weight:700;letter-spacing:-0.02em;color:#F9FAFB}
+.qid-brand-sub{font-size:12px;color:#9CA3AF}
+.qid-mark{flex-shrink:0;border-radius:9px}
 .qid-client-badge{
   display:inline-flex;align-items:center;gap:6px;
   max-width:190px;padding:5px 10px;border-radius:999px;
@@ -318,12 +534,24 @@ h1{margin:0 0 6px;font-size:21px;font-weight:600;letter-spacing:-0.02em;color:#F
 .qid-field{margin-bottom:14px}
 label{display:block;margin:0 0 6px;font-size:13px;font-weight:500;color:#D1D5DB}
 input:not([type="hidden"]){
-  width:100%;min-height:44px;padding:10px 12px;
+  width:100%;min-height:48px;padding:12px 14px;
   border-radius:10px;border:1px solid #232836;background:#0F131B;
   color:#F9FAFB;font-size:16px;line-height:1.35;
   transition:border-color .15s ease,box-shadow .15s ease;
 }
-input:not([type="hidden"])::placeholder{color:#6B7280}
+input:not([type="hidden"])::placeholder{color:#9CA3AF}
+.qid-password-wrap{position:relative}
+.qid-password-wrap input{padding-right:68px}
+.qid-reveal{
+  position:absolute;top:50%;right:4px;transform:translateY(-50%);
+  min-width:52px;min-height:44px;padding:0 10px;
+  display:inline-flex;align-items:center;justify-content:center;
+  border:1px solid transparent;border-radius:8px;background:transparent;
+  color:#9CA3AF;font-family:inherit;font-size:12px;font-weight:600;
+  cursor:pointer;transition:background-color .15s ease,color .15s ease;
+}
+.qid-reveal:hover{background:#1B202C;color:#F3F4F6}
+.qid-reveal:focus-visible{outline:2px solid #60A5FA;outline-offset:2px}
 input:not([type="hidden"]):focus{
   outline:none;border-color:#3B82F6;
   box-shadow:0 0 0 3px rgba(59,130,246,.22);
@@ -338,7 +566,7 @@ input:not([type="hidden"]):focus{
 .qid-btn:active{transform:translateY(.5px)}
 .qid-btn:focus-visible{outline:2px solid #60A5FA;outline-offset:2px}
 .qid-btn:disabled{opacity:.6;cursor:wait}
-.qid-btn-primary{background:#3B82F6;color:#FFFFFF}
+.qid-btn-primary{background:#2F6FEB;color:#FFFFFF}
 .qid-btn-primary:hover:not(:disabled){background:#2563EB}
 .qid-btn-passkey{
   background:linear-gradient(180deg,#1F293D 0%,#171E2C 100%);
@@ -352,7 +580,7 @@ input:not([type="hidden"]):focus{
 .qid-btn-ghost:hover:not(:disabled){background:#1B202C;color:#E5E7EB;border-color:#2F374A}
 .qid-divider{
   display:flex;align-items:center;gap:12px;margin:16px 0;
-  font-size:12px;color:#6B7280;text-transform:uppercase;letter-spacing:.04em;
+  font-size:12px;color:#9CA3AF;text-transform:uppercase;letter-spacing:.04em;
 }
 .qid-divider::before,.qid-divider::after{content:"";flex:1;height:1px;background:#232836}
 .qid-scopes{
@@ -365,7 +593,16 @@ input:not([type="hidden"]):focus{
 }
 .qid-scopes li::before{content:"•";color:#60A5FA;font-weight:700}
 .qid-actions{display:flex;flex-direction:column;gap:0}
-.qid-footer{margin-top:16px;text-align:center;font-size:12px;color:#6B7280}
+.qid-links{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 12px;margin:8px 0 0;font-size:13px}
+.qid-links a,.qid-footer a{color:#93C5FD;text-decoration:none}
+.qid-links a{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;padding:0 2px}
+.qid-links a:hover,.qid-footer a:hover{text-decoration:underline}
+.qid-links a:focus-visible,.qid-footer a:focus-visible{outline:2px solid #60A5FA;outline-offset:2px;border-radius:4px}
+.qid-footer{
+  display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:0 4px;
+  margin:14px 0 0;text-align:center;font-size:12.5px;line-height:1.5;color:#9CA3AF;
+}
+.qid-footer a{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;padding:0 6px;font-size:13px}
 @media (max-width:460px){
   .qid-card{padding:22px 18px 20px;border-radius:14px}
   .qid-header{flex-wrap:wrap}
@@ -386,6 +623,7 @@ function sendPage(
   const passkeyScript = options?.includePasskeyScript
     ? `<script src="${QUANT_ID_MOUNT}/passkey.js" defer></script>`
     : '';
+  const titleText = `${escapeHtml(title)} · QuantID`;
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -393,8 +631,17 @@ function sendPage(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta name="theme-color" content="#0B0D12">
-<title>${escapeHtml(title)} - Quant ID</title>
+<meta name="description" content="Sign in with your QuantID account to continue to Quantrinity apps.">
+<meta property="og:title" content="${titleText}">
+<meta property="og:description" content="Sign in with your QuantID account to continue to Quantrinity apps.">
+<meta property="og:type" content="website">
+<title>${titleText}</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
 <style>${INTERACTION_CSS}</style>
+<script src="${QUANT_ID_MOUNT}/interaction.js" defer></script>
 ${passkeyScript}
 </head>
 <body>
@@ -402,9 +649,9 @@ ${passkeyScript}
 <section class="qid-card">
 <header class="qid-header">
 <div class="qid-brand">
-${QUANTID_SHIELD_SVG}
+${QUANTID_MARK_SVG}
 <div class="qid-brand-text">
-<span class="qid-brand-name">Quant ID</span>
+<span class="qid-brand-name">QuantID</span>
 <span class="qid-brand-sub">Single Sign-On</span>
 </div>
 </div>
@@ -413,7 +660,15 @@ ${badge}
 <h1>${escapeHtml(title)}</h1>
 ${body}
 </section>
-<p class="qid-footer">Protected by Quant ID &middot; End-to-end session security</p>
+<nav class="qid-footer" aria-label="Legal and help">
+<span>Protected by QuantID SSO (PKCE)</span>
+<span aria-hidden="true">&middot;</span>
+<a href="https://quantmail.in/terms">Terms</a>
+<span aria-hidden="true">&middot;</span>
+<a href="https://quantmail.in/privacy">Privacy</a>
+<span aria-hidden="true">&middot;</span>
+<a href="mailto:support@quantmail.in">Help</a>
+</nav>
 </main>
 </body>
 </html>`;
@@ -427,7 +682,7 @@ ${body}
   res.setHeader('Referrer-Policy', 'same-origin');
   res.setHeader(
     'Content-Security-Policy',
-    `default-src 'none'; connect-src 'self'; script-src 'self'; style-src 'unsafe-inline'; form-action ${formActionSources(details)}; frame-ancestors 'none'; base-uri 'none'`,
+    `default-src 'none'; connect-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'unsafe-inline'; form-action ${formActionSources(details)}; frame-ancestors 'none'; base-uri 'none'`,
   );
   if (res.req?.method?.toUpperCase() === 'HEAD') {
     res.end();
@@ -452,6 +707,16 @@ function sendJsonResponse(
   res.end(JSON.stringify(payload));
 }
 
+/** Render a standalone QuantID page (same Obsidian styling and mark as the interaction pages). */
+export function sendStandaloneQuantIdPage(
+  res: ServerResponse,
+  status: number,
+  title: string,
+  body: string,
+): void {
+  sendPage(res, status, title, body, null);
+}
+
 function loginPage(
   res: ServerResponse,
   details: InteractionDetails,
@@ -459,6 +724,7 @@ function loginPage(
   passkeyEnabled: boolean,
   status = 200,
   error?: string,
+  prefillIdentifier = '',
 ): void {
   const uidEscaped = escapeHtml(details.uid);
   const errorBox = error
@@ -472,25 +738,60 @@ function loginPage(
 </form>
 <div class="qid-divider"><span>or sign in with password</span></div>`
     : '';
-  const body = `<p class="qid-lead">Sign in with your QuantMail account to continue to <strong>${escapeHtml(clientName)}</strong>.</p>
+  const body = `<p class="qid-lead">Sign in with your QuantID account to continue to <strong>${escapeHtml(clientName)}</strong>.</p>
 ${errorBox}
 ${passkeySection}
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/login" data-quantid="login-form">
 <div class="qid-field">
 <label for="identifier">Email or handle</label>
-<input id="identifier" name="identifier" autocomplete="${passkeyEnabled ? 'username webauthn' : 'username'}" placeholder="you@quantmail.in" required autofocus>
+<input id="identifier" name="identifier" autocomplete="${passkeyEnabled ? 'username webauthn' : 'username'}" placeholder="you@quantmail.in"${prefillIdentifier ? ` value="${escapeHtml(prefillIdentifier)}"` : ''} required autofocus>
 </div>
 <div class="qid-field">
 <label for="password">Password</label>
+<div class="qid-password-wrap">
 <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter your password" required>
+<button type="button" class="qid-reveal" data-quantid="password-toggle" aria-label="Show password" aria-pressed="false" title="Show password"><span data-quantid="password-toggle-label">Show</span></button>
+</div>
 </div>
 <button type="submit" class="qid-btn qid-btn-primary">Sign in</button>
 </form>
+<p class="qid-links"><a href="https://quantmail.in/?auth=forgot">Forgot password?</a><a href="https://quantmail.in/?auth=signup">Create a QuantID</a></p>
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/abort" data-quantid="abort-form"><button type="submit" class="qid-btn qid-btn-ghost">Cancel</button></form>`;
   sendPage(res, status, 'Sign in', body, details, {
     clientName,
     includePasskeyScript: passkeyEnabled,
   });
+}
+
+function totpChallengePage(
+  res: ServerResponse,
+  details: InteractionDetails,
+  clientName: string,
+  status = 200,
+  error?: string,
+): void {
+  const uidEscaped = escapeHtml(details.uid);
+  const errorBox = error
+    ? `<p class="error" role="alert" data-quantid="totp-error">${escapeHtml(error)}</p>`
+    : '<p class="error" role="alert" data-quantid="totp-error" hidden></p>';
+  const body = `<p class="qid-lead">Enter the 6-digit code from your authenticator app to finish signing in to <strong>${escapeHtml(clientName)}</strong>.</p>
+${errorBox}
+<form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/totp" data-quantid="totp-form">
+<div class="qid-field">
+<label for="totp-code">Authenticator code</label>
+<input id="totp-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,9}" maxlength="16" placeholder="123456" required autofocus>
+</div>
+<button type="submit" class="qid-btn qid-btn-primary">Verify code</button>
+</form>
+<form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/totp" data-quantid="recovery-form">
+<input type="hidden" name="mode" value="recovery">
+<div class="qid-field">
+<label for="recovery-code">Use a recovery code</label>
+<input id="recovery-code" name="recovery" type="text" autocomplete="one-time-code" placeholder="XXXX-XXXX-XXXX" maxlength="32">
+</div>
+<button type="submit" class="qid-btn qid-btn-ghost">Use a recovery code</button>
+</form>`;
+  sendPage(res, status, 'Two-factor verification', body, details, { clientName });
 }
 
 function stringList(value: unknown): string[] {
@@ -508,7 +809,7 @@ function consentPage(res: ServerResponse, details: InteractionDetails, clientNam
   }
   const uidEscaped = escapeHtml(details.uid);
   const list = items.length > 0 ? `<ul class="qid-scopes">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '';
-  const body = `<p class="qid-lead"><strong>${escapeHtml(clientName)}</strong> is asking for access to your QuantMail account.</p>
+  const body = `<p class="qid-lead"><strong>${escapeHtml(clientName)}</strong> is asking for access to your QuantID account.</p>
 ${list}
 <div class="qid-actions">
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/confirm" data-quantid="consent-form">
@@ -579,12 +880,44 @@ async function confirmConsent(provider: Provider, req: IncomingMessage, res: Ser
  * Handle a request under /oidc/interaction/. `subPath` is the part after that prefix,
  * e.g. `<uid>`, `<uid>/login`, `<uid>/passkey`, or `<uid>/passkey/options`.
  */
+export interface QuantIdInteractionOptions {
+  selectAccount?: boolean;
+  recovery?: boolean;
+}
+
+async function finishLogin(
+  provider: Provider,
+  deps: QuantIdInteractionDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+  details: InteractionDetails,
+  account: QuantIdAccount,
+  method: QuantIdLoginEvent['method'],
+  amr: string[],
+): Promise<void> {
+  rememberLogin(req, res, deps, account);
+  if (deps.onLoginSuccess) {
+    try {
+      await deps.onLoginSuccess({ account, method, req, res });
+    } catch (error) {
+      console.error('[quant-id] login hook failed', error instanceof Error ? error.name : 'unknown');
+    }
+  }
+  await provider.interactionFinished(
+    req,
+    res,
+    { login: { accountId: account.id, amr } },
+    { mergeWithLastSubmission: false },
+  );
+}
+
 export async function handleInteractionRequest(
   provider: Provider,
   deps: QuantIdInteractionDeps,
   req: IncomingMessage,
   res: ServerResponse,
   subPath: string,
+  options: QuantIdInteractionOptions = {},
 ): Promise<void> {
   const parts = subPath.split('/');
   const [uid, action, subAction, extra] = parts;
@@ -595,7 +928,13 @@ export async function handleInteractionRequest(
     if (!uid || !UID_PATTERN.test(uid) || extra !== undefined) throw new HttpError(404, 'Not found');
     const isGet = action === undefined && subAction === undefined && (method === 'GET' || method === 'HEAD');
     const isSinglePostAction =
-      subAction === undefined && (action === 'login' || action === 'confirm' || action === 'abort' || action === 'passkey');
+      subAction === undefined &&
+      (action === 'login' ||
+        action === 'totp' ||
+        action === 'choose' ||
+        action === 'confirm' ||
+        action === 'abort' ||
+        action === 'passkey');
     const isPost = method === 'POST' && (isSinglePostAction || isPasskeyOptions);
     if (!isGet && !isPost) {
       const validRoute = action === undefined || (subAction === undefined && isPostAction(action)) || isPasskeyOptions;
@@ -608,7 +947,17 @@ export async function handleInteractionRequest(
     const passkeyEnabled = Boolean(deps.accounts.createPasskeyLoginOptions && deps.accounts.verifyPasskeyLogin);
 
     if (isGet) {
-      if (details.prompt.name === 'login') return loginPage(res, details, clientName, passkeyEnabled);
+      if (details.prompt.name === 'login') {
+        if (options.selectAccount) {
+          const remembered = readRemembered(req, deps);
+          if (remembered.length > 0) {
+            pendingMap(deps).delete(uid);
+            return sendChooserResponse(req, res, clientName, remembered, details);
+          }
+        }
+        if (getPendingTotp(deps, uid)) return totpChallengePage(res, details, clientName);
+        return loginPage(res, details, clientName, passkeyEnabled);
+      }
       if (details.prompt.name === 'consent') return consentPage(res, details, clientName);
       throw new HttpError(400, 'Unsupported sign-in step');
     }
@@ -623,20 +972,26 @@ export async function handleInteractionRequest(
       if (!deps.accounts.createPasskeyLoginOptions) {
         return sendJsonResponse(res, 503, { error: 'Passkeys are not enabled on this server' });
       }
-      const options = await deps.accounts.createPasskeyLoginOptions(req, issuerOrigin);
-      if (!options.ok) {
+      const opts = await deps.accounts.createPasskeyLoginOptions(req, issuerOrigin);
+      if (!opts.ok) {
         const headers =
-          options.retryAfterSeconds !== undefined
-            ? { 'Retry-After': String(Math.max(1, Math.ceil(options.retryAfterSeconds))) }
+          opts.retryAfterSeconds !== undefined
+            ? { 'Retry-After': String(Math.max(1, Math.ceil(opts.retryAfterSeconds))) }
             : undefined;
-        return sendJsonResponse(res, options.status, { error: options.message }, headers);
+        return sendJsonResponse(res, opts.status, { error: opts.message }, headers);
       }
-      return sendJsonResponse(res, 200, { challengeId: options.challengeId, publicKey: options.publicKey });
+      return sendJsonResponse(res, 200, { challengeId: opts.challengeId, publicKey: opts.publicKey });
     }
 
     const form = await readForm(req);
 
     if (action === 'abort') {
+      const pending = pendingMap(deps).get(uid);
+      pendingMap(deps).delete(uid);
+      const signedOut = pending?.accountId ?? details.session?.accountId;
+      if (signedOut && deps.accountsCookieSecret) {
+        markRememberedSignedOutCookie(req, res, deps.accountsCookieSecret, signedOut);
+      }
       await provider.interactionFinished(
         req,
         res,
@@ -676,12 +1031,9 @@ export async function handleInteractionRequest(
           verified.message,
         );
       }
-      await provider.interactionFinished(
-        req,
-        res,
-        { login: { accountId: verified.account.id } },
-        { mergeWithLastSubmission: false },
-      );
+      // Passkeys are phishing-resistant MFA, so this path bypasses the TOTP gate.
+      pendingMap(deps).delete(uid);
+      await finishLogin(provider, deps, req, res, details, verified.account, 'passkey', ['hwk']);
       return;
     }
 
@@ -700,8 +1052,133 @@ export async function handleInteractionRequest(
       }
       const account = await deps.accounts.authenticate(identifier, password);
       if (!account) return loginPage(res, details, clientName, passkeyEnabled, 401, 'Invalid email/handle or password');
-      await provider.interactionFinished(req, res, { login: { accountId: account.id } }, { mergeWithLastSubmission: false });
+      let totpEnabled = false;
+      try {
+        totpEnabled = deps.totp?.isEnabled(account.id) === true;
+      } catch {
+        totpEnabled = false;
+      }
+      if (totpEnabled) {
+        // Do not finish the interaction until the second factor succeeds.
+        pendingMap(deps).set(uid, {
+          accountId: account.id,
+          expiresAt: nowMs(deps) + PENDING_TOTP_TTL_MS,
+          failures: 0,
+        });
+        return totpChallengePage(res, details, clientName);
+      }
+      pendingMap(deps).delete(uid);
+      await finishLogin(provider, deps, req, res, details, account, 'password', ['pwd']);
       return;
+    }
+
+    if (action === 'totp') {
+      if (details.prompt.name !== 'login') throw new HttpError(400, 'This sign-in request is not waiting for two-factor verification');
+      const map = pendingMap(deps);
+      const pending = getPendingTotp(deps, uid);
+      if (!pending) {
+        return loginPage(res, details, clientName, passkeyEnabled, 401, 'Your verification session expired. Sign in again.');
+      }
+      if (pending.failures >= MAX_TOTP_FAILURES) {
+        map.delete(uid);
+        res.setHeader('Retry-After', '60');
+        return loginPage(res, details, clientName, passkeyEnabled, 429, 'Too many verification attempts. Wait a minute and sign in again.');
+      }
+      const account = deps.accounts.findAccount(pending.accountId);
+      if (!account) {
+        map.delete(uid);
+        return loginPage(res, details, clientName, passkeyEnabled, 401, 'Your verification session expired. Sign in again.');
+      }
+      const mode = (form.get('mode') ?? '').trim().toLowerCase();
+      const recoveryInput = (form.get('recovery') ?? '').trim();
+      const codeInput = (form.get('code') ?? '').trim();
+      const useRecovery = mode === 'recovery' || recoveryInput.length > 0;
+      let verified = false;
+      try {
+        if (deps.totp && !deps.totp.isEnabled(pending.accountId)) {
+          map.delete(uid);
+          return finishLogin(provider, deps, req, res, details, account, 'password', ['pwd']);
+        }
+        if (deps.totp) {
+          verified = useRecovery
+            ? deps.totp.verifyRecoveryCode(pending.accountId, recoveryInput || codeInput)
+            : deps.totp.verifyCode(pending.accountId, codeInput);
+        }
+      } catch {
+        verified = false;
+      }
+      if (!verified) {
+        pending.failures += 1;
+        if (pending.failures >= MAX_TOTP_FAILURES) {
+          map.delete(uid);
+          res.setHeader('Retry-After', '60');
+          return loginPage(res, details, clientName, passkeyEnabled, 429, 'Too many verification attempts. Wait a minute and sign in again.');
+        }
+        return totpChallengePage(
+          res,
+          details,
+          clientName,
+          401,
+          useRecovery ? "That recovery code wasn't valid. Try again." : "That code wasn't valid. Try again.",
+        );
+      }
+      map.delete(uid);
+      await finishLogin(
+        provider,
+        deps,
+        req,
+        res,
+        details,
+        account,
+        useRecovery ? 'recovery_code' : 'totp',
+        ['pwd', 'otp'],
+      );
+      return;
+    }
+
+    if (action === 'choose') {
+      if (details.prompt.name !== 'login') throw new HttpError(400, 'This sign-in request is not waiting for an account choice');
+      const formUid = (form.get('uid') ?? '').trim();
+      if (formUid !== uid) throw new HttpError(400, 'This sign-in request does not match your browser session');
+      const secret = deps.accountsCookieSecret;
+      const remembered = readRemembered(req, deps);
+      const intent = (form.get('intent') ?? '').trim();
+      const choice = (form.get('account') ?? '').trim();
+      pendingMap(deps).delete(uid);
+      if (intent === 'remove') {
+        if (secret && choice) {
+          const updated = removeRememberedAccount(remembered, choice);
+          appendSetCookie(res, writeAccountsCookie(updated, secret));
+          return sendChooserResponse(req, res, clientName, updated, details);
+        }
+        return sendChooserResponse(req, res, clientName, remembered, details);
+      }
+      if (!choice) return loginPage(res, details, clientName, passkeyEnabled, 400, 'Choose an account to continue');
+      if (choice === '__other__') {
+        return loginPage(res, details, clientName, passkeyEnabled, 200, undefined, '');
+      }
+      const entry = remembered.find((item) => item.sub === choice);
+      const account = deps.accounts.findAccount(choice);
+      if (entry && entry.active && account) {
+        let totpEnabled = false;
+        try {
+          totpEnabled = deps.totp?.isEnabled(account.id) === true;
+        } catch {
+          totpEnabled = false;
+        }
+        if (totpEnabled) {
+          pendingMap(deps).set(uid, {
+            accountId: account.id,
+            expiresAt: nowMs(deps) + PENDING_TOTP_TTL_MS,
+            failures: 0,
+          });
+          return totpChallengePage(res, details, clientName);
+        }
+        await finishLogin(provider, deps, req, res, details, account, 'chooser', ['pwd']);
+        return;
+      }
+      const prefill = entry?.email ?? entry?.handle ?? '';
+      return loginPage(res, details, clientName, passkeyEnabled, 200, undefined, prefill);
     }
 
     if (details.prompt.name !== 'consent') throw new HttpError(400, 'This sign-in request is not waiting for consent');
@@ -736,5 +1213,12 @@ export async function handleInteractionRequest(
 }
 
 function isPostAction(action: string): boolean {
-  return action === 'login' || action === 'confirm' || action === 'abort' || action === 'passkey';
+  return (
+    action === 'login' ||
+    action === 'totp' ||
+    action === 'choose' ||
+    action === 'confirm' ||
+    action === 'abort' ||
+    action === 'passkey'
+  );
 }

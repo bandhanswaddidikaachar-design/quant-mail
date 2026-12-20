@@ -1,4 +1,4 @@
-/*
+﻿/*
  * Theme tokens. Obsidian Dark is the default flagship theme.
  * Explicit light: <html data-theme="light">. Explicit dark: <html data-theme="dark">.
  * High contrast: <html data-contrast="high">.
@@ -17,7 +17,7 @@
   --border-soft: #1C202B;
   --text: #F3F4F6;
   --muted: #9CA3AF;
-  --dim: #6B7280;
+  --dim: #8A94A6;
   --accent: #3B82F6;
   --accent-hover: #60A5FA;
   --accent-soft: rgba(59, 130, 246, 0.16);
@@ -444,6 +444,14 @@ a:hover {
   padding: 6px 8px;
   border-color: transparent;
   background: transparent;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) 14px;
+  grid-template-areas:
+    'avatar name chevron'
+    'addr addr addr';
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 3px;
 }
 
 .nav-head-row .account-switcher:hover {
@@ -452,9 +460,28 @@ a:hover {
 }
 
 .nav-head-row .account-switcher .avatar {
+  grid-area: avatar;
   width: 28px;
   height: 28px;
   font-size: 11px;
+}
+
+.nav-head-row .account-switcher .account-meta {
+  grid-area: name;
+}
+
+.nav-head-row .account-switcher > svg {
+  grid-area: chevron;
+}
+
+.nav-head-row .account-switcher .account-addr {
+  grid-area: addr;
+  font-size: 10.5px;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .nav-compose {
@@ -3053,7 +3080,7 @@ a:hover {
 .thread-row {
   position: relative;
   display: grid;
-  grid-template-columns: 16px 34px minmax(0, 1fr) 22px;
+  grid-template-columns: 16px 34px minmax(0, 1fr) 28px;
   gap: 9px;
   padding: 12px 14px 13px;
   border-bottom: 1px solid var(--border-soft);
@@ -3307,15 +3334,15 @@ a:hover {
 
 .thread-star {
   grid-column: 4;
-  width: 22px;
-  height: 22px;
-  margin-top: 1px;
+  width: 28px;
+  height: 28px;
+  margin-top: 0;
   display: grid;
   place-items: center;
   color: var(--dim);
   border-radius: 999px;
-  opacity: 0;
-  transition: color 0.16s ease, opacity 0.16s ease, transform 0.16s ease, background 0.16s ease;
+  opacity: 1;
+  transition: color 0.16s ease, background 0.16s ease;
 }
 
 .thread-row:hover .thread-star,

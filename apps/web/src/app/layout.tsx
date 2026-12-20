@@ -11,21 +11,40 @@ import '../styles/people.css';
 import '../styles/files.css';
 
 export const metadata: Metadata = {
+  metadataBase: new URL('https://quantmail.in'),
   title: 'QuantMail',
   description: 'QuantMail: fast, private email with a focused inbox, labels, snooze and phishing protection.',
   applicationName: 'QuantMail',
+  manifest: '/manifest.webmanifest',
+  icons: {
+    icon: [
+      { url: '/favicon.ico', sizes: 'any' },
+      { url: '/icon.svg', type: 'image/svg+xml' },
+      { url: '/icon-192.png', sizes: '192x192', type: 'image/png' },
+      { url: '/icon-512.png', sizes: '512x512', type: 'image/png' },
+    ],
+    apple: [{ url: '/apple-touch-icon.png', sizes: '180x180', type: 'image/png' }],
+  },
+  appleWebApp: { title: 'QuantMail', capable: true, statusBarStyle: 'black-translucent' },
+  openGraph: {
+    title: 'QuantMail',
+    description: 'QuantMail: fast, private email with a focused inbox, labels, snooze and phishing protection.',
+    type: 'website',
+    siteName: 'QuantMail',
+    url: 'https://quantmail.in',
+  },
+  twitter: { card: 'summary', title: 'QuantMail', description: 'Private, fast email with your own @quantmail.in address.' },
   robots: { index: false, follow: false },
 };
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: '(prefers-color-scheme: dark)', color: '#0B0D12' },
-    { media: '(prefers-color-scheme: light)', color: '#0B0D12' },
+    { media: '(prefers-color-scheme: dark)', color: '#070812' },
+    { media: '(prefers-color-scheme: light)', color: '#070812' },
   ],
   colorScheme: 'dark light',
   width: 'device-width',
   initialScale: 1,
-  maximumScale: 1,
 };
 
 /**

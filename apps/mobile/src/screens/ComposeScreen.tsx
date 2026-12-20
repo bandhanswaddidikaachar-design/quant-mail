@@ -53,6 +53,8 @@ import {
 } from '../lib/api-compose';
 import { readCachedPrefs } from '../lib/api-settings';
 import { storage } from '../lib/storage';
+import { countOutbox, enqueueOutboxItem, isOfflineError } from '../lib/offline-cache';
+import type { SendMailRequest } from '../lib/api-compose';
 import {
   ccListOf,
   errorMessage,
@@ -179,6 +181,8 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   const [aiError, setAiError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [queuedOffline, setQueuedOffline] = useState(false);
+  const [outboxPending, setOutboxPending] = useState(0);
   const [draftStatus, setDraftStatus] = useState<DraftStatus>('idle');
   const [toast, setToast] = useState<ToastState | null>(null);
   const [importanceHigh, setImportanceHigh] = useState(false);
@@ -191,6 +195,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   const bodyInputRef = useRef<any>(null);
   const draftIdRef = useRef<string | null>(params.draftId ?? null);
   const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const offlineCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirty = useRef(false);
   const closed = useRef(false);
   const mounted = useRef(true);
@@ -226,10 +231,16 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
 
   useEffect(() => {
     mounted.current = true;
+    void countOutbox()
+      .then((count) => {
+        if (mounted.current) setOutboxPending(count);
+      })
+      .catch(() => undefined);
     return () => {
       mounted.current = false;
       if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
       if (undoTimer.current) clearTimeout(undoTimer.current);
+      if (offlineCloseTimer.current) clearTimeout(offlineCloseTimer.current);
     };
   }, []);
 
@@ -651,13 +662,14 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     setSending(true);
     setSendError(null);
+    let outboxPayload: SendMailRequest | null = null;
 
     try {
       await saveChain.current;
       // Server accepts an integer 1..60 and rejects it together with scheduledAt, so the field is
       // omitted for scheduled sends and when the undo window is off (0).
       const undoSeconds = undoSendParam(scheduledAt ? 0 : await readUndoSendSeconds(), scheduledAt);
-      const result = await sendMail({
+      const payload: SendMailRequest = {
         accountId: activeAccount.accountId,
         to: finalTo,
         cc: finalCc.length > 0 ? finalCc : undefined,
@@ -679,7 +691,9 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         scheduledAt: scheduledAt ?? undefined,
         undoSendSeconds: undoSeconds,
         importance: importanceHigh ? 'high' : undefined,
-      });
+      };
+      outboxPayload = payload;
+      const result = await sendMail(payload);
 
       closed.current = true;
       if (!mounted.current) return;
@@ -737,6 +751,33 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     } catch (cause) {
       if (!mounted.current) return;
       setSending(false);
+      if (outboxPayload && isOfflineError(cause)) {
+        try {
+          await enqueueOutboxItem(outboxPayload);
+          if (!mounted.current) return;
+          closed.current = true;
+          dirty.current = false;
+          setSendError(null);
+          setQueuedOffline(true);
+          void countOutbox()
+            .then((count) => {
+              if (mounted.current) setOutboxPending(count);
+            })
+            .catch(() => setOutboxPending((current) => current + 1));
+          setToast({ message: 'Saved to outbox — will send when back online' });
+          // The full message is safe in the outbox; a lingering autosaved draft is not needed.
+          void deleteServerDraft();
+          if (offlineCloseTimer.current) clearTimeout(offlineCloseTimer.current);
+          offlineCloseTimer.current = setTimeout(() => {
+            offlineCloseTimer.current = null;
+            if (mounted.current) navigation.goBack();
+          }, 1800);
+          return;
+        } catch (queueError) {
+          setSendError(describeComposeError(queueError, 'Could not save this message to the outbox.'));
+          return;
+        }
+      }
       setSendError(describeComposeError(cause, 'Could not send this email.'));
     }
   };
@@ -981,14 +1022,17 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
 
   const canSend = !sending && (to.length > 0 || toInput.trim().length > 0);
   const multipleAccounts = accounts.length > 1;
-  const statusLabel =
-    draftStatus === 'saving'
+  const statusLabel = queuedOffline
+    ? 'Saved to outbox'
+    : draftStatus === 'saving'
       ? 'Saving draft'
       : draftStatus === 'saved'
         ? 'Draft saved'
         : draftStatus === 'error'
           ? 'Draft not saved'
-          : '';
+          : outboxPending > 0
+            ? `${outboxPending} queued in outbox`
+            : '';
 
   return (
     <KeyboardAvoidingView
@@ -1590,13 +1634,14 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     paddingBottom: spacing.sm,
   },
   iconButton: {
-    width: 40,
-    height: 40,
+    width: 44,
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
   },
   headerStatus: {
     flex: 1,
+    minWidth: 0,
     paddingHorizontal: spacing.xs,
   },
   statusText: {
@@ -1607,8 +1652,8 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     color: colors.danger,
   },
   sendButton: {
-    width: 40,
-    height: 40,
+    width: 44,
+    height: 44,
     marginLeft: spacing.xs,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1629,8 +1674,8 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     backgroundColor: colors.surface,
   },
   extrasButton: {
-    width: 40,
-    height: 40,
+    width: 44,
+    height: 44,
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: radii.full,
@@ -1686,6 +1731,7 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    minHeight: 44,
     paddingVertical: spacing.sm,
   },
   fromLabel: {
@@ -1694,6 +1740,8 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     fontSize: typography.fontSizes.base,
   },
   fromValue: {
+    flex: 1,
+    minWidth: 0,
     flexShrink: 1,
     color: colors.text,
     fontSize: typography.fontSizes.base,
@@ -1706,8 +1754,9 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     flex: 1,
   },
   ccToggle: {
+    minHeight: 44,
+    justifyContent: 'center',
     paddingHorizontal: spacing.sm,
-    paddingTop: spacing.md,
   },
   ccToggleText: {
     color: colors.accent,
@@ -1756,6 +1805,7 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'flex-start',
+    minHeight: 40,
     gap: spacing.xs,
     marginTop: spacing.md,
     paddingHorizontal: spacing.md,
@@ -1806,6 +1856,11 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.surfaceElevated,
+    shadowColor: '#000000',
+    shadowOpacity: 0.3,
+    shadowRadius: 12,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 8,
   },
   toastText: {
     flex: 1,

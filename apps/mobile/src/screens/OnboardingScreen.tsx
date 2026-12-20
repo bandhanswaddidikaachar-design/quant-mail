@@ -28,6 +28,7 @@ import { errorText } from '../lib/api-settings';
 import { forgotPassword, rateLimitText, resetPassword } from '../lib/api-security';
 import { isValidEmail } from '../lib/mail-utils';
 import { signInWithQuantId } from '../lib/quantid-auth';
+import { registerPushNotifications } from '../lib/push';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 
@@ -91,8 +92,8 @@ function serverMessage(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.code === 'INVALID_VERIFICATION_CODE') return 'That code is incorrect or has expired.';
     if (err.code === 'INVALID_EMAIL') return 'Enter a valid email address.';
-    if (err.code === 'QUANT_ID_UNAVAILABLE') return 'Quant ID sign-in is not available on this server. Sign in with password instead.';
-    if (err.code === 'INVALID_GRANT') return 'Quant ID sign-in expired or could not be verified. Please try again.';
+    if (err.code === 'QUANT_ID_UNAVAILABLE') return 'QuantID sign-in is not available on this server. Sign in with password instead.';
+    if (err.code === 'INVALID_GRANT') return 'QuantID sign-in expired or could not be verified. Please try again.';
     if (err.status >= 500) return 'QuantMail had a problem. Try again in a moment.';
   }
   return errorText(err, 'Something went wrong. Try again.');
@@ -193,6 +194,7 @@ export function OnboardingScreen(): React.ReactNode {
       try {
         await apiClient.login(identifier.trim().toLowerCase(), loginPassword);
         setLoginPassword('');
+        void registerPushNotifications();
       } catch (err) {
         if (err instanceof ApiError && (err.status === 401 || err.code === 'INVALID_CREDENTIALS')) {
           throw new FlowError('Your account or password is incorrect.');
@@ -203,7 +205,10 @@ export function OnboardingScreen(): React.ReactNode {
 
   const submitQuantIdSignIn = () =>
     run(async () => {
-      await signInWithQuantId();
+      const result = await signInWithQuantId();
+      if (result.status === 'signed_in') {
+        void registerPushNotifications();
+      }
     });
 
   // --------------------------------------------------------------------------
@@ -242,6 +247,7 @@ export function OnboardingScreen(): React.ReactNode {
       try {
         // Stores the returned session, so the app switches to the mailbox on success.
         await resetPassword({ identifier: id, resetId: resetRequestId, code: resetCode, newPassword: resetNewPassword });
+        void registerPushNotifications();
       } catch (err) {
         if (err instanceof ApiError) {
           if (err.code === 'INVALID_CODE') throw new FlowError('That code is wrong or has expired.');
@@ -332,6 +338,7 @@ export function OnboardingScreen(): React.ReactNode {
     run(async () => {
       if (!session) throw new FlowError('Your session was not created. Sign in with your new address.');
       await apiClient.startSession(session);
+      void registerPushNotifications();
     });
 
   const chip =
@@ -413,7 +420,8 @@ export function OnboardingScreen(): React.ReactNode {
             <Text style={styles.helper}>Private, fast email with your own @{QUANT_DOMAIN} address.</Text>
             <ErrorLine message={error} />
             <View style={styles.stack}>
-              <Primary label="Continue with Quant ID" busy={busy} onPress={() => void submitQuantIdSignIn()} />
+              <Primary label="Continue with QuantID" busy={busy} onPress={() => void submitQuantIdSignIn()} />
+              <Text style={styles.ctaHint}>One tap with your QuantOS account — no password needed.</Text>
               <Secondary label="Sign in with password" disabled={busy} onPress={() => go('signin-id')} />
               <Secondary label="Create account" disabled={busy} onPress={() => go('su-handle')} />
             </View>
@@ -438,7 +446,7 @@ export function OnboardingScreen(): React.ReactNode {
             <LinkRow prefix="No account?" label="Create one!" onPress={() => go('su-handle')} />
             <View style={styles.stack}>
               <Primary label="Next" busy={busy} onPress={submitSigninId} />
-              <Secondary label="Continue with Quant ID" disabled={busy} onPress={() => void submitQuantIdSignIn()} />
+              <Secondary label="Continue with QuantID" disabled={busy} onPress={() => void submitQuantIdSignIn()} />
             </View>
           </>
         ) : null}
@@ -890,6 +898,12 @@ const useStyles = makeStyles((c) => ({
   },
   strong: { color: c.text, fontWeight: typography.fontWeights.semibold },
   stack: { gap: spacing.md, marginTop: spacing.xl },
+  ctaHint: {
+    color: c.muted,
+    fontSize: typography.fontSizes.xs,
+    textAlign: 'center',
+    marginTop: -spacing.xs,
+  },
   field: { marginBottom: spacing.base },
   fieldLabel: {
     color: c.textSecondary,

@@ -12,6 +12,12 @@ const nextConfig: NextConfig = {
   experimental: {
     optimizePackageImports: ['lucide-react'],
   },
+  async redirects() {
+    return [
+      { source: '/login', destination: '/?auth=signin', permanent: false },
+      { source: '/signup', destination: '/?auth=signup', permanent: false },
+    ];
+  },
   async rewrites() {
     return [
       {
