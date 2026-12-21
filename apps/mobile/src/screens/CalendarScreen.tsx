@@ -13,6 +13,7 @@ import {
   onCalendarChanged,
 } from '../lib/api-calendar';
 import { Avatar } from '../components/people/Avatar';
+import { createMobileScrollChromeState, stepMobileScrollChrome, useScrollChrome } from '../lib/scroll-chrome';
 import { Fab, HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
 import {
   IconBack,
@@ -91,7 +92,35 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
   const [error, setError] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
   const [showViews, setShowViews] = useState(false);
+  const { setChromeHidden } = useScrollChrome();
+  const scrollChromeRef = useRef(createMobileScrollChromeState());
   const requestId = useRef(0);
+  const chromeLocked = showPicker || showViews;
+
+  useEffect(() => {
+    if (chromeLocked) {
+      scrollChromeRef.current = createMobileScrollChromeState();
+      setChromeHidden(false);
+    }
+  }, [chromeLocked, setChromeHidden]);
+
+  useEffect(() => {
+    scrollChromeRef.current = createMobileScrollChromeState();
+    setChromeHidden(false);
+  }, [selected, setChromeHidden, view]);
+
+  useEffect(() => () => setChromeHidden(false), [setChromeHidden]);
+
+  const handleScroll = useCallback(
+    (event: any) => {
+      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
+      const next = stepMobileScrollChrome(scrollChromeRef.current, y, chromeLocked);
+      const changed = next.hidden !== scrollChromeRef.current.hidden;
+      scrollChromeRef.current = next;
+      if (changed) setChromeHidden(next.hidden);
+    },
+    [chromeLocked, setChromeHidden]
+  );
 
   const routeDate = props.route?.params?.date;
   useEffect(() => {
@@ -244,7 +273,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     );
   } else if (view === 'month') {
     content = (
-      <ScrollView style={styles.body} refreshControl={refreshControl}>
+      <ScrollView style={styles.body} refreshControl={refreshControl} onScroll={handleScroll} scrollEventThrottle={16}>
         {topPicker}
         <DayList events={visibleEvents} day={selected} onPress={openEvent} />
         <View style={{ height: 96 }} />
@@ -254,7 +283,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     content = (
       <View style={styles.body}>
         {topPicker}
-        <ScrollView style={styles.body} refreshControl={refreshControl}>
+        <ScrollView style={styles.body} refreshControl={refreshControl} onScroll={handleScroll} scrollEventThrottle={16}>
           <AgendaView events={visibleEvents} from={selected} days={AGENDA_DAYS} onPress={openEvent} />
           <View style={{ height: 96 }} />
         </ScrollView>

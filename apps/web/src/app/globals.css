@@ -1827,12 +1827,15 @@ a:hover {
   max-width: 720px;
   border-radius: 16px;
   border: 1px solid var(--border);
-  background: var(--card);
+  background: color-mix(in srgb, var(--card) 94%, transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
   box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
-  max-height: 90vh;
-  animation: rise 0.16s ease-out;
+  max-height: 90dvh;
+  overflow: hidden;
+  animation: rise 0.18s cubic-bezier(.2, .8, .2, 1);
 }
 
 .modal.narrow {
@@ -2032,10 +2035,12 @@ a:hover {
   max-width: 560px;
   border-radius: 14px;
   border: 1px solid var(--border);
-  background: var(--card);
+  background: color-mix(in srgb, var(--card) 92%, transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
   box-shadow: var(--shadow-lg);
   overflow: hidden;
-  animation: rise 0.14s ease-out;
+  animation: rise 0.16s cubic-bezier(.2, .8, .2, 1);
 }
 
 .palette-input-wrap {
@@ -2043,6 +2048,7 @@ a:hover {
   align-items: center;
   gap: 10px;
   padding: 13px 15px;
+  background: color-mix(in srgb, var(--card-raised) 86%, transparent);
   border-bottom: 1px solid var(--border-soft);
 }
 
@@ -2132,6 +2138,7 @@ a:hover {
   display: flex;
   gap: 14px;
   padding: 8px 14px;
+  background: color-mix(in srgb, var(--card-raised) 86%, transparent);
   border-top: 1px solid var(--border-soft);
   font-size: 10.5px;
   color: var(--dim);
@@ -2989,6 +2996,8 @@ a:hover {
     inset: 0;
     z-index: 55;
     background: var(--overlay);
+    -webkit-backdrop-filter: blur(4px);
+    backdrop-filter: blur(4px);
   }
   .app .nav {
     display: flex;
@@ -2998,13 +3007,22 @@ a:hover {
     left: 0;
     width: min(300px, 84vw);
     z-index: 60;
+    background: color-mix(in srgb, var(--pane) 92%, transparent);
+    -webkit-backdrop-filter: blur(14px) saturate(140%);
+    backdrop-filter: blur(14px) saturate(140%);
     transform: translateX(-102%);
-    transition: transform 0.18s ease;
+    transition: transform 240ms cubic-bezier(.2, .8, .2, 1), box-shadow 240ms ease;
     box-shadow: none;
   }
   .app.nav-drawer-open .nav {
     transform: none;
     box-shadow: 0 0 40px var(--overlay);
+  }
+  .nav-item:active,
+  .nav-compose:active,
+  .nav-tool:active,
+  .nav-section-add:active {
+    transform: scale(0.96);
   }
   .nav-tool-hide {
     display: none;
@@ -3201,9 +3219,110 @@ a:hover {
   .attachment-dl,
   .chip,
   .inline-draft-trash,
-  .btn {
+  .btn,
+  .qm-ai-primary,
+  .qm-ai-ghost,
+  .qm-ai-otp,
+  .qm-ai-tone,
+  .nav-item,
+  .nav-compose,
+  .nav-tool,
+  .nav-section-add {
     transition: none;
     transform: none !important;
+  }
+}
+
+/* Wave 54: Quanty AI bar + mobile overlay ergonomics --------------- */
+
+.qm-ai-card {
+  background: color-mix(in srgb, var(--card) 92%, transparent) !important;
+  -webkit-backdrop-filter: blur(10px) saturate(135%);
+  backdrop-filter: blur(10px) saturate(135%);
+}
+
+.qm-ai-primary,
+.qm-ai-ghost,
+.qm-ai-otp,
+.qm-ai-tone {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qm-ai-primary:active:not(:disabled),
+.qm-ai-ghost:active:not(:disabled),
+.qm-ai-otp:active:not(:disabled),
+.qm-ai-tone:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.qm-ai-toolbar {
+  background: color-mix(in srgb, var(--card-raised) 90%, transparent) !important;
+  -webkit-backdrop-filter: blur(10px) saturate(135%);
+  backdrop-filter: blur(10px) saturate(135%);
+}
+
+.qm-ai-toolbar::-webkit-scrollbar {
+  display: none;
+}
+
+.qm-ai-toolbar-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+@media (max-width: 767px) {
+  .qm-ai-primary,
+  .qm-ai-ghost,
+  .qm-ai-otp {
+    min-height: 44px !important;
+  }
+
+  .qm-ai-toolbar {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    padding: 5px 8px !important;
+  }
+
+  .qm-ai-tone {
+    min-height: 44px !important;
+    padding: 0 12px !important;
+    font-size: 12.5px !important;
+  }
+
+  .qm-ai-status-desktop {
+    display: none !important;
+  }
+
+  .qm-ai-input {
+    min-height: 44px !important;
+    font-size: 16px !important;
+  }
+
+  .modal .input,
+  .modal .select,
+  .modal .textarea {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .modal .btn,
+  .modal .act {
+    min-height: 44px;
+  }
+
+  .palette-input {
+    font-size: 16px;
+    min-height: 44px;
+  }
+
+  .palette-item {
+    min-height: 44px;
   }
 }
 

@@ -426,6 +426,11 @@
   border-radius: var(--radius-sm);
   color: var(--rail-icon);
   text-decoration: none;
+  transition: background-color 140ms ease, color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qm-rail-item:active {
+  transform: scale(0.92);
 }
 
 .qm-rail-item:hover {
@@ -619,6 +624,12 @@
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
+  transition: background-color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qm-rb-new:active,
+.qm-rb-new-caret:active {
+  transform: scale(0.95);
 }
 
 .qm-rb-new {
@@ -657,6 +668,11 @@
   font-size: 14px;
   white-space: nowrap;
   cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qm-rb-btn:active:not(:disabled) {
+  transform: scale(0.95);
 }
 
 .qm-rb-btn:hover:not(:disabled) {
@@ -711,7 +727,9 @@
   padding: 4px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--card-raised);
+  background: color-mix(in srgb, var(--card-raised) 92%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
   box-shadow: var(--shadow-lg);
 }
 
@@ -734,6 +752,11 @@
   font-size: 14px;
   text-align: left;
   cursor: pointer;
+  transition: background-color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qm-rb-item:active {
+  transform: scale(0.98);
 }
 
 .qm-rb-item:hover {
@@ -761,7 +784,9 @@
   padding: 4px;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  background: var(--card-raised);
+  background: color-mix(in srgb, var(--card-raised) 92%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
   box-shadow: var(--shadow-lg);
 }
 
@@ -1120,6 +1145,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .qm-rail-item::after,
+  .qm-rail-item,
   .qm-topbar,
   .qm-tabbar,
   .qm-fab,
@@ -1127,8 +1153,15 @@
   .qm-topbar-btn,
   .qm-me-btn,
   .qm-tab,
-  .qm-launcher-item {
+  .qm-launcher-item,
+  .qm-rb-btn,
+  .qm-rb-new,
+  .qm-rb-new-caret,
+  .qm-rb-item,
+  .qm-search-item,
+  .qm-ctx-item {
     transition: none;
+    transform: none !important;
   }
 }
 
@@ -1146,7 +1179,9 @@
   padding: 4px 0;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
-  background: var(--card);
+  background: color-mix(in srgb, var(--card-raised) 92%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
   color: var(--text);
   box-shadow: var(--shadow-lg);
 }
@@ -1186,6 +1221,11 @@
   gap: 1px;
   padding: 7px 12px;
   cursor: pointer;
+  transition: background-color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qm-search-item:active {
+  transform: scale(0.99);
 }
 
 .qm-search-item.active,

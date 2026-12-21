@@ -8,6 +8,7 @@ import { ActivityIndicator, FlatList, RefreshControl, ScrollView, Text, TextInpu
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { FileItem, FileKind, FileQuery, listFiles } from '../lib/api-files';
 import { Avatar } from '../components/people/Avatar';
+import { createMobileScrollChromeState, stepMobileScrollChrome, useScrollChrome } from '../lib/scroll-chrome';
 import { HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
 import { IconFilter, IconPaperclip, IconSearch, IconX } from '../components/calendar/icons';
 import { FileTypeIcon, formatBytes, formatFileDate, senderLabel } from '../components/files/FileParts';
@@ -37,7 +38,7 @@ const useStyles = makeStyles((c) => ({
     paddingHorizontal: 12,
     borderRadius: 10,
     backgroundColor: c.surface,
-    height: 40,
+    height: 44,
   },
   searchInput: { flex: 1, color: c.text, fontSize: 16, marginLeft: 8, paddingVertical: 0 },
   chips: { paddingHorizontal: 12, paddingVertical: 10 },
@@ -86,7 +87,35 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showSort, setShowSort] = useState(false);
+  const { setChromeHidden } = useScrollChrome();
+  const scrollChromeRef = useRef(createMobileScrollChromeState());
   const requestId = useRef(0);
+  const chromeLocked = showSort || query.length > 0;
+
+  useEffect(() => {
+    if (chromeLocked) {
+      scrollChromeRef.current = createMobileScrollChromeState();
+      setChromeHidden(false);
+    }
+  }, [chromeLocked, setChromeHidden]);
+
+  useEffect(() => {
+    scrollChromeRef.current = createMobileScrollChromeState();
+    setChromeHidden(false);
+  }, [chip, setChromeHidden, sort]);
+
+  useEffect(() => () => setChromeHidden(false), [setChromeHidden]);
+
+  const handleScroll = useCallback(
+    (event: any) => {
+      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
+      const next = stepMobileScrollChrome(scrollChromeRef.current, y, chromeLocked);
+      const changed = next.hidden !== scrollChromeRef.current.hidden;
+      scrollChromeRef.current = next;
+      if (changed) setChromeHidden(next.hidden);
+    },
+    [chromeLocked, setChromeHidden]
+  );
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 300);
@@ -237,6 +266,8 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
           keyExtractor={(f: FileItem) => f.id}
           renderItem={renderItem}
           keyboardShouldPersistTaps="handled"
+          onScroll={handleScroll}
+          scrollEventThrottle={16}
           onEndReached={() => void loadMore()}
           onEndReachedThreshold={0.5}
           ListHeaderComponent={<Text style={styles.count}>{total === 1 ? '1 file' : `${total} files`}</Text>}

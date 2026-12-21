@@ -7,6 +7,7 @@ import React from 'react';
 import { ActivityIndicator, Modal, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { makeStyles, useTheme } from '../../theme/ThemeProvider';
+import { useScrollChrome } from '../../lib/scroll-chrome';
 import { rn } from '../../lib/mail-utils';
 import { IconAlert, IconBack, IconCheck, IconPlus } from './icons';
 
@@ -21,7 +22,7 @@ const useStyles = makeStyles((c) => ({
     borderBottomColor: c.borderSubtle,
   },
   headerTitle: { flex: 1, color: c.text, fontSize: 18, fontWeight: '600', paddingHorizontal: 8 },
-  iconBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center', borderRadius: 20 },
+  iconBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 22 },
   headerText: { color: c.accent, fontSize: 16, fontWeight: '600', paddingHorizontal: 10 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 32 },
   stateTitle: { color: c.text, fontSize: 16, fontWeight: '600', marginTop: 12, textAlign: 'center' },
@@ -162,14 +163,21 @@ export function StateView(props: {
 
 export function Fab(props: { onPress: () => void; label: string; bottom?: number }): React.ReactElement {
   const styles = useStyles();
+  const { chromeAnim } = useScrollChrome();
+  const translateY = chromeAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0, 44],
+  });
   return (
-    <TouchableOpacity
-      style={[styles.fab, { bottom: props.bottom ?? 20 }]}
-      onPress={props.onPress}
-      accessibilityLabel={props.label}
-    >
-      <IconPlus size={26} color="#FFFFFF" />
-    </TouchableOpacity>
+    <rn.Animated.View style={{ position: 'absolute', right: 20, bottom: props.bottom ?? 20, transform: [{ translateY }] }}>
+      <TouchableOpacity
+        style={[styles.fab, { position: 'relative', right: 0, bottom: 0 }]}
+        onPress={props.onPress}
+        accessibilityLabel={props.label}
+      >
+        <IconPlus size={26} color="#FFFFFF" />
+      </TouchableOpacity>
+    </rn.Animated.View>
   );
 }
 

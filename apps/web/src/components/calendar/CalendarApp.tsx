@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import type { SuiteAppProps } from '@/lib/app-shell';
+import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 import {
   DEFAULT_CALENDAR_PREFS,
   createCalendar,
@@ -287,7 +288,7 @@ function ConfirmDialog({
   );
 }
 
-export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled }: SuiteAppProps) {
+export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled, onChromeHiddenChange }: SuiteAppProps) {
   const isMobile = useMediaQuery('(max-width: 767px)');
   const notify = useCallback(
     (message: string, kind?: 'info' | 'ok' | 'error') => {
@@ -313,7 +314,9 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
   const [evNonce, setEvNonce] = useState(0);
 
   const [query, setQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
   const [debouncedQuery, setDebouncedQuery] = useState('');
+  const scrollChromeRef = useRef(createScrollChromeState());
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [filterOpen, setFilterOpen] = useState(false);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
@@ -330,6 +333,32 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
   const [busy, setBusy] = useState(false);
 
   const effectiveView: ViewKey = isMobile ? mobileView : view;
+  const chromeLocked =
+    searchFocused || filterOpen || newMenuOpen || Boolean(peek || quick || editor || scopePrompt || shareFor || confirmDeleteCal);
+
+  useEffect(() => {
+    if (chromeLocked) {
+      scrollChromeRef.current = createScrollChromeState();
+      onChromeHiddenChange?.(false);
+    }
+  }, [chromeLocked, onChromeHiddenChange]);
+
+  useEffect(() => {
+    scrollChromeRef.current = createScrollChromeState();
+    onChromeHiddenChange?.(false);
+  }, [anchor, calState, isMobile, mobileView, onChromeHiddenChange]);
+
+  const handleContentScroll = useCallback(
+    (scrollTop: number, maxScrollTop?: number) => {
+      const prev = scrollChromeRef.current;
+      const next = stepScrollChrome(prev, scrollTop, { lockedVisible: chromeLocked, maxScrollTop });
+      scrollChromeRef.current = next;
+      if (next.hidden !== prev.hidden) {
+        onChromeHiddenChange?.(next.hidden);
+      }
+    },
+    [chromeLocked, onChromeHiddenChange],
+  );
 
   /* ---------------- prefs + clock ---------------- */
   useEffect(() => {
@@ -802,6 +831,7 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
           onPickDay={(d) => setAnchor(startOfDay(d))}
           onOpen={openPeek}
           onCreateDay={(d) => openNewEvent({ start: addMinutes(startOfDay(d), 9 * 60), end: addMinutes(startOfDay(d), 9 * 60 + 30) })}
+          onScrollTop={handleContentScroll}
         />
       );
     }
@@ -842,6 +872,7 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
           if (isMobile) setMobileView('day');
           else setView('day');
         }}
+        onScrollTop={handleContentScroll}
       />
     );
   };
@@ -911,6 +942,8 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
         aria-label="Search events"
         value={query}
         maxLength={200}
+        onFocus={() => setSearchFocused(true)}
+        onBlur={() => setSearchFocused(false)}
         onChange={(e) => setQuery(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Escape' && query) {

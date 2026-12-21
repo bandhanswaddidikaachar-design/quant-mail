@@ -49,6 +49,7 @@ interface TimeGridProps {
   onEdit: (occ: EventOccurrence) => void;
   onMove: (occ: EventOccurrence, start: Date, end: Date) => void;
   onPickDay: (day: Date) => void;
+  onScrollTop?: (scrollTop: number, maxScrollTop?: number) => void;
 }
 
 type DragState =
@@ -69,7 +70,7 @@ const snap = (m: number) => Math.round(m / SNAP_MIN) * SNAP_MIN;
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
 
 export function TimeGrid(props: TimeGridProps) {
-  const { days, occurrences, prefs, now, selectedId, onCreate, onCreateAllDay, onOpen, onEdit, onMove, onPickDay } = props;
+  const { days, occurrences, prefs, now, selectedId, onCreate, onCreateAllDay, onOpen, onEdit, onMove, onPickDay, onScrollTop } = props;
   const scrollRef = useRef<HTMLDivElement>(null);
   const colsRef = useRef<HTMLDivElement>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
@@ -281,7 +282,10 @@ export function TimeGrid(props: TimeGridProps) {
         <div className="qm-cal-tg-scrollpad" />
       </div>
 
-      <div className="qm-cal-tg-scroll" ref={scrollRef}>
+      <div className="qm-cal-tg-scroll" ref={scrollRef} onScroll={(event) => {
+        const el = event.currentTarget;
+        onScrollTop?.(el.scrollTop, el.scrollHeight - el.clientHeight);
+      }}>
         <div className="qm-cal-tg-body" style={{ height: 24 * HOUR_PX }}>
           <div className="qm-cal-tg-gutter hours">
             {Array.from({ length: 24 }, (_, h) => (

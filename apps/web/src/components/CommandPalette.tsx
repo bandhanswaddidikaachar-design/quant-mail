@@ -428,14 +428,13 @@ export default function CommandPalette({
         aria-modal="true"
         aria-label="Command palette"
         style={{
-          background: 'var(--card)',
           border: '1px solid var(--border)',
           color: 'var(--text)',
         }}
       >
         <div
           className="palette-input-wrap"
-          style={{ borderBottom: '1px solid var(--border)', background: 'var(--card-raised)' }}
+          style={{ borderBottom: '1px solid var(--border)' }}
         >
           <Search size={15} aria-hidden style={{ color: 'var(--muted)' }} />
           <input
@@ -463,7 +462,6 @@ export default function CommandPalette({
           id={listId}
           role="listbox"
           aria-label="Commands"
-          style={{ background: 'var(--card)' }}
         >
           {filteredCommands.length === 0 ? (
             <div className="palette-empty" role="status" style={{ color: 'var(--muted)' }}>
@@ -538,7 +536,6 @@ export default function CommandPalette({
           className="palette-foot"
           style={{
             borderTop: '1px solid var(--border)',
-            background: 'var(--card-raised)',
             color: 'var(--muted)',
             alignItems: 'center',
           }}

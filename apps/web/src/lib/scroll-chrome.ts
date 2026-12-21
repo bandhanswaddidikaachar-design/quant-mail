@@ -1,6 +1,7 @@
 export const SCROLL_HIDE_TOP_PX = 48;
 export const SCROLL_DELTA_HIDE_PX = 18;
 export const SCROLL_DELTA_SHOW_PX = 12;
+export const SCROLL_MIN_OVERFLOW_PX = 180;
 
 export interface ScrollChromeState {
   hidden: boolean;
@@ -13,6 +14,10 @@ export interface ScrollChromeOptions {
   topThreshold?: number;
   hideDelta?: number;
   showDelta?: number;
+  /** Current container max scroll offset (scrollHeight - clientHeight). Prevents retract-clamp bounce on short lists. */
+  maxScrollTop?: number;
+  /** Minimum overflow required before hiding chrome when not already hidden. */
+  minOverflowToHide?: number;
 }
 
 export function createScrollChromeState(): ScrollChromeState {
@@ -33,9 +38,19 @@ export function stepScrollChrome(
   const topThreshold = options?.topThreshold ?? SCROLL_HIDE_TOP_PX;
   const hideDelta = options?.hideDelta ?? SCROLL_DELTA_HIDE_PX;
   const showDelta = options?.showDelta ?? SCROLL_DELTA_SHOW_PX;
+  const minOverflow = options?.minOverflowToHide ?? SCROLL_MIN_OVERFLOW_PX;
   const scrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, rawScrollTop) : 0;
 
   if (options?.lockedVisible || scrollTop <= topThreshold) {
+    return { hidden: false, lastY: scrollTop, accum: 0 };
+  }
+
+  if (
+    !state.hidden &&
+    typeof options?.maxScrollTop === 'number' &&
+    Number.isFinite(options.maxScrollTop) &&
+    options.maxScrollTop < minOverflow
+  ) {
     return { hidden: false, lastY: scrollTop, accum: 0 };
   }
 

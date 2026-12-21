@@ -37,6 +37,7 @@ import {
 import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { sanitizeMailHtml } from '@/lib/html-sanitizer';
+import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 import { ThreadSummaryCard } from './AiAssistBar';
 import { QuantMailLogo } from './shell/icons';
 
@@ -83,6 +84,8 @@ interface ThreadViewProps {
   /** Who the inline reply goes to, already resolved (Sent threads reply to their recipients). */
   replyToLabel?: string;
   notify: (message: string, kind?: NotifyKind) => void;
+  /** Reports scroll-retracting mobile chrome state while reading a thread. */
+  onChromeHiddenChange?: (hidden: boolean) => void;
 }
 
 function formatStamp(iso: string): string {
@@ -299,6 +302,7 @@ export default function ThreadView({
   onForward,
   replyToLabel,
   notify,
+  onChromeHiddenChange,
 }: ThreadViewProps) {
   const [replyBody, setReplyBody] = useState('');
   const [draftBody, setDraftBody] = useState('');
@@ -308,8 +312,10 @@ export default function ThreadView({
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [replyFocused, setReplyFocused] = useState(false);
   const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<string>>(() => new Set());
   const replyRef = useRef<HTMLTextAreaElement | null>(null);
+  const scrollChromeRef = useRef(createScrollChromeState());
   const threadId = thread?.threadId ?? null;
   const lastSender = thread?.messages?.[thread.messages.length - 1]?.from?.address;
   const smartRepliesOff = isSystemSender(lastSender);
@@ -332,8 +338,34 @@ export default function ThreadView({
     setReplyBody('');
     setSuggestions([]);
     setSnoozeOpen(false);
+    setReplyFocused(false);
     setImagesAllowedFor(new Set());
-  }, [threadId]);
+    scrollChromeRef.current = createScrollChromeState();
+    onChromeHiddenChange?.(false);
+  }, [onChromeHiddenChange, threadId]);
+
+  useEffect(() => {
+    if (replyFocused || snoozeOpen) {
+      scrollChromeRef.current = createScrollChromeState();
+      onChromeHiddenChange?.(false);
+    }
+  }, [onChromeHiddenChange, replyFocused, snoozeOpen]);
+
+  const handleReaderScroll = useCallback(
+    (event: React.UIEvent<HTMLDivElement>) => {
+      const el = event.currentTarget;
+      const prev = scrollChromeRef.current;
+      const next = stepScrollChrome(prev, el.scrollTop, {
+        lockedVisible: replyFocused || snoozeOpen,
+        maxScrollTop: el.scrollHeight - el.clientHeight,
+      });
+      scrollChromeRef.current = next;
+      if (next.hidden !== prev.hidden) {
+        onChromeHiddenChange?.(next.hidden);
+      }
+    },
+    [onChromeHiddenChange, replyFocused, snoozeOpen],
+  );
 
   useEffect(() => {
     setDraftBody(draft?.body ?? '');
@@ -473,7 +505,7 @@ export default function ThreadView({
             </div>
           </div>
         </div>
-        <div className="reader-scroll">
+        <div className="reader-scroll" onScroll={handleReaderScroll}>
           <div className="skeleton" style={{ height: 64, borderRadius: 10, marginBottom: 16 }} />
           <div className="skeleton" style={{ height: 210, borderRadius: 12 }} />
         </div>
@@ -706,7 +738,7 @@ export default function ThreadView({
         </div>
       </div>
 
-      <div className="reader-scroll">
+      <div className="reader-scroll" onScroll={handleReaderScroll}>
         <div className={`audit ${safety}`}>
           <span className="audit-icon">
             {safety === 'safe' ? <ShieldCheck size={17} aria-hidden /> : <ShieldAlert size={17} aria-hidden />}
@@ -854,6 +886,8 @@ export default function ThreadView({
                 }}
                 placeholder="Draft reply. Ctrl+Enter sends."
                 aria-label="Draft body"
+                onFocus={() => setReplyFocused(true)}
+                onBlur={() => setReplyFocused(false)}
                 onKeyDown={(event) => {
                   if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                     event.preventDefault();
@@ -955,6 +989,8 @@ export default function ThreadView({
               onChange={(event) => setReplyBody(event.target.value)}
               placeholder="Reply in plain text. Ctrl+Enter sends."
               aria-label="Reply body"
+              onFocus={() => setReplyFocused(true)}
+              onBlur={() => setReplyFocused(false)}
               onKeyDown={(event) => {
                 if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
                   event.preventDefault();

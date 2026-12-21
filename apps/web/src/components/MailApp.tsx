@@ -337,7 +337,7 @@ export default function MailApp() {
 
   useEffect(() => {
     setChromeHidden(false);
-  }, [view, folderKey, readerOpen, navDrawerOpen, composeOpen, settingsOpen, paletteOpen]);
+  }, [view, folderKey, readerOpen, selectedId, navDrawerOpen, composeOpen, settingsOpen, paletteOpen, connectOpen, dialog]);
 
   // Browser Back / a #module link changes the app behind the modal; close Settings so it doesn't linger over it.
   useEffect(() => {
@@ -1837,6 +1837,7 @@ export default function MailApp() {
     onCompose: (prefill) => openCompose(prefill),
     onNotify: (message, kind) => notify(message, kind ?? 'info'),
     onNavigate: navigateModule,
+    onChromeHiddenChange: setChromeHidden,
     target: suiteTarget,
     onTargetHandled: clearSuiteTarget,
   };
@@ -1846,7 +1847,11 @@ export default function MailApp() {
     <div
       className={`qm-suite${view === 'mail' ? ' is-mail' : ''}`}
       data-module={view}
-      data-chrome-hidden={chromeHidden && view === 'mail' && !readerOpen && !navDrawerOpen ? 'true' : undefined}
+      data-chrome-hidden={
+        chromeHidden && !navDrawerOpen && !composeOpen && !settingsOpen && !paletteOpen && !connectOpen && !dialog
+          ? 'true'
+          : undefined
+      }
     >
       <TopBar
         module={view}
@@ -2292,6 +2297,7 @@ export default function MailApp() {
             onForward={openComposeForward}
             replyToLabel={replyToLabel}
             notify={notify}
+            onChromeHiddenChange={setChromeHidden}
           />
         </>
       ) : null}

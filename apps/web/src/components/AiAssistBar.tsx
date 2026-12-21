@@ -373,10 +373,11 @@ export function ThreadSummaryCard({ threadId, onAddToCalendar }: ThreadSummaryCa
   const otp = result?.detectedOtp ?? null;
 
   return (
-    <section style={styles.card} aria-label="Quanty thread summary">
+    <section className="qm-ai-card" style={styles.card} aria-label="Quanty thread summary">
       <div style={styles.row}>
         <button
           type="button"
+          className="qm-ai-primary"
           onClick={() => void runSummarize()}
           disabled={loading}
           aria-busy={loading}
@@ -389,6 +390,7 @@ export function ThreadSummaryCard({ threadId, onAddToCalendar }: ThreadSummaryCa
         {result && !loading ? (
           <button
             type="button"
+            className="qm-ai-ghost"
             onClick={() => void runSummarize()}
             aria-label="Refresh Quanty summary"
             style={styles.ghostButton}
@@ -401,6 +403,7 @@ export function ThreadSummaryCard({ threadId, onAddToCalendar }: ThreadSummaryCa
         {otp ? (
           <button
             type="button"
+            className="qm-ai-otp"
             onClick={() => void copyOtp(otp)}
             aria-label={`Copy one-time code ${otp}`}
             style={styles.otpPill}
@@ -503,6 +506,7 @@ export function ThreadSummaryCard({ threadId, onAddToCalendar }: ThreadSummaryCa
                       </div>
                       <button
                         type="button"
+                        className="qm-ai-ghost"
                         onClick={() => addToCalendar(event, index)}
                         aria-label={added ? `${event.title} added to calendar` : `Add ${event.title} to calendar`}
                         style={styles.ghostButton}
@@ -596,9 +600,9 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
   const quotaLimited = failure?.code === 'AI_QUOTA_EXCEEDED';
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxWidth: '100%' }}>
-      <div style={styles.toolbar} role="toolbar" aria-label="Quanty AI writing tools">
-        <span style={styles.toolbarLabel}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxWidth: '100%' }}>
+      <div className="qm-ai-toolbar" style={styles.toolbar} role="toolbar" aria-label="Quanty AI writing tools">
+        <span className="qm-ai-toolbar-label" style={styles.toolbarLabel}>
           <Sparkles size={14} aria-hidden="true" />
           Quanty
         </span>
@@ -610,6 +614,7 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
             <button
               key={mode}
               type="button"
+              className="qm-ai-tone"
               onClick={() => void run(mode, mode)}
               disabled={disabled}
               aria-label={`Rewrite draft: ${label}`}
@@ -624,6 +629,7 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
 
         <button
           type="button"
+          className="qm-ai-tone"
           onClick={() => setCustomOpen((open) => !open)}
           aria-expanded={customOpen}
           aria-label="Toggle custom Quanty instruction"
@@ -638,15 +644,16 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
           <span>Custom</span>
         </button>
 
-        <span role="status" aria-live="polite" style={{ ...styles.mutedSmall, marginLeft: 'auto', fontSize: 11.5 }}>
+        <span className="qm-ai-status qm-ai-status-desktop" role="status" aria-live="polite" style={{ ...styles.mutedSmall, marginLeft: 'auto', fontSize: 11.5 }}>
           {loading ? 'Quanty is writing…' : applied ? 'Applied' : !canRun ? 'Start typing to use Quanty' : ''}
         </span>
       </div>
 
       {customOpen ? (
-        <div style={styles.customRow}>
+        <div className="qm-ai-custom-row" style={styles.customRow}>
           <input
             type="text"
+            className="qm-ai-input"
             value={customPrompt}
             onChange={(event) => setCustomPrompt(event.target.value)}
             onKeyDown={(event) => {
@@ -661,15 +668,16 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
             placeholder="Ask Quanty how to rewrite…"
             aria-label="Custom instruction for Quanty"
             disabled={!canRun || loading}
-            style={{ ...styles.input, minHeight: 32 }}
+            style={styles.input}
             autoFocus
           />
           <button
             type="button"
+            className="qm-ai-ghost"
             onClick={() => void run('formal', 'custom', customPrompt)}
             disabled={!canRun || loading || customPrompt.trim().length === 0}
             aria-label="Run custom Quanty instruction"
-            style={disabledStyle(!canRun || loading || customPrompt.trim().length === 0, { ...styles.ghostButton, minHeight: 32 })}
+            style={disabledStyle(!canRun || loading || customPrompt.trim().length === 0, styles.ghostButton)}
           >
             {busyAction === 'custom' ? <Loader2 size={13} aria-hidden="true" /> : <Wand2 size={13} aria-hidden="true" />}
             <span>Run</span>
@@ -695,11 +703,11 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
               Quanty suggestion
             </strong>
             <div style={{ ...styles.row, marginLeft: 'auto' }}>
-              <button type="button" onClick={applyResult} disabled={loading} style={disabledStyle(loading, styles.primaryButton)}>
+              <button type="button" className="qm-ai-primary" onClick={applyResult} disabled={loading} style={disabledStyle(loading, styles.primaryButton)}>
                 <Check size={15} aria-hidden="true" />
                 <span>Apply</span>
               </button>
-              <button type="button" onClick={discardResult} disabled={loading} style={disabledStyle(loading, styles.ghostButton)}>
+              <button type="button" className="qm-ai-ghost" onClick={discardResult} disabled={loading} style={disabledStyle(loading, styles.ghostButton)}>
                 <X size={15} aria-hidden="true" />
                 <span>Discard</span>
               </button>

@@ -1105,9 +1105,11 @@ export default function MailList({
 
   const handleListScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
+      const el = event.currentTarget;
       const prev = scrollChromeRef.current;
-      const next = stepScrollChrome(prev, event.currentTarget.scrollTop, {
+      const next = stepScrollChrome(prev, el.scrollTop, {
         lockedVisible: selectionCount > 0 || searchFocused,
+        maxScrollTop: el.scrollHeight - el.clientHeight,
       });
       scrollChromeRef.current = next;
       if (next.hidden !== prev.hidden) {

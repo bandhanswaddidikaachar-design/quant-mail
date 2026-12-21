@@ -16,6 +16,7 @@ import {
   onPeopleChanged,
 } from '../lib/api-people';
 import { Avatar } from '../components/people/Avatar';
+import { createMobileScrollChromeState, stepMobileScrollChrome, useScrollChrome } from '../lib/scroll-chrome';
 import {
   Fab,
   HeaderBar,
@@ -45,7 +46,7 @@ const useStyles = makeStyles((c) => ({
     paddingHorizontal: 12,
     borderRadius: 10,
     backgroundColor: c.surface,
-    height: 40,
+    height: 44,
   },
   searchInput: { flex: 1, color: c.text, fontSize: 16, marginLeft: 8, paddingVertical: 0 },
   filterBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16, paddingBottom: 6 },
@@ -121,7 +122,35 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showFilter, setShowFilter] = useState(false);
+  const { setChromeHidden } = useScrollChrome();
+  const scrollChromeRef = useRef(createMobileScrollChromeState());
   const requestId = useRef(0);
+  const chromeLocked = showFilter || query.length > 0;
+
+  useEffect(() => {
+    if (chromeLocked) {
+      scrollChromeRef.current = createMobileScrollChromeState();
+      setChromeHidden(false);
+    }
+  }, [chromeLocked, setChromeHidden]);
+
+  useEffect(() => {
+    scrollChromeRef.current = createMobileScrollChromeState();
+    setChromeHidden(false);
+  }, [filter, setChromeHidden]);
+
+  useEffect(() => () => setChromeHidden(false), [setChromeHidden]);
+
+  const handleScroll = useCallback(
+    (event: any) => {
+      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
+      const next = stepMobileScrollChrome(scrollChromeRef.current, y, chromeLocked);
+      const changed = next.hidden !== scrollChromeRef.current.hidden;
+      scrollChromeRef.current = next;
+      if (changed) setChromeHidden(next.hidden);
+    },
+    [chromeLocked, setChromeHidden]
+  );
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 250);
@@ -324,6 +353,8 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
           keyExtractor={(row: Row) => row.key}
           renderItem={renderItem}
           keyboardShouldPersistTaps="handled"
+          onScroll={handleScroll}
+          scrollEventThrottle={16}
           refreshControl={
             <RefreshControl refreshing={refreshing} onRefresh={() => void load('refresh')} tintColor={colors.accent} />
           }

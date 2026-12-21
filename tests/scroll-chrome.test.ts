@@ -77,4 +77,14 @@ describe('scroll-chrome hysteresis', () => {
     s = stepScrollChrome(s, 42, { topThreshold: 36, hideDelta: 14, showDelta: 10 });
     expect(s.hidden).toBe(false);
   });
+
+  it('keeps chrome visible on short lists to prevent retract-clamp bounce', () => {
+    let s = stepScrollChrome(createScrollChromeState(), 60, { maxScrollTop: 141 });
+    expect(s.hidden).toBe(false);
+    s = stepScrollChrome(s, 110, { maxScrollTop: 141 });
+    expect(s.hidden).toBe(false);
+    s = stepScrollChrome(s, 60, { maxScrollTop: 400 });
+    s = stepScrollChrome(s, 100, { maxScrollTop: 400 });
+    expect(s.hidden).toBe(true);
+  });
 });

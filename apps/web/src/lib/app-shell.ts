@@ -105,4 +105,6 @@ export interface SuiteAppProps {
   onNotify?: (message: string, kind?: NotifyKind) => void;
   /** Switches the suite to another module (e.g. People -> Mail search for a contact). */
   onNavigate?: (module: SuiteModule, options?: { query?: string }) => void;
+  /** Reports scroll-retracting mobile chrome state to the suite shell. */
+  onChromeHiddenChange?: (hidden: boolean) => void;
 }

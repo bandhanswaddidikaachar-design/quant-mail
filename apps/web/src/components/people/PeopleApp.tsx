@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SuiteAppProps } from '@/lib/app-shell';
+import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 import {
   createContact,
   deleteContact,
@@ -65,8 +66,10 @@ function sectionKey(contact: Contact, sort: ContactSort): string {
 }
 
 export default function PeopleApp(props: SuiteAppProps) {
-  const { onCompose, onNavigate, onNotify } = props;
+  const { onCompose, onNavigate, onNotify, onChromeHiddenChange } = props;
   const [query, setQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const scrollChromeRef = useRef(createScrollChromeState());
   const [debounced, setDebounced] = useState('');
   const [filter, setFilter] = useState<Filter>({ kind: 'all' });
   const [sort, setSort] = useState<ContactSort>('first');
@@ -125,6 +128,35 @@ export default function PeopleApp(props: SuiteAppProps) {
   useEffect(() => clearPhotoCache, []);
 
   const filterKey = filter.kind === 'category' ? `c:${filter.name}` : filter.kind;
+  const chromeLocked = searchFocused || Boolean(editor || confirmDelete);
+
+  useEffect(() => {
+    if (chromeLocked) {
+      scrollChromeRef.current = createScrollChromeState();
+      onChromeHiddenChange?.(false);
+    }
+  }, [chromeLocked, onChromeHiddenChange]);
+
+  useEffect(() => {
+    scrollChromeRef.current = createScrollChromeState();
+    onChromeHiddenChange?.(false);
+  }, [filterKey, mobileDetail, onChromeHiddenChange, sort]);
+
+  const handlePeopleScroll = useCallback(
+    (event: React.UIEvent<HTMLDivElement>) => {
+      const el = event.currentTarget;
+      const prev = scrollChromeRef.current;
+      const next = stepScrollChrome(prev, el.scrollTop, {
+        lockedVisible: chromeLocked,
+        maxScrollTop: el.scrollHeight - el.clientHeight,
+      });
+      scrollChromeRef.current = next;
+      if (next.hidden !== prev.hidden) {
+        onChromeHiddenChange?.(next.hidden);
+      }
+    },
+    [chromeLocked, onChromeHiddenChange],
+  );
 
   // First page: reloads on search, filter, sort or an explicit refresh.
   useEffect(() => {
@@ -358,6 +390,8 @@ export default function PeopleApp(props: SuiteAppProps) {
               placeholder="Search contacts"
               aria-label="Search contacts"
               value={query}
+              onFocus={() => setSearchFocused(true)}
+              onBlur={() => setSearchFocused(false)}
               onChange={(event) => setQuery(event.target.value)}
             />
             {query ? (
@@ -419,7 +453,7 @@ export default function PeopleApp(props: SuiteAppProps) {
             ) : null}
           </div>
 
-          <div className="qp-scroll">
+          <div className="qp-scroll" onScroll={handlePeopleScroll}>
             {showSuggestions ? (
               <section className="qp-suggest" aria-label="Frequently contacted">
                 <h3>Frequently contacted</h3>
@@ -537,7 +571,7 @@ export default function PeopleApp(props: SuiteAppProps) {
           ) : null}
         </aside>
 
-        <div className="qp-detail-pane">
+        <div className="qp-detail-pane" onScroll={handlePeopleScroll}>
           {selected ? (
             <ContactDetail
               contact={selected}

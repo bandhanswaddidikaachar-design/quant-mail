@@ -190,6 +190,7 @@ interface AgendaProps {
   onPickDay: (d: Date) => void;
   onOpen: (occ: EventOccurrence, anchor: DOMRect) => void;
   onCreateDay: (d: Date) => void;
+  onScrollTop?: (scrollTop: number, maxScrollTop?: number) => void;
 }
 
 export function DayStrip({ anchor, weekStart, now, busy, onPick }: { anchor: Date; weekStart: number; now: Date; busy: Set<string>; onPick: (d: Date) => void }) {
@@ -215,7 +216,7 @@ export function DayStrip({ anchor, weekStart, now, busy, onPick }: { anchor: Dat
   );
 }
 
-export function AgendaList({ anchor, days, occurrences, weekStart, now, onPickDay, onOpen, onCreateDay }: AgendaProps) {
+export function AgendaList({ anchor, days, occurrences, weekStart, now, onPickDay, onOpen, onCreateDay, onScrollTop }: AgendaProps) {
   const groups = useMemo(
     () =>
       days.map((d) => ({
@@ -239,7 +240,10 @@ export function AgendaList({ anchor, days, occurrences, weekStart, now, onPickDa
   return (
     <div className="qm-cal-agenda">
       <DayStrip anchor={anchor} weekStart={weekStart} now={now} busy={busy} onPick={onPickDay} />
-      <div className="qm-cal-agenda-scroll">
+      <div className="qm-cal-agenda-scroll" onScroll={(event) => {
+        const el = event.currentTarget;
+        onScrollTop?.(el.scrollTop, el.scrollHeight - el.clientHeight);
+      }}>
         {visible.map(({ day, items }, index) => (
           <section key={dayKey(day)} className="qm-cal-agenda-day" aria-label={fmtDate(day, { weekday: 'long', month: 'long', day: 'numeric' })}>
             <header className={sameDay(day, now) ? 'today' : ''}>

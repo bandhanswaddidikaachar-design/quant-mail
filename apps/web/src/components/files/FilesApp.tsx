@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import type { SuiteAppProps } from '@/lib/app-shell';
+import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 import {
   FILES_PAGE_SIZE,
   blobToBase64,
@@ -96,8 +97,10 @@ function fromLabel(file: FileItem): string {
 }
 
 export default function FilesApp(props: SuiteAppProps) {
-  const { onCompose, onNavigate, onNotify } = props;
+  const { onCompose, onNavigate, onNotify, onChromeHiddenChange } = props;
   const [query, setQuery] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const scrollChromeRef = useRef(createScrollChromeState());
   const [debounced, setDebounced] = useState('');
   const [kind, setKind] = useState<FileKind | undefined>(undefined);
   const [direction, setDirection] = useState<FileDirection | undefined>(undefined);
@@ -200,6 +203,34 @@ export default function FilesApp(props: SuiteAppProps) {
   // Preview: fetch bytes with auth, show through a blob object URL, revoke on change.
   const selectedId = selected?.id;
   const selectedPreviewable = selected ? previewKind(selected) !== null && selected.hasContent : false;
+
+  useEffect(() => {
+    if (searchFocused) {
+      scrollChromeRef.current = createScrollChromeState();
+      onChromeHiddenChange?.(false);
+    }
+  }, [onChromeHiddenChange, searchFocused]);
+
+  useEffect(() => {
+    scrollChromeRef.current = createScrollChromeState();
+    onChromeHiddenChange?.(false);
+  }, [direction, kind, onChromeHiddenChange, order, selectedId, sort]);
+
+  const handleFilesScroll = useCallback(
+    (event: React.UIEvent<HTMLElement>) => {
+      const el = event.currentTarget;
+      const prev = scrollChromeRef.current;
+      const next = stepScrollChrome(prev, el.scrollTop, {
+        lockedVisible: searchFocused,
+        maxScrollTop: el.scrollHeight - el.clientHeight,
+      });
+      scrollChromeRef.current = next;
+      if (next.hidden !== prev.hidden) {
+        onChromeHiddenChange?.(next.hidden);
+      }
+    },
+    [onChromeHiddenChange, searchFocused],
+  );
   useEffect(() => {
     if (!selected || !selectedId) {
       setPreview(null);
@@ -293,6 +324,8 @@ export default function FilesApp(props: SuiteAppProps) {
             placeholder="Search files"
             aria-label="Search files"
             value={query}
+            onFocus={() => setSearchFocused(true)}
+            onBlur={() => setSearchFocused(false)}
             onChange={(event) => setQuery(event.target.value)}
           />
           {query ? (
@@ -358,7 +391,7 @@ export default function FilesApp(props: SuiteAppProps) {
       </div>
 
       <div className="qf-body">
-        <div className="qf-list">
+        <div className="qf-list" onScroll={handleFilesScroll}>
           {loading ? (
             <ul className="qf-skeleton" aria-busy="true" aria-label="Loading files">
               {Array.from({ length: 8 }, (_, index) => (
@@ -441,7 +474,7 @@ export default function FilesApp(props: SuiteAppProps) {
         </div>
 
         {selected ? (
-          <aside className="qf-preview" aria-label="File preview">
+          <aside className="qf-preview" aria-label="File preview" onScroll={handleFilesScroll}>
             <div className="qf-preview-nav">
               <button type="button" className="qf-icon-btn qf-back" onClick={() => setSelected(null)} aria-label="Back to files">
                 <ArrowLeft size={18} />

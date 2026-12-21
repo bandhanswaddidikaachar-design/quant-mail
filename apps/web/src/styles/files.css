@@ -39,8 +39,10 @@
   background: var(--card);
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 .qf-btn:hover:not(:disabled) { background: var(--hover); }
+.qf-btn:active:not(:disabled) { transform: scale(0.95); }
 .qf-btn:disabled { opacity: 0.5; cursor: default; }
 .qf-btn.qf-primary { background: var(--brand); border-color: var(--brand); color: var(--brand-text); }
 .qf-btn.qf-primary:hover:not(:disabled) { background: var(--brand-hover); border-color: var(--brand-hover); }
@@ -57,8 +59,10 @@
   color: var(--muted);
   cursor: pointer;
   flex: none;
+  transition: background-color 140ms ease, color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 .qf-icon-btn:hover { background: var(--hover); color: var(--text); }
+.qf-icon-btn:active:not(:disabled) { transform: scale(0.92); }
 
 /* Toolbar ---------------------------------------------------------------- */
 .qf-toolbar {
@@ -68,6 +72,9 @@
   flex-wrap: wrap;
   min-height: 48px;
   padding: 8px 16px;
+  background: color-mix(in srgb, var(--obsidian) 90%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
   border-bottom: 1px solid var(--border);
   flex: none;
 }
@@ -107,9 +114,11 @@
   border-right: 1px solid var(--border);
   background: var(--card);
   cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 .qf-seg button:last-child { border-right: 0; }
 .qf-seg button:hover { background: var(--hover); }
+.qf-seg button:active { transform: scale(0.95); }
 .qf-seg button.qf-on { background: var(--brand-soft); color: var(--brand); font-weight: 600; }
 .qf-sort { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; color: var(--muted); }
 .qf-sort label { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
@@ -145,14 +154,16 @@
   white-space: nowrap;
   flex: none;
   font-size: 13px;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 .qf-chip:hover { background: var(--hover); }
+.qf-chip:active { transform: scale(0.95); }
 .qf-chip.qf-on { background: var(--brand-soft); border-color: var(--brand); color: var(--brand); }
 .qf-count { margin-left: auto; padding-left: 12px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 
 /* Body -------------------------------------------------------------------- */
 .qf-body { flex: 1; min-height: 0; display: flex; }
-.qf-list { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; }
+.qf-list { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
 
 .qf-table { display: flex; flex-direction: column; }
 .qf-row {
@@ -171,7 +182,9 @@
   top: 0;
   z-index: 1;
   min-height: 32px;
-  background: var(--obsidian);
+  background: color-mix(in srgb, var(--obsidian) 90%, transparent);
+  -webkit-backdrop-filter: blur(10px) saturate(130%);
+  backdrop-filter: blur(10px) saturate(130%);
   border-bottom: 1px solid var(--border);
   color: var(--muted);
   font-size: 12px;
@@ -183,8 +196,10 @@
   border-bottom: 1px solid var(--border-soft);
   background: transparent;
   cursor: pointer;
+  transition: background-color 140ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 .qf-item:hover { background: var(--hover); }
+.qf-item:active { transform: scale(0.99); }
 .qf-item.qf-selected { background: var(--selected); }
 .qf-item.qf-selected::before {
   content: '';
@@ -248,6 +263,14 @@
 @keyframes qf-pulse { 50% { opacity: 0.5; } }
 @media (prefers-reduced-motion: reduce) {
   .qf-skeleton li > span { animation: none; }
+  .qf-btn,
+  .qf-icon-btn,
+  .qf-seg button,
+  .qf-chip,
+  .qf-item {
+    transition: none;
+    transform: none !important;
+  }
 }
 
 /* Preview pane ---------------------------------------------------------------- */
@@ -256,12 +279,14 @@
   flex: none;
   min-height: 0;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
   display: flex;
   flex-direction: column;
   gap: 12px;
   padding: 12px 16px 20px;
   border-left: 1px solid var(--border);
-  background: var(--pane);
+  background: color-mix(in srgb, var(--pane) 94%, transparent);
 }
 .qf-preview-nav { display: flex; justify-content: flex-end; }
 .qf-back { display: none; }
@@ -304,11 +329,18 @@
 /* Responsive: list -> preview navigation below 768px ---------------------------- */
 @media (max-width: 767px) {
   .qf-toolbar { padding: 8px 12px; gap: 8px; }
-  .qf-search { max-width: none; flex-basis: 100%; }
+  .qf-search { height: 44px; max-width: none; flex-basis: 100%; }
+  .qf-search input { font-size: 16px; min-height: 42px; }
+  .qf-seg button { min-height: 44px; height: 44px; padding: 0 10px; font-size: 13px; }
   .qf-sort { margin-left: 0; }
+  .qf-sort select { height: 44px; font-size: 16px; padding: 0 8px; }
+  .qf-icon-btn, .qf-back { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .qf-chips { padding: 8px 12px; }
+  .qf-chip { min-height: 44px; height: 44px; padding: 0 14px; border-radius: 999px; }
+  .qf-btn { min-height: 44px; height: auto; padding: 0 14px; }
   .qf-head { display: none; }
   .qf-row { display: flex; padding: 8px 12px; }
+  .qf-item { min-height: 56px; }
   .qf-row > .qf-c-from,
   .qf-row > .qf-c-subject,
   .qf-row > .qf-c-date,
@@ -321,7 +353,18 @@
   .qf-preview { width: 100%; border-left: 0; }
   .qf-back { display: inline-grid; }
   .qf-close { display: none; }
-  .qf-preview-nav { justify-content: flex-start; }
+  .qf-preview-nav {
+    justify-content: flex-start;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin: -12px -16px 0;
+    padding: 6px 12px;
+    background: color-mix(in srgb, var(--pane) 90%, transparent);
+    -webkit-backdrop-filter: blur(12px) saturate(135%);
+    backdrop-filter: blur(12px) saturate(135%);
+    border-bottom: 1px solid var(--border-soft);
+  }
   .qf-preview-pdf { height: 60vh; }
   .qf-preview-text { max-height: 60vh; }
 }
