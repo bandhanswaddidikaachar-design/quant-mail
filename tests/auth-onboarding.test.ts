@@ -72,12 +72,13 @@ describe('QuantMail Auth & Onboarding REST API', () => {
     expect(completeRes.status).toBe(200);
     const completeBody = (await completeRes.json()) as {
       token: string;
-      user: { id: string; email: string; handle: string; displayName: string };
+      user: { id: string; email: string; handle: string; displayName: string; name: string };
       account: { accountId: string; email: string };
     };
     expect(completeBody.token).toBeDefined();
     expect(completeBody.user.handle).toBe('alex');
     expect(completeBody.user.displayName).toBe('Alex Founder');
+    expect(completeBody.user.name).toBe('Alex Founder');
     expect(completeBody.account.email).toBe('alex@quantmail.in');
 
     // 5. Verify handle is now taken
@@ -112,16 +113,23 @@ describe('QuantMail Auth & Onboarding REST API', () => {
       }),
     });
     expect(loginRes.status).toBe(200);
-    const loginBody = (await loginRes.json()) as { token: string; user: { handle: string } };
+    const loginBody = (await loginRes.json()) as {
+      token: string;
+      user: { handle: string; displayName: string; name: string };
+    };
     expect(loginBody.token).toBeDefined();
     expect(loginBody.user.handle).toBe('alex');
+    expect(loginBody.user.displayName).toBe('Alex Founder');
+    expect(loginBody.user.name).toBe('Alex Founder');
 
     // 8. Test /v1/auth/me
     const meRes = await fetch(`${url}/v1/auth/me`, {
       headers: { authorization: `Bearer ${loginBody.token}` },
     });
     expect(meRes.status).toBe(200);
-    const meBody = (await meRes.json()) as { user: { handle: string } };
+    const meBody = (await meRes.json()) as { user: { handle: string; displayName: string; name: string } };
     expect(meBody.user.handle).toBe('alex');
+    expect(meBody.user.displayName).toBe('Alex Founder');
+    expect(meBody.user.name).toBe('Alex Founder');
   });
 });

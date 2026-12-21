@@ -759,7 +759,12 @@ export default function MailApp() {
       setOwnerId(newOwner);
       setUserHandle(nextHandle);
       setUserEmail(nextEmail);
-      setUserName(session.user.name);
+      setUserName(
+        (session.user as AuthSession['user'] & { displayName?: string }).displayName?.trim() ||
+          session.user.name?.trim() ||
+          session.user.handle ||
+          '',
+      );
       if (session.account) {
         setActiveAccount(session.account.accountId);
         setActiveAccountId(session.account.accountId);
@@ -1691,7 +1696,9 @@ export default function MailApp() {
     [accounts, activeAccountId],
   );
 
-  const avatarLabel = avatarInitials((activeAccount?.displayName || owner).split('@')[0] || '?');
+  const avatarLabel = avatarInitials(
+    (activeAccount?.displayName || userName || userEmail.split('@')[0] || owner).split('@')[0] || '?',
+  );
 
   // Favorite labels live under Favorites, so they are excluded from the Labels tree.
   const regularLabels = useMemo(() => labels.filter((entry) => !entry.favorite), [labels]);
@@ -2409,6 +2416,7 @@ export default function MailApp() {
             replyToLabel={replyToLabel}
             notify={notify}
             onChromeHiddenChange={setChromeHidden}
+            onAskQuanty={() => setQuantyOpen(true)}
           />
         </>
       ) : null}

@@ -81,6 +81,7 @@ import {
 } from '../lib/mail-utils';
 import type { SnoozePreset } from '../lib/mail-utils';
 import { FolderDrawer } from '../components/FolderDrawer';
+import { QuantyChatModal } from '../components/QuantyChatModal';
 import { ListFilterIcon } from '../components/mail-icons';
 import {
   DEFAULT_SWIPE_PREFS,
@@ -224,6 +225,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [filterOpen, setFilterOpen] = useState(false);
+  const [quantyOpen, setQuantyOpen] = useState(false);
   const [threads, setThreads] = useState<Thread[]>([]);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -277,7 +279,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const isDrafts = folder === 'DRAFTS';
   const filtersApply = folder === 'INBOX' && activeViewId === null && activeLabelId === null;
   const isSelectionMode = selectedIds.size > 0;
-  const chromeLocked = isSelectionMode || searchFocused || query.length > 0 || drawerOpen || filterOpen;
+  const chromeLocked = isSelectionMode || searchFocused || query.length > 0 || drawerOpen || filterOpen || quantyOpen;
 
   useEffect(() => {
     if (chromeLocked) {
@@ -1242,7 +1244,6 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     }
 
     const showFocusToggle = filtersApply && viewFilter === 'ALL';
-    const focusTab: Focus = focus === 'OTHER' ? 'OTHER' : 'FOCUSED';
     return (
       <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
         <View style={styles.headerTopRow}>
@@ -1287,6 +1288,15 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
           <TouchableOpacity
             style={styles.headerButton}
+            onPress={() => setQuantyOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Ask Quanty"
+          >
+            <Sparkles size={18} color={colors.headerText} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={styles.headerButton}
             onPress={() => void sync()}
             disabled={!activeAccountId || syncing}
             accessibilityRole="button"
@@ -1303,19 +1313,19 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         <View style={styles.headerBottomRow}>
           {showFocusToggle ? (
             <View style={styles.focusToggle} accessibilityRole="tablist">
-              {(['FOCUSED', 'OTHER'] as Focus[]).map((tab) => {
-                const active = focus !== 'ALL' && focusTab === tab;
+              {FOCUS_OPTIONS.map((option) => {
+                const active = focus === option.id;
                 return (
                   <TouchableOpacity
-                    key={tab}
-                    onPress={() => setFocus(active ? 'ALL' : tab)}
+                    key={option.id}
+                    onPress={() => setFocus(option.id)}
                     style={[styles.focusTab, active && styles.focusTabActive]}
                     accessibilityRole="tab"
                     accessibilityState={{ selected: active }}
-                    accessibilityLabel={tab === 'FOCUSED' ? 'Focused' : 'Other'}
+                    accessibilityLabel={option.label}
                   >
                     <Text style={[styles.focusTabText, active && styles.focusTabTextActive]}>
-                      {tab === 'FOCUSED' ? 'Focused' : 'Other'}
+                      {option.label}
                     </Text>
                   </TouchableOpacity>
                 );
@@ -1999,6 +2009,24 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           </View>
         </View>
       </Modal>
+
+      <QuantyChatModal
+        visible={quantyOpen}
+        onClose={() => setQuantyOpen(false)}
+        onOpenThread={(tid) => {
+          setQuantyOpen(false);
+          const found = threads.find((t) => t.threadId === tid);
+          navigation.navigate('ThreadDetail', { threadId: tid, subject: found?.subject ?? '' });
+        }}
+        onOpenCompose={(params) => {
+          setQuantyOpen(false);
+          navigation.navigate('Compose', params);
+        }}
+        onApplySearch={(q) => {
+          setQuantyOpen(false);
+          setQuery(q);
+        }}
+      />
     </View>
   );
 }

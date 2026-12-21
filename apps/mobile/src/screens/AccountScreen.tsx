@@ -201,6 +201,94 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
     return null;
   };
 
+  const primaryAccount = accounts.find((a) => a.provider === 'QUANT_MOX') ?? null;
+  const connectedAccounts = accounts.filter((a) => a.accountId !== primaryAccount?.accountId);
+
+  const renderAccountRow = (account: Account, index: number, total: number, isPrimary: boolean) => {
+    const isActive = account.accountId === activeId;
+    const busy = busyId === account.accountId;
+    const status = statusText(account);
+    const rowNotice = notice?.accountId === account.accountId ? notice : null;
+    return (
+      <View key={account.accountId} style={[styles.row, index === total - 1 ? null : styles.rowDivider]}>
+        <TouchableOpacity
+          style={styles.rowMain}
+          onPress={() => makeActive(account)}
+          disabled={busyId !== null}
+          accessibilityRole="button"
+          accessibilityLabel={`${account.email}${isActive ? ', active' : ''}`}
+          accessibilityHint={isActive ? undefined : 'Makes this the active mailbox'}
+        >
+          <View style={[styles.avatar, { backgroundColor: avatarColor(account.email) }]}>
+            <Text style={styles.avatarText}>{initialsFor(account.displayName || account.email)}</Text>
+          </View>
+          <View style={styles.rowText}>
+            <View style={styles.emailRow}>
+              <Text style={styles.email} numberOfLines={1}>
+                {account.email}
+              </Text>
+              {isPrimary ? (
+                <View style={styles.primaryBadge}>
+                  <Text style={styles.primaryBadgeText}>PRIMARY</Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={styles.metaLine}>
+              <Text style={styles.meta}>{PROVIDER_NAMES[toUiProvider(account.provider)]}</Text>
+              {status ? (
+                <View style={styles.statusPill}>
+                  {account.status === 'ERROR' ? <AlertTriangle size={11} color={colors.warning} /> : null}
+                  <Text style={styles.statusText}>{status}</Text>
+                </View>
+              ) : null}
+            </View>
+          </View>
+          {busy ? (
+            <ActivityIndicator size="small" color={colors.muted} />
+          ) : isActive ? (
+            <Check size={18} color={colors.accent} />
+          ) : null}
+        </TouchableOpacity>
+
+        <View style={styles.actions}>
+          <TouchableOpacity
+            style={styles.actionButton}
+            onPress={() => runSync(account)}
+            disabled={busyId !== null}
+            accessibilityRole="button"
+            accessibilityLabel={`Sync ${account.email}`}
+          >
+            <RefreshCw size={14} color={colors.textSecondary} />
+            <Text style={styles.actionText}>Sync</Text>
+          </TouchableOpacity>
+          {!isPrimary ? (
+            <TouchableOpacity
+              style={styles.actionButton}
+              onPress={() => {
+                setDisconnectError(null);
+                setDisconnectTarget(account);
+              }}
+              disabled={busyId !== null}
+              accessibilityRole="button"
+              accessibilityLabel={`Disconnect ${account.email}`}
+            >
+              <Trash2 size={14} color={colors.danger} />
+              <Text style={[styles.actionText, { color: colors.danger }]}>Disconnect</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+
+        {rowNotice ? (
+          rowNotice.kind === 'error' ? (
+            <InlineState error={rowNotice.message} />
+          ) : (
+            <Text style={styles.noticeOk}>{rowNotice.message}</Text>
+          )
+        ) : null}
+      </View>
+    );
+  };
+
   return (
     <View style={[styles.container, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
       <SheetHeader
@@ -224,86 +312,22 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
         ) : accounts.length === 0 ? (
           <InlineState empty="No mailboxes connected. Add Gmail, Outlook or any IMAP address." />
         ) : (
-          <SettingsSection title="Connected addresses" footer="Tap an address to make it your active mailbox.">
-            {accounts.map((account, index) => {
-              const isActive = account.accountId === activeId;
-              const busy = busyId === account.accountId;
-              const status = statusText(account);
-              const rowNotice = notice?.accountId === account.accountId ? notice : null;
-              return (
-                <View
-                  key={account.accountId}
-                  style={[styles.row, index === accounts.length - 1 ? null : styles.rowDivider]}
-                >
-                  <TouchableOpacity
-                    style={styles.rowMain}
-                    onPress={() => makeActive(account)}
-                    disabled={busyId !== null}
-                    accessibilityRole="button"
-                    accessibilityLabel={`${account.email}${isActive ? ', active' : ''}`}
-                    accessibilityHint={isActive ? undefined : 'Makes this the active mailbox'}
-                  >
-                    <View style={[styles.avatar, { backgroundColor: avatarColor(account.email) }]}>
-                      <Text style={styles.avatarText}>{initialsFor(account.displayName || account.email)}</Text>
-                    </View>
-                    <View style={styles.rowText}>
-                      <Text style={styles.email} numberOfLines={1}>
-                        {account.email}
-                      </Text>
-                      <View style={styles.metaLine}>
-                        <Text style={styles.meta}>{PROVIDER_NAMES[toUiProvider(account.provider)]}</Text>
-                        {status ? (
-                          <View style={styles.statusPill}>
-                            {account.status === 'ERROR' ? <AlertTriangle size={11} color={colors.warning} /> : null}
-                            <Text style={styles.statusText}>{status}</Text>
-                          </View>
-                        ) : null}
-                      </View>
-                    </View>
-                    {busy ? (
-                      <ActivityIndicator size="small" color={colors.muted} />
-                    ) : isActive ? (
-                      <Check size={18} color={colors.accent} />
-                    ) : null}
-                  </TouchableOpacity>
-
-                  <View style={styles.actions}>
-                    <TouchableOpacity
-                      style={styles.actionButton}
-                      onPress={() => runSync(account)}
-                      disabled={busyId !== null}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Sync ${account.email}`}
-                    >
-                      <RefreshCw size={14} color={colors.textSecondary} />
-                      <Text style={styles.actionText}>Sync</Text>
-                    </TouchableOpacity>
-                    <TouchableOpacity
-                      style={styles.actionButton}
-                      onPress={() => {
-                        setDisconnectError(null);
-                        setDisconnectTarget(account);
-                      }}
-                      disabled={busyId !== null}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Disconnect ${account.email}`}
-                    >
-                      <Trash2 size={14} color={colors.danger} />
-                      <Text style={[styles.actionText, { color: colors.danger }]}>Disconnect</Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  {rowNotice ? (
-                    rowNotice.kind === 'error' ? (
-                      <InlineState error={rowNotice.message} />
-                    ) : (
-                      <Text style={styles.noticeOk}>{rowNotice.message}</Text>
-                    )
-                  ) : null}
-                </View>
-              );
-            })}
-          </SettingsSection>
+          <>
+            {primaryAccount ? (
+              <SettingsSection title="Primary account">
+                {renderAccountRow(primaryAccount, 0, 1, true)}
+              </SettingsSection>
+            ) : null}
+            <SettingsSection title="Connected accounts" footer="Tap an address to make it your active mailbox.">
+              {connectedAccounts.length === 0 ? (
+                <Text style={styles.emptyConnected}>No external accounts connected yet.</Text>
+              ) : (
+                connectedAccounts.map((account, index) =>
+                  renderAccountRow(account, index, connectedAccounts.length, false),
+                )
+              )}
+            </SettingsSection>
+          </>
         )}
 
         <TouchableOpacity style={styles.addButton} onPress={() => setConnectOpen(true)} accessibilityRole="button">
@@ -368,10 +392,33 @@ const useStyles = makeStyles((c) => ({
     flex: 1,
     minWidth: 0,
   },
+  emailRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
   email: {
+    flexShrink: 1,
     color: c.text,
     fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.medium,
+  },
+  primaryBadge: {
+    paddingHorizontal: spacing.xs,
+    paddingVertical: 1,
+    borderRadius: radii.full,
+    backgroundColor: c.accentSubtle,
+  },
+  primaryBadgeText: {
+    color: c.accent,
+    fontSize: typography.fontSizes.tiny,
+    fontWeight: typography.fontWeights.bold,
+    letterSpacing: typography.letterSpacing.wide,
+  },
+  emptyConnected: {
+    color: c.muted,
+    fontSize: typography.fontSizes.sm,
+    padding: spacing.base,
   },
   metaLine: {
     flexDirection: 'row',

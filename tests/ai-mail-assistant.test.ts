@@ -135,7 +135,7 @@ afterEach(() => {
 /* -------------------------------------------------------------------------- */
 
 describe('createAiMailAssistant', () => {
-  it('summarizes a thread with quant-crust, sending both Bifrost auth headers', async () => {
+  it('summarizes a thread with quant-mantle, sending both Bifrost auth headers', async () => {
     handler = (_req, res) => {
       sendChat(
         res,
@@ -181,7 +181,7 @@ describe('createAiMailAssistant', () => {
     expect(request.url).toBe('/v1/chat/completions');
     expect(request.headers['authorization']).toBe('Bearer test-virtual-key');
     expect(request.headers['x-bf-vk']).toBe('test-virtual-key');
-    expect(request.body['model']).toBe('quant-crust');
+    expect(request.body['model']).toBe('quant-mantle');
     expect(typeof request.body['temperature']).toBe('number');
     expect(typeof request.body['max_tokens']).toBe('number');
     expect(Array.isArray(request.body['messages'])).toBe(true);
@@ -252,7 +252,7 @@ describe('createAiMailAssistant', () => {
 
     expect(captured).toHaveLength(1);
     const request = captured[0]!;
-    expect(request.body['model']).toBe('quant-crust');
+    expect(request.body['model']).toBe('quant-mantle');
     const systemPrompt = firstMessageContent(request, 0);
     expect(systemPrompt).toContain('2026-12-19T10:00:00.000Z');
     expect(systemPrompt).toContain('Saturday');

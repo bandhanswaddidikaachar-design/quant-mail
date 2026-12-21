@@ -155,8 +155,8 @@ export interface CreateAiMailAssistantOptions {
 
 const DEFAULT_AI_BASE_URL = 'https://ai.quantrinity.in/v1';
 const AI_TIMEOUT_MS = 20_000;
-const SUMMARIZE_MODEL = 'quant-crust';
-const SMART_SEARCH_MODEL = 'quant-crust';
+const SUMMARIZE_MODEL = 'quant-mantle';
+const SMART_SEARCH_MODEL = 'quant-mantle';
 const DRAFT_MODEL = 'quant-mantle';
 
 const MISSING_KEY_MESSAGE = 'Quanty AI is not configured on this server.';
@@ -956,7 +956,7 @@ export function createAiMailAssistant(options: CreateAiMailAssistantOptions = {}
   const summarizeThread = async (input: ThreadSummarizeInput): Promise<ThreadSummaryResult> => {
     const detectedOtp = extractOtpFromThread(input);
     const nowIso = getNow().toISOString();
-    const outcome = await callChat(SUMMARIZE_MODEL, buildSummaryMessages(input, nowIso), 0.2, 700);
+    const outcome = await callChat(SUMMARIZE_MODEL, buildSummaryMessages(input, nowIso), 0.2, 1200);
     if (!outcome.ok) return { ...outcome.failure, detectedOtp };
     const parsed = extractFirstJsonObject(outcome.content);
     const validated = validateSummaryPayload(parsed);
@@ -971,7 +971,7 @@ export function createAiMailAssistant(options: CreateAiMailAssistantOptions = {}
   };
 
   const assistDraft = async (input: DraftAssistInput): Promise<DraftAssistResult> => {
-    const outcome = await callChat(DRAFT_MODEL, buildDraftMessages(input), 0.4, 900);
+    const outcome = await callChat(DRAFT_MODEL, buildDraftMessages(input), 0.4, 1400);
     if (!outcome.ok) return outcome.failure;
     const parsed = extractFirstJsonObject(outcome.content);
     if (!isRecord(parsed)) return unavailableFailure();
@@ -996,7 +996,7 @@ export function createAiMailAssistant(options: CreateAiMailAssistantOptions = {}
       SMART_SEARCH_MODEL,
       buildSmartSearchMessages(naturalQuery, nowDate),
       0,
-      300,
+      500,
     );
     if (!outcome.ok) return outcome.failure;
     const parsed = extractFirstJsonObject(outcome.content);

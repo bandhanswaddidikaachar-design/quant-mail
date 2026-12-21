@@ -355,6 +355,7 @@ export interface AuthUser {
   email: string;
   handle: string;
   name: string;
+  displayName?: string;
   avatarUrl?: string;
   createdAt?: string;
 }
@@ -893,18 +894,25 @@ export async function checkHandle(handle: string): Promise<HandleCheckResult> {
   );
 }
 
+function normalizeAuthUser(user: AuthUser): AuthUser {
+  const displayName = user.displayName?.trim() || user.name?.trim() || user.handle || user.email.split('@')[0] || '';
+  const name = user.name?.trim() || user.displayName?.trim() || user.handle || user.email.split('@')[0] || '';
+  return { ...user, displayName: displayName || undefined, name };
+}
+
 function storeSession(session: AuthSession): AuthSession {
-  if (session.token) {
-    setSessionToken(session.token);
+  const normalized = session.user ? { ...session, user: normalizeAuthUser(session.user) } : session;
+  if (normalized.token) {
+    setSessionToken(normalized.token);
   }
-  if (session.user) {
-    setStoredUser(session.user);
-    setOwnerId(session.user.id || session.user.handle);
+  if (normalized.user) {
+    setStoredUser(normalized.user);
+    setOwnerId(normalized.user.id || normalized.user.handle);
   }
-  if (session.account) {
-    setActiveAccountId(session.account.accountId);
+  if (normalized.account) {
+    setActiveAccountId(normalized.account.accountId);
   }
-  return session;
+  return normalized;
 }
 
 export async function completeSignup(payload: SignupCompletePayload): Promise<AuthSession> {
@@ -937,10 +945,11 @@ export async function getMe(): Promise<{ user: AuthUser | null; token?: string }
   }
   try {
     const res = await request<{ user: AuthUser }>('/v1/auth/me');
-    if (res.user) {
-      setStoredUser(res.user);
+    const user = res.user ? normalizeAuthUser(res.user) : null;
+    if (user) {
+      setStoredUser(user);
     }
-    return { user: res.user, token };
+    return { user, token };
   } catch (cause) {
     if (cause instanceof ApiError && cause.status === 401) {
       clearSession();

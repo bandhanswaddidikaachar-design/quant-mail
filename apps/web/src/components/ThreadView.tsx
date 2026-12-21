@@ -12,6 +12,7 @@ import {
   Forward,
   Mail,
   MailOpen,
+  MoreHorizontal,
   Paperclip,
   Pin,
   Printer,
@@ -86,6 +87,8 @@ interface ThreadViewProps {
   notify: (message: string, kind?: NotifyKind) => void;
   /** Reports scroll-retracting mobile chrome state while reading a thread. */
   onChromeHiddenChange?: (hidden: boolean) => void;
+  /** Opens the conversational Quanty AI drawer from the reader or summary card. */
+  onAskQuanty?: () => void;
 }
 
 function formatStamp(iso: string): string {
@@ -303,6 +306,7 @@ export default function ThreadView({
   replyToLabel,
   notify,
   onChromeHiddenChange,
+  onAskQuanty,
 }: ThreadViewProps) {
   const [replyBody, setReplyBody] = useState('');
   const [draftBody, setDraftBody] = useState('');
@@ -312,6 +316,8 @@ export default function ThreadView({
   const [suggestionsLoading, setSuggestionsLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [auditExpanded, setAuditExpanded] = useState(false);
   const [replyFocused, setReplyFocused] = useState(false);
   const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<string>>(() => new Set());
   const replyRef = useRef<HTMLTextAreaElement | null>(null);
@@ -338,6 +344,8 @@ export default function ThreadView({
     setReplyBody('');
     setSuggestions([]);
     setSnoozeOpen(false);
+    setMoreOpen(false);
+    setAuditExpanded(false);
     setReplyFocused(false);
     setImagesAllowedFor(new Set());
     scrollChromeRef.current = createScrollChromeState();
@@ -345,18 +353,30 @@ export default function ThreadView({
   }, [onChromeHiddenChange, threadId]);
 
   useEffect(() => {
-    if (replyFocused || snoozeOpen) {
+    if (replyFocused || snoozeOpen || moreOpen) {
       scrollChromeRef.current = createScrollChromeState();
       onChromeHiddenChange?.(false);
     }
-  }, [onChromeHiddenChange, replyFocused, snoozeOpen]);
+  }, [moreOpen, onChromeHiddenChange, replyFocused, snoozeOpen]);
+
+  useEffect(() => {
+    if (!moreOpen) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setMoreOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [moreOpen]);
 
   const handleReaderScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
       const el = event.currentTarget;
       const prev = scrollChromeRef.current;
       const next = stepScrollChrome(prev, el.scrollTop, {
-        lockedVisible: replyFocused || snoozeOpen,
+        lockedVisible: replyFocused || snoozeOpen || moreOpen,
         maxScrollTop: el.scrollHeight - el.clientHeight,
       });
       scrollChromeRef.current = next;
@@ -364,7 +384,7 @@ export default function ThreadView({
         onChromeHiddenChange?.(next.hidden);
       }
     },
-    [onChromeHiddenChange, replyFocused, snoozeOpen],
+    [moreOpen, onChromeHiddenChange, replyFocused, snoozeOpen],
   );
 
   useEffect(() => {
@@ -569,6 +589,7 @@ export default function ThreadView({
   return (
     <section className="pane reader" aria-label="Reading pane">
       <div className="reader-head">
+        <div className="reader-head-desktop">
         <div className="reader-head-top">
           <div className="reader-nav">
             <button type="button" className="act reader-close" onClick={onBack} aria-label="Back to message list" title="Close (Esc)">
@@ -638,6 +659,12 @@ export default function ThreadView({
             <button type="button" className="act" onClick={onForward} title="Forward">
               <Forward size={15} aria-hidden />
               <span className="label">Forward</span>
+            </button>
+          ) : null}
+          {onAskQuanty ? (
+            <button type="button" className="act act-quanty" onClick={onAskQuanty} title="Ask Quanty">
+              <Sparkles size={15} aria-hidden />
+              <span className="label">Ask Quanty</span>
             </button>
           ) : null}
           <button type="button" className="act" onClick={onArchive} title="Archive (e)">
@@ -736,31 +763,128 @@ export default function ThreadView({
             </select>
           </div>
         </div>
+        </div>
+
+        <div className="reader-mobile-bar">
+          <button
+            type="button"
+            className="reader-mobile-btn"
+            onClick={onBack}
+            aria-label="Back to message list"
+            title="Back"
+          >
+            <ArrowLeft size={18} aria-hidden />
+          </button>
+          <span className="reader-mobile-spacer" />
+          <button
+            type="button"
+            className="reader-mobile-btn"
+            onClick={onArchive}
+            aria-label="Archive"
+            title="Archive (e)"
+          >
+            <Archive size={18} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="reader-mobile-btn danger"
+            onClick={onDelete}
+            aria-label="Delete"
+            title="Delete (#)"
+          >
+            <Trash2 size={18} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="reader-mobile-btn"
+            onClick={() => onPatch({ unread: !thread.unread }, thread.unread ? 'Marked read' : 'Marked unread')}
+            aria-label={thread.unread ? 'Mark as read' : 'Mark as unread'}
+            title={thread.unread ? 'Mark read' : 'Mark unread'}
+          >
+            {thread.unread ? <Mail size={18} aria-hidden /> : <MailOpen size={18} aria-hidden />}
+          </button>
+          {onAskQuanty ? (
+            <button
+              type="button"
+              className="reader-mobile-btn quanty"
+              onClick={onAskQuanty}
+              aria-label="Ask Quanty"
+              title="Ask Quanty"
+            >
+              <Sparkles size={18} aria-hidden />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="reader-mobile-btn"
+            onClick={() => setMoreOpen(true)}
+            aria-expanded={moreOpen}
+            aria-label="More conversation actions"
+            title="More actions"
+          >
+            <MoreHorizontal size={18} aria-hidden />
+          </button>
+        </div>
       </div>
 
       <div className="reader-scroll" onScroll={handleReaderScroll}>
-        <div className={`audit ${safety}`}>
-          <span className="audit-icon">
-            {safety === 'safe' ? <ShieldCheck size={17} aria-hidden /> : <ShieldAlert size={17} aria-hidden />}
-          </span>
-          <div className="audit-body">
-            <div className="audit-title">
-              Security audit
-              <span className={`badge ${safety === 'safe' ? 'safe' : safety === 'warn' ? 'warn' : 'danger'}`}>
-                {thread.phishingVerdict.toLowerCase()}
-              </span>
-            </div>
-            <div className="audit-desc">
-              {thread.phishingVerdict === 'SAFE'
-                ? 'No spoofing, lookalike domain, or credential-harvest signals detected in this thread.'
-                : 'Sender authentication or link reputation needs attention. Inspect links before acting.'}
-            </div>
+        <header className="reader-mobile-subject">
+          <h1 className="reader-mobile-title">{subject}</h1>
+          <div className="reader-sub">
+            <span>{thread.participants.join(', ') || thread.primarySender}</span>
+            <span aria-hidden>-</span>
+            <span>
+              {thread.messageCount} {thread.messageCount === 1 ? 'message' : 'messages'}
+            </span>
+            {thread.flagged ? <span className="badge mox">flagged</span> : null}
+            {thread.pinned ? <span className="badge">pinned</span> : null}
+            {thread.importance === 'high' ? <span className="badge danger">high importance</span> : null}
           </div>
-          <span className="audit-score">risk {thread.highestPhishingRiskScore}</span>
-        </div>
+        </header>
+
+        {safety === 'safe' ? (
+          <div className="audit-pill-wrap">
+            <button
+              type="button"
+              className="audit-pill safe"
+              aria-expanded={auditExpanded}
+              onClick={() => setAuditExpanded((v) => !v)}
+            >
+              <span className="audit-icon">
+                <ShieldCheck size={15} aria-hidden />
+              </span>
+              <span className="audit-pill-text">Verified safe</span>
+              <span className="audit-pill-score">Risk {thread.highestPhishingRiskScore}</span>
+              <ChevronDown size={14} aria-hidden className={`audit-chevron${auditExpanded ? ' is-open' : ''}`} />
+            </button>
+            {auditExpanded ? (
+              <div className="audit-pill-detail">
+                No spoofing, lookalike domain, or credential-harvest signals detected in this thread.
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className={`audit ${safety}`}>
+            <span className="audit-icon">
+              <ShieldAlert size={17} aria-hidden />
+            </span>
+            <div className="audit-body">
+              <div className="audit-title">
+                Security audit
+                <span className={`badge ${safety === 'warn' ? 'warn' : 'danger'}`}>
+                  {thread.phishingVerdict.toLowerCase()}
+                </span>
+              </div>
+              <div className="audit-desc">
+                Sender authentication or link reputation needs attention. Inspect links before acting.
+              </div>
+            </div>
+            <span className="audit-score">risk {thread.highestPhishingRiskScore}</span>
+          </div>
+        )}
 
         <div style={{ marginBottom: 14 }}>
-          <ThreadSummaryCard threadId={thread.threadId} />
+          <ThreadSummaryCard threadId={thread.threadId} onAskQuanty={onAskQuanty} />
         </div>
 
         <div className="msg-list">
@@ -1027,6 +1151,148 @@ export default function ThreadView({
           </div>
         </div>
       </div>
+
+      {moreOpen ? (
+        <>
+          <div className="reader-more-scrim" onClick={() => setMoreOpen(false)} aria-hidden="true" />
+          <div className="reader-more-sheet" role="dialog" aria-label="More conversation actions">
+            <div className="reader-more-handle" aria-hidden="true" />
+            <div className="reader-more-head">
+              <h3>Conversation actions</h3>
+              <button
+                type="button"
+                className="reader-more-close"
+                onClick={() => setMoreOpen(false)}
+                aria-label="Close more actions"
+              >
+                <X size={18} aria-hidden />
+              </button>
+            </div>
+            <div className="reader-more-grid">
+              <button
+                type="button"
+                className="reader-more-item"
+                onClick={() => {
+                  setMoreOpen(false);
+                  const el = replyRef.current;
+                  if (!el) return;
+                  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                  el.focus({ preventScroll: true });
+                }}
+              >
+                <Reply size={17} aria-hidden />
+                <span>Reply</span>
+              </button>
+              {onReplyAll ? (
+                <button
+                  type="button"
+                  className="reader-more-item"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onReplyAll();
+                  }}
+                >
+                  <ReplyAll size={17} aria-hidden />
+                  <span>Reply all</span>
+                </button>
+              ) : null}
+              {onForward ? (
+                <button
+                  type="button"
+                  className="reader-more-item"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onForward();
+                  }}
+                >
+                  <Forward size={17} aria-hidden />
+                  <span>Forward</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className={`reader-more-item${thread.flagged ? ' active' : ''}`}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onPatch({ flagged: !thread.flagged }, thread.flagged ? 'Flag removed' : 'Thread flagged');
+                }}
+              >
+                <Flag size={17} aria-hidden />
+                <span>{thread.flagged ? 'Remove flag' : 'Flag'}</span>
+              </button>
+              <button
+                type="button"
+                className={`reader-more-item${thread.pinned ? ' active' : ''}`}
+                onClick={() => {
+                  setMoreOpen(false);
+                  onPatch({ pinned: !thread.pinned }, thread.pinned ? 'Unpinned' : 'Pinned to top');
+                }}
+              >
+                <Pin size={17} aria-hidden />
+                <span>{thread.pinned ? 'Unpin' : 'Pin'}</span>
+              </button>
+              <button
+                type="button"
+                className="reader-more-item"
+                onClick={() => {
+                  setMoreOpen(false);
+                  printThread();
+                }}
+              >
+                <Printer size={17} aria-hidden />
+                <span>Print</span>
+              </button>
+            </div>
+            <div className="reader-more-section">
+              <span className="reader-more-label">Snooze</span>
+              <div className="reader-more-snooze">
+                {[
+                  { label: 'Later today (+1h)', minutes: 60 },
+                  { label: 'Tomorrow 9AM', minutes: -1 },
+                  { label: 'Next week', minutes: 60 * 24 * 7 },
+                ].map((option) => (
+                  <button
+                    key={option.label}
+                    type="button"
+                    className="reader-more-chip"
+                    onClick={() => {
+                      setMoreOpen(false);
+                      onSnooze(option.minutes);
+                    }}
+                  >
+                    <Clock3 size={14} aria-hidden />
+                    <span>{option.label}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="reader-more-section">
+              <label className="reader-more-label" htmlFor="reader-more-category">
+                Smart Inbox category
+              </label>
+              <select
+                id="reader-more-category"
+                className="reader-more-select"
+                value={category || thread.category}
+                aria-label="Train Smart Inbox category"
+                onChange={(event) => {
+                  onCategory(event.target.value as MailCategory);
+                  setMoreOpen(false);
+                }}
+              >
+                {MAIL_CATEGORIES.map((item) => (
+                  <option key={item} value={item}>
+                    {item.charAt(0) + item.slice(1).toLowerCase()}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <button type="button" className="reader-more-done" onClick={() => setMoreOpen(false)}>
+              Close
+            </button>
+          </div>
+        </>
+      ) : null}
     </section>
   );
 }

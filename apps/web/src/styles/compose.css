@@ -91,6 +91,10 @@
   gap: 2px;
 }
 
+.qc-mobile-send-group {
+  display: none;
+}
+
 .qc-account-chip {
   display: inline-flex;
   align-items: center;
@@ -876,18 +880,69 @@
   }
 
   .qc-account-chip {
-    max-width: 200px;
-  }
-
-  .qc-account-email {
-    overflow: visible;
-    text-overflow: clip;
+    display: none;
   }
 
   .qc-titlebar {
-    height: 52px;
+    height: 54px;
     padding: 0 6px 0 12px;
     gap: 6px;
+  }
+
+  .qc-mobile-send-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+
+  .qc-mobile-attach {
+    width: 44px;
+    height: 44px;
+    color: var(--muted);
+  }
+
+  .qc-mobile-send {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 44px;
+    min-height: 44px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--brand);
+    color: var(--brand-text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+  }
+
+  .qc-mobile-send:hover:not(:disabled) {
+    background: var(--brand-hover);
+  }
+
+  .qc-mobile-send:active:not(:disabled) {
+    background: var(--brand-pressed);
+    transform: scale(0.96);
+  }
+
+  .qc-mobile-send:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .qc-mobile-send:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: -2px;
+  }
+
+  .qc-body {
+    overflow-x: hidden;
   }
 
   .qc-subject,
@@ -949,11 +1004,21 @@
   }
 
   .qc-format {
-    gap: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    gap: 2px;
     padding: 4px 8px;
   }
 
+  .qc-format::-webkit-scrollbar {
+    display: none;
+  }
+
   .qc-fmt {
+    flex: 0 0 44px;
     width: 44px;
     height: 44px;
   }

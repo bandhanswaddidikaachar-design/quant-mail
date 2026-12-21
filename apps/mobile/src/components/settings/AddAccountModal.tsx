@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { CheckCircle, XCircle } from 'lucide-react-native';
+import { CheckCircle, Eye, EyeOff, XCircle } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { Account } from '../../types';
@@ -80,6 +80,7 @@ export function AddAccountModal({
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [username, setUsername] = useState('');
   const [imap, setImap] = useState<ServerFields>(EMPTY_IMAP);
   const [smtp, setSmtp] = useState<ServerFields>(EMPTY_SMTP);
@@ -94,6 +95,7 @@ export function AddAccountModal({
       setEmail('');
       setDisplayName('');
       setPassword('');
+      setShowPassword(false);
       setUsername('');
       setImap(EMPTY_IMAP);
       setSmtp(EMPTY_SMTP);
@@ -328,21 +330,35 @@ export function AddAccountModal({
                 </>
               ) : null}
               <Text style={styles.fieldLabel}>{provider === 'IMAP' ? 'Password' : 'App password'}</Text>
-              <TextInput
-                style={styles.input}
-                value={password}
-                onChangeText={(text: string) => {
-                  setPassword(text);
-                  invalidateTest();
-                }}
-                placeholder={provider === 'IMAP' ? 'Mailbox password' : '16-character app password'}
-                placeholderTextColor={colors.muted}
-                secureTextEntry
-                autoCapitalize="none"
-                autoCorrect={false}
-                editable={!busy}
-                accessibilityLabel={provider === 'IMAP' ? 'Password' : 'App password'}
-              />
+              <View style={styles.passwordRow}>
+                <TextInput
+                  style={[styles.input, styles.passwordInput]}
+                  value={password}
+                  onChangeText={(text: string) => {
+                    setPassword(text);
+                    invalidateTest();
+                  }}
+                  placeholder={provider === 'IMAP' ? 'Mailbox password' : '16-character app password'}
+                  placeholderTextColor={colors.muted}
+                  secureTextEntry={!showPassword}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  editable={!busy}
+                  accessibilityLabel={provider === 'IMAP' ? 'Password' : 'App password'}
+                />
+                <TouchableOpacity
+                  style={styles.passwordToggle}
+                  onPress={() => setShowPassword((prev) => !prev)}
+                  accessibilityRole="button"
+                  accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
+                >
+                  {showPassword ? (
+                    <EyeOff size={18} color={colors.textSecondary} />
+                  ) : (
+                    <Eye size={18} color={colors.textSecondary} />
+                  )}
+                </TouchableOpacity>
+              </View>
             </View>
           </SettingsSection>
 
@@ -428,6 +444,18 @@ const useStyles = makeStyles((c) => ({
     fontSize: typography.fontSizes.base,
     color: c.text,
     backgroundColor: c.background,
+  },
+  passwordRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.xs },
+  passwordInput: { flex: 1 },
+  passwordToggle: {
+    width: 44,
+    height: 42,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.md,
+    borderWidth: 1,
+    borderColor: c.border,
+    backgroundColor: c.surface,
   },
   serverBlock: { gap: spacing.xs, marginBottom: spacing.sm },
   serverRow: { flexDirection: 'row', gap: spacing.sm },

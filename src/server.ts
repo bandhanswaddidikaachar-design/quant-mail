@@ -664,11 +664,13 @@ function sanitizeUser(user: SqliteUserRecord | {
   updatedAt?: string;
   updated_at?: string;
 }) {
+  const displayName = (user.displayName ?? (user as any).display_name ?? user.handle).trim() || user.handle;
   return {
     id: user.id,
     email: user.email,
     handle: user.handle,
-    displayName: user.displayName ?? (user as any).display_name ?? user.handle,
+    displayName,
+    name: displayName,
     avatarUrl: user.avatarUrl ?? (user as any).avatar_url ?? null,
     createdAt: user.createdAt ?? (user as any).created_at ?? new Date().toISOString(),
     updatedAt: user.updatedAt ?? (user as any).updated_at ?? new Date().toISOString(),
@@ -3389,13 +3391,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           verificationToken?: string;
           handle?: string;
           displayName?: string;
+          name?: string;
           password?: string;
         }>(rawBuf);
 
         const token = body.verificationToken?.trim();
         const handle = body.handle?.trim();
         const password = body.password;
-        const displayName = body.displayName?.trim();
+        const displayName = body.displayName?.trim() || body.name?.trim();
 
         if (!token) {
           throw new QuantMailServerError('INVALID_TOKEN', 'verificationToken is required', 400);

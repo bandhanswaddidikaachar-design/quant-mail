@@ -81,7 +81,7 @@ export default function AccountSwitcher({
     };
   }, [load, open]);
 
-  const name = user?.name || user?.handle || 'QuantMail user';
+  const name = user?.displayName?.trim() || user?.name?.trim() || user?.handle || 'QuantMail user';
   const sovereignEmail = user?.handle ? `${user.handle.toLowerCase()}@quantmail.in` : '';
   const primaryAccount =
     accounts.find((a) => a.provider === 'QUANT_MOX' && sovereignEmail && a.email.toLowerCase() === sovereignEmail) ??
@@ -182,8 +182,8 @@ export default function AccountSwitcher({
               {initials(primaryAccount?.displayName || name, primaryDisplayEmail)}
             </span>
             <span className="qa-ident">
-              <span className="qa-name">{primaryDisplayEmail || 'Primary mailbox'}</span>
-              <span className="qa-email">QuantMail Admin</span>
+              <span className="qa-name">{name !== primaryDisplayEmail ? name : primaryDisplayEmail || 'Primary mailbox'}</span>
+              <span className="qa-email">{name !== primaryDisplayEmail ? primaryDisplayEmail || 'Quantum Mailbox' : 'Quantum Mailbox'}</span>
             </span>
             <span className="qa-role-pill">Primary</span>
             {(linkedAccounts.length > 0 ? primaryAccount !== null && activeId === primaryAccount.accountId : isPrimarySelected) ? (

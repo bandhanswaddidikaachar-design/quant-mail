@@ -132,10 +132,51 @@ export function FolderDrawer({
   };
 
   const activeAccount = accounts.find((account) => account.accountId === activeAccountId) ?? null;
+  const primaryAccount = accounts.find((account) => account.provider === 'QUANT_MOX') ?? null;
+  const connectedAccounts = accounts.filter((account) => account.accountId !== primaryAccount?.accountId);
 
   const openSettings = () => {
     onClose();
     onOpenSettings?.();
+  };
+
+  const renderAccountRow = (account: Account, isPrimary: boolean) => {
+    const active = account.accountId === activeAccountId;
+    return (
+      <TouchableOpacity
+        key={account.accountId}
+        activeOpacity={0.8}
+        onPress={() => onSelectAccount(account)}
+        onLongPress={onOpenSettings ? openSettings : undefined}
+        accessibilityRole="button"
+        accessibilityState={{ selected: active }}
+        accessibilityLabel={`Switch to ${account.email}`}
+        style={[styles.accountRow, active && styles.accountRowActive]}
+      >
+        <View style={[styles.avatar, { backgroundColor: avatarColor(account.email) }]}>
+          <Text style={styles.avatarText}>{initialsFor(account.displayName || account.email)}</Text>
+        </View>
+        <View style={styles.accountText}>
+          <View style={styles.accountNameRow}>
+            <Text style={styles.accountName} numberOfLines={1}>
+              {account.displayName || account.email}
+            </Text>
+            {isPrimary ? (
+              <View style={styles.primaryBadge}>
+                <Text style={styles.primaryBadgeText}>PRIMARY</Text>
+              </View>
+            ) : null}
+          </View>
+          <Text style={styles.accountEmail} numberOfLines={1}>
+            {account.email}
+          </Text>
+          <Text style={styles.provider} numberOfLines={1}>
+            {PROVIDER_LABELS[account.provider] ?? account.provider}
+          </Text>
+        </View>
+        <View style={[styles.statusDot, { backgroundColor: statusTone(account.status, colors) }]} />
+      </TouchableOpacity>
+    );
   };
 
   return (
@@ -173,41 +214,26 @@ export function FolderDrawer({
           </View>
 
           <ScrollView contentContainerStyle={styles.scroll} showsVerticalScrollIndicator={false}>
-            <Text style={styles.sectionLabel}>ACCOUNTS</Text>
             {accounts.length === 0 ? (
-              <Text style={styles.empty}>No connected accounts yet.</Text>
+              <>
+                <Text style={styles.sectionLabel}>ACCOUNTS</Text>
+                <Text style={styles.empty}>No connected accounts yet.</Text>
+              </>
             ) : (
-              accounts.map((account) => {
-                const active = account.accountId === activeAccountId;
-                return (
-                  <TouchableOpacity
-                    key={account.accountId}
-                    activeOpacity={0.8}
-                    onPress={() => onSelectAccount(account)}
-                    onLongPress={onOpenSettings ? openSettings : undefined}
-                    accessibilityRole="button"
-                    accessibilityState={{ selected: active }}
-                    accessibilityLabel={`Switch to ${account.email}`}
-                    style={[styles.accountRow, active && styles.accountRowActive]}
-                  >
-                    <View style={[styles.avatar, { backgroundColor: avatarColor(account.email) }]}>
-                      <Text style={styles.avatarText}>{initialsFor(account.displayName || account.email)}</Text>
-                    </View>
-                    <View style={styles.accountText}>
-                      <Text style={styles.accountName} numberOfLines={1}>
-                        {account.displayName || account.email}
-                      </Text>
-                      <Text style={styles.accountEmail} numberOfLines={1}>
-                        {account.email}
-                      </Text>
-                      <Text style={styles.provider} numberOfLines={1}>
-                        {PROVIDER_LABELS[account.provider] ?? account.provider}
-                      </Text>
-                    </View>
-                    <View style={[styles.statusDot, { backgroundColor: statusTone(account.status, colors) }]} />
-                  </TouchableOpacity>
-                );
-              })
+              <>
+                {primaryAccount ? (
+                  <>
+                    <Text style={styles.sectionLabel}>PRIMARY ACCOUNT</Text>
+                    {renderAccountRow(primaryAccount, true)}
+                  </>
+                ) : null}
+                <Text style={styles.sectionLabel}>CONNECTED ACCOUNTS</Text>
+                {connectedAccounts.length === 0 ? (
+                  <Text style={styles.empty}>No external accounts connected.</Text>
+                ) : (
+                  connectedAccounts.map((account) => renderAccountRow(account, false))
+                )}
+              </>
             )}
 
             <View style={styles.divider} />
@@ -505,10 +531,28 @@ const useStyles = makeStyles((colors) => ({
   accountText: {
     flex: 1,
   },
+  accountNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
   accountName: {
+    flexShrink: 1,
     color: colors.text,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.semibold,
+  },
+  primaryBadge: {
+    paddingHorizontal: spacing.xs,
+    paddingVertical: 1,
+    borderRadius: radii.full,
+    backgroundColor: colors.accentSubtle,
+  },
+  primaryBadgeText: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.tiny,
+    fontWeight: typography.fontWeights.bold,
+    letterSpacing: typography.letterSpacing.wide,
   },
   accountEmail: {
     color: colors.textSecondary,

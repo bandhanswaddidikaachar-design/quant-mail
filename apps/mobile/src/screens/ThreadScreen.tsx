@@ -14,18 +14,25 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  Calendar,
   Check,
+  ChevronDown,
   Clock,
   Check as MailOpen,
+  Copy,
   Mail,
   Plus,
   RefreshCw,
   Search as SearchIcon,
+  Sparkles,
   Tag,
   ShieldAlert,
   ShieldCheck,
   Trash2,
 } from 'lucide-react-native';
+import * as Clipboard from 'expo-clipboard';
+import { summarizeThreadWithQuanty, type ThreadSummaryResult } from '../lib/api-ai';
+import { QuantyChatModal } from '../components/QuantyChatModal';
 import {
   EllipsisIcon,
   ForwardIcon as Forward,
@@ -146,6 +153,13 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   const [moveOpen, setMoveOpen] = useState(false);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [toast, setToast] = useState<string | null>(null);
+  const [summary, setSummary] = useState<ThreadSummaryResult | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+  const [summaryOpen, setSummaryOpen] = useState(false);
+  const [quantyOpen, setQuantyOpen] = useState(false);
+  const [copiedOtp, setCopiedOtp] = useState<string | null>(null);
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
@@ -159,9 +173,43 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   useEffect(
     () => () => {
       if (toastTimer.current) clearTimeout(toastTimer.current);
+      if (copyTimer.current) clearTimeout(copyTimer.current);
     },
     [],
   );
+
+  useEffect(() => {
+    setSummary(null);
+    setSummaryError(null);
+    setSummaryOpen(false);
+    setCopiedOtp(null);
+  }, [threadId]);
+
+  const runQuantySummary = async () => {
+    setSummaryOpen(true);
+    setSummaryLoading(true);
+    setSummaryError(null);
+    try {
+      const res = await summarizeThreadWithQuanty(threadId);
+      setSummary(res);
+    } catch (cause) {
+      setSummaryError(errorMessage(cause));
+    } finally {
+      setSummaryLoading(false);
+    }
+  };
+
+  const copyOtp = async (code: string) => {
+    try {
+      await Clipboard.setStringAsync(code);
+      setCopiedOtp(code);
+      showToast('OTP copied to clipboard');
+      if (copyTimer.current) clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopiedOtp((prev) => (prev === code ? null : prev)), 2200);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   const lastSender = messages.length > 0 ? senderAddressOf(messages[messages.length - 1]) : thread?.primarySender ?? '';
   const smartRepliesAllowed = Boolean(thread) && messages.length > 0 && !isSystemSender(lastSender);
@@ -844,6 +892,125 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           </View>
         ) : null}
 
+        <View style={styles.quantyBar}>
+          <TouchableOpacity
+            style={[styles.quantyBtn, styles.quantyBtnPrimary]}
+            onPress={() => void runQuantySummary()}
+            disabled={summaryLoading}
+            accessibilityRole="button"
+            accessibilityLabel="Summarize with Quanty"
+          >
+            {summaryLoading ? (
+              <ActivityIndicator size="small" color={colors.brand} />
+            ) : (
+              <Sparkles size={15} color={colors.brand} />
+            )}
+            <Text style={styles.quantyBtnPrimaryText}>Summarize with Quanty</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.quantyBtn}
+            onPress={() => setQuantyOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel="Ask Quanty about this thread"
+          >
+            <Text style={styles.quantyBtnText}>Ask Quanty</Text>
+          </TouchableOpacity>
+        </View>
+
+        {summaryOpen ? (
+          <View style={styles.summaryCard}>
+            <View style={styles.summaryHeader}>
+              <Sparkles size={15} color={colors.brand} />
+              <Text style={styles.summaryTitle}>Quanty summary</Text>
+              <TouchableOpacity
+                style={styles.summaryCollapse}
+                onPress={() => setSummaryOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Collapse summary"
+              >
+                <ChevronDown size={18} color={colors.muted} />
+              </TouchableOpacity>
+            </View>
+            {summaryLoading ? (
+              <View style={styles.summaryLoadingRow}>
+                <ActivityIndicator size="small" color={colors.brand} />
+                <Text style={styles.summaryMuted}>Quanty is reading this thread...</Text>
+              </View>
+            ) : summaryError ? (
+              <View style={styles.summaryErrorBox}>
+                <Text style={styles.summaryErrorText}>{summaryError}</Text>
+                <TouchableOpacity onPress={() => void runQuantySummary()} accessibilityRole="button">
+                  <Text style={styles.summaryRetry}>Retry</Text>
+                </TouchableOpacity>
+              </View>
+            ) : summary && summary.ok === false ? (
+              <Text style={styles.summaryErrorText}>{summary.message}</Text>
+            ) : summary && summary.ok ? (
+              <View style={styles.summaryBody}>
+                {summary.detectedOtp ? (
+                  <TouchableOpacity
+                    style={styles.otpPill}
+                    onPress={() => void copyOtp(summary.detectedOtp as string)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Copy OTP ${summary.detectedOtp}`}
+                  >
+                    <Text style={styles.otpLabel}>OTP</Text>
+                    <Text style={styles.otpCode}>{summary.detectedOtp}</Text>
+                    {copiedOtp === summary.detectedOtp ? (
+                      <View style={styles.otpCopyRow}>
+                        <Check size={13} color={colors.success} />
+                        <Text style={styles.otpCopyText}>Copied</Text>
+                      </View>
+                    ) : (
+                      <View style={styles.otpCopyRow}>
+                        <Copy size={13} color={colors.success} />
+                        <Text style={styles.otpCopyText}>Copy</Text>
+                      </View>
+                    )}
+                  </TouchableOpacity>
+                ) : null}
+                {summary.summaryBullets.map((bullet, idx) => (
+                  <View key={`sb-${idx}`} style={styles.bulletRow}>
+                    <Text style={styles.bulletDot}>•</Text>
+                    <Text style={styles.bulletText}>{bullet}</Text>
+                  </View>
+                ))}
+                {summary.actionItems.length > 0 ? (
+                  <View style={styles.actionItemsBlock}>
+                    <Text style={styles.summarySectionLabel}>ACTION ITEMS</Text>
+                    {summary.actionItems.map((item, idx) => (
+                      <View key={`ai-${idx}`} style={styles.bulletRow}>
+                        <Check size={13} color={colors.accent} />
+                        <Text style={styles.bulletText}>{item}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+                {summary.detectedEvents.length > 0 ? (
+                  <View style={styles.actionItemsBlock}>
+                    <Text style={styles.summarySectionLabel}>DETECTED EVENTS</Text>
+                    {summary.detectedEvents.map((ev, idx) => (
+                      <View key={`ev-${idx}`} style={styles.eventRow}>
+                        <Calendar size={13} color={colors.accent} />
+                        <View style={styles.eventText}>
+                          <Text style={styles.eventTitle} numberOfLines={1}>
+                            {ev.title}
+                          </Text>
+                          {ev.dateHint ? (
+                            <Text style={styles.eventDate} numberOfLines={1}>
+                              {ev.dateHint}
+                            </Text>
+                          ) : null}
+                        </View>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
         {hasHtml && (blockedTotal > 0 || allowRemoteImages) ? (
           <View style={styles.imageRow}>
             <Text style={styles.imageText}>
@@ -1167,6 +1334,20 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           </View>
         </View>
       </Modal>
+
+      <QuantyChatModal
+        visible={quantyOpen}
+        activeThread={{
+          threadId,
+          subject: thread?.subject ?? route.params.subject ?? '',
+          sender: thread?.primarySender,
+        }}
+        onClose={() => setQuantyOpen(false)}
+        onOpenCompose={(params) => {
+          setQuantyOpen(false);
+          navigation.navigate('Compose', params);
+        }}
+      />
     </View>
   );
 }
@@ -1615,5 +1796,162 @@ const useStyles = makeStyles((colors) => ({
     minHeight: 64,
     marginTop: spacing.sm,
     textAlignVertical: 'top',
+  },
+  quantyBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
+  quantyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+    minHeight: 40,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+  },
+  quantyBtnPrimary: {
+    flex: 1,
+    borderColor: colors.brand,
+    backgroundColor: colors.brandSubtle,
+  },
+  quantyBtnText: {
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  quantyBtnPrimaryText: {
+    color: colors.brand,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  summaryCard: {
+    borderRadius: radii.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceElevated,
+    padding: spacing.md,
+    gap: spacing.sm,
+  },
+  summaryHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  summaryTitle: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.bold,
+  },
+  summaryCollapse: {
+    width: 32,
+    height: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  summaryLoadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  summaryMuted: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.xs,
+  },
+  summaryErrorBox: {
+    gap: spacing.xs,
+  },
+  summaryErrorText: {
+    color: colors.danger,
+    fontSize: typography.fontSizes.xs,
+  },
+  summaryRetry: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.bold,
+  },
+  summaryBody: {
+    gap: spacing.xs,
+  },
+  bulletRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.xs,
+  },
+  bulletDot: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.sm,
+    lineHeight: typography.lineHeights.sm,
+  },
+  bulletText: {
+    flex: 1,
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    lineHeight: typography.lineHeights.sm,
+  },
+  actionItemsBlock: {
+    marginTop: spacing.xs,
+    gap: spacing.xs,
+  },
+  summarySectionLabel: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.tiny,
+    fontWeight: typography.fontWeights.bold,
+    letterSpacing: typography.letterSpacing.wide,
+  },
+  otpPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.xs,
+    borderRadius: radii.full,
+    backgroundColor: colors.successSubtle,
+    borderWidth: 1,
+    borderColor: colors.success,
+  },
+  otpLabel: {
+    color: colors.success,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.medium,
+  },
+  otpCode: {
+    color: colors.text,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.heavy,
+    letterSpacing: typography.letterSpacing.wider,
+  },
+  otpCopyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xxs,
+  },
+  otpCopyText: {
+    color: colors.success,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  eventRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  eventText: {
+    flex: 1,
+  },
+  eventTitle: {
+    color: colors.text,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  eventDate: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.tiny,
   },
 }));

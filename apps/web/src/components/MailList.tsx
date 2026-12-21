@@ -1912,6 +1912,7 @@ export default function MailList({
                   }}
                   title={thread.subject || '(no subject)'}
                 >
+                  {unread ? <span className="unread-dot" role="img" aria-label="Unread" /> : null}
                   <button
                     type="button"
                     role="checkbox"
@@ -1943,7 +1944,6 @@ export default function MailList({
 
                   <div className="thread-body">
                     <div className="thread-top">
-                      {unread ? <span className="unread-dot" role="img" aria-label="Unread" /> : null}
                       <span className="thread-sender">{senderDisplay}</span>
                       {messageCount > 1 ? (
                         <span
@@ -1956,6 +1956,11 @@ export default function MailList({
                       <span className={`security-icon ${security.tone}`} title={security.label} aria-label={security.label}>
                         <SecurityIcon size={12} aria-hidden />
                       </span>
+                      {thread.hasAttachments ? (
+                        <span className="attach-icon-inline" title="Has attachments" aria-label="Has attachments">
+                          <Paperclip size={12} aria-hidden />
+                        </span>
+                      ) : null}
                       <span className="thread-time">{formatTimestamp(thread.lastMessageAt)}</span>
                     </div>
 

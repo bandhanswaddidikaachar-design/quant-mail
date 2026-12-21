@@ -1028,6 +1028,27 @@ export default function ComposeModal({
               <span className="qc-account-email">{accountEmail}</span>
             </span>
           ) : null}
+          <div className="qc-mobile-send-group">
+            <button
+              type="button"
+              className="qc-icon-btn qc-mobile-attach"
+              onClick={() => fileRef.current?.click()}
+              aria-label="Attach files"
+              title="Attach files"
+            >
+              <Paperclip size={17} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className="qc-mobile-send"
+              onClick={() => void handleSend()}
+              disabled={sending}
+              aria-label={scheduled ? 'Schedule send' : 'Send'}
+            >
+              {sending ? <span className="qc-spinner" aria-hidden /> : <Send size={14} aria-hidden />}
+              <span>{scheduled ? 'Schedule' : 'Send'}</span>
+            </button>
+          </div>
           <div className="qc-title-actions">
             <button
               type="button"
