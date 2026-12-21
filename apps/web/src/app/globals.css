@@ -1101,16 +1101,17 @@ a:hover {
   position: sticky;
   top: 0;
   z-index: 4;
-  background: var(--overlay);
-  backdrop-filter: blur(14px);
+  background: color-mix(in srgb, var(--obsidian) 88%, transparent);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
   border-bottom: 1px solid var(--border-soft);
 }
 
 .reader-head-top {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 16px 8px;
+  gap: 8px;
+  padding: 8px 14px 6px;
 }
 
 .reader-title-wrap {
@@ -1140,8 +1141,8 @@ a:hover {
 .actionbar {
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 0 10px 8px;
+  gap: 4px;
+  padding: 2px 12px 8px;
   flex-wrap: wrap;
 }
 
@@ -1149,6 +1150,7 @@ a:hover {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: 0 0 auto;
   height: 30px;
   padding: 0 9px;
   border-radius: 7px;
@@ -1156,12 +1158,21 @@ a:hover {
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 
 .act:hover {
   background: var(--card);
   color: var(--text);
+}
+
+.act:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.act:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
 }
 
 .act.active {
@@ -1180,10 +1191,15 @@ a:hover {
 }
 
 .act-spacer {
-  flex: 1;
+  flex: 1 1 0;
+}
+
+.act-select-wrap {
+  flex: 0 0 auto;
 }
 
 .act-select {
+  flex: none;
   height: 30px;
   border-radius: 7px;
   border: 1px solid var(--border-soft);
@@ -1192,6 +1208,12 @@ a:hover {
   font-size: 12px;
   padding: 0 8px;
   cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.act-select:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
 }
 
 .act-select:hover {
@@ -1251,6 +1273,7 @@ a:hover {
 .audit-title {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: 12px;
   font-weight: 700;
@@ -1446,12 +1469,22 @@ a:hover {
   font-size: 11px;
   font-weight: 600;
   flex: none;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 
 .attachment-dl:hover {
   color: var(--accent);
   border-color: var(--accent-line);
   background: var(--accent-soft);
+}
+
+.attachment-dl:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.attachment-dl:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: -2px;
 }
 
 /* Inline reply ---------------------------------------------------- */
@@ -1497,7 +1530,12 @@ a:hover {
   color: var(--text);
   font-size: 11.5px;
   max-width: 100%;
-  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.chip:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .chip:hover {
@@ -1548,6 +1586,7 @@ a:hover {
 
 .reply textarea:focus {
   border-color: var(--accent-line);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .reply-actions {
@@ -1591,11 +1630,16 @@ a:hover {
   color: var(--muted);
   cursor: pointer;
   flex: none;
+  transition: color 120ms ease, background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 
 .inline-draft-trash:hover:not(:disabled) {
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 12%, transparent);
+}
+
+.inline-draft-trash:active:not(:disabled) {
+  transform: scale(0.92);
 }
 
 .inline-draft-trash:disabled {
@@ -1627,11 +1671,20 @@ a:hover {
   font-size: 12.5px;
   font-weight: 700;
   white-space: nowrap;
-  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, opacity 0.12s ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 
 .btn:hover {
   background: var(--card);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.btn:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
 }
 
 .btn:disabled {
@@ -2701,7 +2754,7 @@ a:hover {
   }
 
   .qm-suite[data-chrome-hidden='true'] .toast-wrap {
-    bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(88px + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -2906,13 +2959,30 @@ a:hover {
     overflow: hidden;
   }
   .app.reader-open .reader .reader-head {
-    background: var(--obsidian);
-    backdrop-filter: none;
+    background: color-mix(in srgb, var(--obsidian) 92%, transparent);
+    -webkit-backdrop-filter: blur(14px) saturate(140%);
+    backdrop-filter: blur(14px) saturate(140%);
   }
 }
 
 /* Below 1024px: folder drawer, header bar, New mail button, full-screen thread. */
 @media (max-width: 1023px) {
+  .actionbar {
+    gap: 4px;
+    padding: 2px 12px 8px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .actionbar::-webkit-scrollbar {
+    display: none;
+  }
+  .actionbar > div {
+    flex: 0 0 auto;
+  }
   .nav-scrim {
     display: block;
     position: fixed;
@@ -3031,36 +3101,90 @@ a:hover {
     padding: 10px 10px 11px;
   }
   .reader-scroll {
-    padding: 12px 12px 24px;
+    padding: 10px 10px 24px;
+  }
+  .reader-nav .act {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    justify-content: center;
+    padding: 0;
   }
   .actionbar {
-    gap: 2px;
-    padding: 0 6px 6px;
-    flex-wrap: wrap;
-    overflow-x: hidden;
+    gap: 6px;
+    padding: 2px 10px 8px;
   }
   .act {
     flex: 0 0 auto;
-    min-width: 30px;
-    padding: 0 8px;
+    height: 44px;
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 10px;
+    font-size: 12.5px;
   }
   .act span.label {
     display: inline;
   }
   .act-spacer {
-    flex: 1 1 0;
-    min-width: 0;
+    flex: 0 0 6px;
+    min-width: 6px;
   }
   .act-select-wrap {
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     min-width: 0;
-    max-width: 100%;
+    max-width: none;
   }
   .act-select {
-    max-width: 100%;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    height: 44px;
+    font-size: 16px;
+    padding: 0 10px;
+    min-width: 112px;
+    max-width: none;
+    overflow: visible;
+    text-overflow: clip;
+  }
+  .audit {
+    padding: 10px;
+    gap: 8px;
+  }
+  .audit-icon {
+    width: 26px;
+    height: 26px;
+  }
+  .attachment-row {
+    padding: 8px 10px;
+  }
+  .attachment-dl {
+    height: 44px;
+    min-width: 44px;
+    padding: 0 12px;
+    font-size: 12px;
+  }
+  .reply-chips {
+    padding: 10px 12px 2px;
+    gap: 6px;
+  }
+  button.chip {
+    min-height: 44px;
+    padding: 0 12px;
+    font-size: 12.5px;
+  }
+  .reply-body {
+    padding: 10px 12px;
+  }
+  .reply textarea {
+    font-size: 16px;
+    min-height: 110px;
+  }
+  .reply-actions .btn {
+    height: 44px;
+    min-height: 44px;
+    padding: 0 14px;
+  }
+  .inline-draft-trash {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 
@@ -3071,6 +3195,15 @@ a:hover {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
+  }
+  .act,
+  .act-select,
+  .attachment-dl,
+  .chip,
+  .inline-draft-trash,
+  .btn {
+    transition: none;
+    transform: none !important;
   }
 }
 

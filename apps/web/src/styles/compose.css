@@ -69,7 +69,9 @@
   height: 40px;
   padding: 0 8px 0 16px;
   flex-shrink: 0;
-  background: var(--pane);
+  background: color-mix(in srgb, var(--pane) 88%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
   border-bottom: 1px solid var(--border-soft);
 }
 
@@ -149,6 +151,11 @@
   background: transparent;
   color: var(--muted);
   cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qc-icon-btn:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .qc-icon-btn:hover:not(:disabled) {
@@ -304,6 +311,11 @@
   background: transparent;
   color: inherit;
   cursor: pointer;
+  transition: background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qc-chip-x:active:not(:disabled) {
+  transform: scale(0.9);
 }
 
 .qc-chip-x:hover {
@@ -336,7 +348,9 @@
   margin: 0;
   padding: 4px;
   list-style: none;
-  background: var(--card);
+  background: color-mix(in srgb, var(--card) 94%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow-lg);
@@ -355,6 +369,11 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition: background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qc-suggest-item:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .qc-suggest-item.is-active {
@@ -420,6 +439,11 @@
   font: inherit;
   font-weight: 600;
   cursor: pointer;
+  transition: background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qc-btn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .qc-btn:hover:not(:disabled) {
@@ -504,6 +528,11 @@
   background: transparent;
   color: var(--text);
   cursor: pointer;
+  transition: background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qc-fmt:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .qc-fmt:hover {
@@ -638,7 +667,9 @@
   min-width: 0;
   padding: 8px 12px;
   border-top: 1px solid var(--border-soft);
-  background: var(--card);
+  background: color-mix(in srgb, var(--card) 92%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
 }
 
 .qc-foot-btn {
@@ -679,6 +710,7 @@
   font: inherit;
   font-weight: 600;
   cursor: pointer;
+  transition: background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
 }
 
 .qc-send {
@@ -700,6 +732,7 @@
 .qc-send:active:not(:disabled),
 .qc-send-caret:active:not(:disabled) {
   background: var(--brand-pressed);
+  transform: scale(0.96);
 }
 
 .qc-send:disabled,
@@ -719,7 +752,9 @@
   z-index: 6;
   min-width: 200px;
   padding: 4px;
-  background: var(--card);
+  background: color-mix(in srgb, var(--card) 94%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(135%);
+  backdrop-filter: blur(12px) saturate(135%);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow-lg);
@@ -761,6 +796,7 @@
   align-items: center;
   gap: 8px;
   width: 100%;
+  min-height: 36px;
   padding: 6px 8px;
   border: 0;
   border-radius: var(--radius-sm);
@@ -769,6 +805,11 @@
   font: inherit;
   text-align: left;
   cursor: pointer;
+  transition: background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qc-menu-item:active:not(:disabled) {
+  transform: scale(0.98);
 }
 
 .qc-menu-item:hover {
@@ -847,6 +888,45 @@
     height: 52px;
     padding: 0 6px 0 12px;
     gap: 6px;
+  }
+
+  .qc-subject,
+  .qc-select,
+  .qc-input {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .qc-input-inline {
+    height: 44px;
+  }
+
+  .qc-chip-input {
+    height: 36px;
+    font-size: 16px;
+    min-width: 100px;
+  }
+
+  .qc-row {
+    min-height: 48px;
+  }
+
+  .qc-menu-item,
+  .qc-suggest-item {
+    min-height: 44px;
+  }
+
+  .qc-chip {
+    height: 32px;
+  }
+
+  .qc-chip-x {
+    width: 28px;
+    height: 28px;
+  }
+
+  .qc-editor {
+    font-size: 16px;
   }
 
   .qc-title-opt {
@@ -970,5 +1050,17 @@
 @media (prefers-reduced-motion: reduce) {
   .qc-spinner {
     animation: none;
+  }
+
+  .qc-icon-btn,
+  .qc-btn,
+  .qc-fmt,
+  .qc-send,
+  .qc-send-caret,
+  .qc-chip-x,
+  .qc-suggest-item,
+  .qc-menu-item {
+    transition: none;
+    transform: none !important;
   }
 }

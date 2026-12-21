@@ -745,6 +745,7 @@
   .list-empty-btn {
     min-width: 44px;
     min-height: 44px;
+    height: 44px;
   }
   .thread-row .thread-sender {
     font-size: 15px;
@@ -803,10 +804,11 @@
     font-weight: 600;
   }
 }
-/* Solid reader header at every width (the translucent overlay read as a grey band). */
+/* Frosted reader header using theme tokens only. */
 .reader-head {
-  background: var(--obsidian);
-  backdrop-filter: none;
+  background: color-mix(in srgb, var(--obsidian) 88%, transparent);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
 }
 
 @media (max-width: 1023px) {
@@ -972,10 +974,31 @@
   }
 
   .actionbar .act {
+    height: 44px;
     min-height: 44px;
   }
 
+  .actionbar .act-select {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .chip,
   .chip.quick-reply {
+    min-height: 44px;
+  }
+
+  .attachment-dl {
+    height: 44px;
+    min-width: 44px;
+  }
+
+  .reply textarea {
+    font-size: 16px;
+  }
+
+  .reply-actions .btn {
+    height: 44px;
     min-height: 44px;
   }
 }
@@ -1092,8 +1115,15 @@
   .list-head,
   .list-head > .list-title-row,
   .list-head > .search,
-  .list-head .batch-act {
+  .list-head .batch-act,
+  .act,
+  .act-select,
+  .attachment-dl,
+  .chip,
+  .inline-draft-trash,
+  .btn {
     transition: none;
     animation: none;
+    transform: none !important;
   }
 }

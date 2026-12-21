@@ -449,14 +449,15 @@ export default function CustomDomainWizard() {
         .cdw-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
         .cdw-head p { margin: 4px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
         .cdw-steps { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-        .cdw-step { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border: 1px solid var(--border-soft); border-radius: 999px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; }
+        .cdw-step { display: inline-flex; align-items: center; gap: 7px; padding: 5px 10px; border: 1px solid var(--border-soft); border-radius: 999px; background: transparent; color: var(--muted); font: inherit; font-size: 12px; cursor: pointer; transition: border-color 120ms ease, background 120ms ease, color 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1); }
+        .cdw-step:active:not(:disabled) { transform: scale(0.96); }
         .cdw-step span { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--card-raised); color: var(--muted); font-size: 10.5px; font-weight: 700; }
         .cdw-step.is-active { border-color: var(--accent-line); background: var(--accent-soft); color: var(--text); }
         .cdw-step.is-active span { background: var(--brand); color: var(--brand-text); }
         .cdw-step.is-done span { background: var(--ok-soft); color: var(--ok); }
         .cdw-step:disabled { opacity: 0.55; cursor: default; }
         .cdw-step:focus-visible, .cdw-card button:focus-visible, .cdw-form button:focus-visible, .cdw-form input:focus-visible, .cdw-form select:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
-        .cdw-card { display: flex; flex-direction: column; gap: 14px; padding: 16px; border: 1px solid var(--border-soft); border-radius: 12px; background: var(--card); }
+        .cdw-card { display: flex; flex-direction: column; gap: 14px; padding: 16px; border: 1px solid var(--border-soft); border-radius: 12px; background: color-mix(in srgb, var(--card) 92%, transparent); -webkit-backdrop-filter: blur(10px) saturate(135%); backdrop-filter: blur(10px) saturate(135%); }
         .cdw-card h4 { margin: 0; font-size: 14px; font-weight: 600; }
         .cdw-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
         .cdw-muted { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--muted); }
@@ -468,7 +469,8 @@ export default function CustomDomainWizard() {
         .cdw-inline { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
         .cdw-inline > .cdw-input { flex: 1 1 220px; min-width: 0; }
         .cdw-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-        .cdw-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--card); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+        .cdw-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 36px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-sm, 8px); background: var(--card); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; transition: background 120ms ease, border-color 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1); }
+        .cdw-btn:active:not(:disabled) { transform: scale(0.96); }
         .cdw-btn:hover:not(:disabled) { background: var(--card-hover); }
         .cdw-btn:disabled { opacity: 0.55; cursor: default; }
         .cdw-btn.primary { border-color: var(--brand); background: var(--brand); color: var(--brand-text); }
@@ -487,7 +489,8 @@ export default function CustomDomainWizard() {
         .cdw-banner.bad { background: var(--danger-soft); color: var(--danger); }
         .cdw-banner.info { background: var(--brand-soft); color: var(--text); }
         .cdw-domain-list { display: flex; flex-wrap: wrap; gap: 8px; }
-        .cdw-domain-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text); font: inherit; font-size: 12.5px; cursor: pointer; }
+        .cdw-domain-chip { display: inline-flex; align-items: center; gap: 8px; min-height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--text); font: inherit; font-size: 12.5px; cursor: pointer; transition: background 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1); }
+        .cdw-domain-chip:active:not(:disabled) { transform: scale(0.96); }
         .cdw-domain-chip:hover { background: var(--card-hover); }
         .cdw-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
         .cdw-pill.verified { background: var(--ok-soft); color: var(--ok); }
@@ -504,7 +507,8 @@ export default function CustomDomainWizard() {
         .cdw-record-grid dt { margin: 0; color: var(--dim); font-weight: 600; }
         .cdw-record-grid dd { margin: 0; min-width: 0; font-family: var(--font-mono, monospace); font-size: 11.5px; line-height: 1.5; color: var(--text); overflow-wrap: anywhere; }
         .cdw-record-note { margin: 0; font-size: 11.5px; color: var(--muted); }
-        .cdw-copy { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--muted); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+        .cdw-copy { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--card); color: var(--muted); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: background 120ms ease, color 120ms ease, border-color 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1); }
+        .cdw-copy:active:not(:disabled) { transform: scale(0.96); }
         .cdw-copy:hover { background: var(--card-hover); color: var(--text); }
         .cdw-copy.copied { border-color: var(--ok); color: var(--ok); }
         .cdw-copy svg { width: 12px; height: 12px; }
@@ -527,15 +531,19 @@ export default function CustomDomainWizard() {
         .cdw-spin { animation: cdw-spin 0.9s linear infinite; }
         .cdw-empty { margin: 0; padding: 12px; border: 1px dashed var(--border); border-radius: 10px; font-size: 12.5px; color: var(--muted); text-align: center; }
         @keyframes cdw-spin { to { transform: rotate(360deg); } }
-        @media (prefers-reduced-motion: reduce) { .cdw-spin { animation: none; } }
+        @media (prefers-reduced-motion: reduce) {
+          .cdw-spin { animation: none; }
+          .cdw-btn, .cdw-step, .cdw-domain-chip, .cdw-copy { transition: none; transform: none !important; }
+        }
         @media (max-width: 560px) {
           .cdw-card { padding: 12px; }
           .cdw-record-grid { grid-template-columns: 1fr; gap: 2px; }
           .cdw-record-grid dt { margin-top: 4px; }
-          .cdw-btn { min-height: 44px; }
+          .cdw-step, .cdw-domain-chip { min-height: 44px; padding: 0 12px; }
+          .cdw-btn, .cdw-btn.sm { min-height: 44px !important; padding: 0 12px; }
           .cdw-key-submit { min-height: 44px; }
           .cdw-input, .cdw-select { height: 44px; font-size: 16px; }
-          .cdw-copy { min-height: 36px; }
+          .cdw-copy { min-height: 44px; padding: 0 12px; }
         }
       `}</style>
 
