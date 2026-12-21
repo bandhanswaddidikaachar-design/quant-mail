@@ -31,6 +31,7 @@ interface TopBarProps {
   searchIncludeDeleted?: boolean;
   onToggleNav?: () => void;
   onOpenSettings: () => void;
+  onOpenQuanty?: () => void;
   onOpenNotifications?: () => void;
   onSignOut: () => void;
   onOpenPalette?: () => void;
@@ -117,6 +118,7 @@ export default function TopBar({
   searchIncludeDeleted = false,
   onToggleNav,
   onOpenSettings,
+  onOpenQuanty,
   onOpenNotifications,
   onSignOut,
   onOpenPalette,
@@ -233,6 +235,17 @@ export default function TopBar({
       />
 
       <div className="qm-topbar-end">
+        {onOpenQuanty ? (
+          <button
+            type="button"
+            className="qm-topbar-btn qm-topbar-quanty"
+            onClick={onOpenQuanty}
+            aria-label="Quanty Assistant"
+            title="Quanty Assistant"
+          >
+            <Sparkles size={18} aria-hidden />
+          </button>
+        ) : null}
         <button
           type="button"
           className="qm-topbar-btn"

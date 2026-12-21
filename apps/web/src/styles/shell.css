@@ -105,6 +105,20 @@
   background: color-mix(in srgb, var(--topbar-text) 22%, transparent);
 }
 
+.qm-topbar-quanty {
+  color: var(--brand-hover);
+}
+
+.qm-topbar-quanty:hover,
+.qm-topbar-quanty[aria-expanded='true'] {
+  background: color-mix(in srgb, var(--brand) 18%, transparent);
+  color: var(--topbar-text);
+}
+
+:root[data-theme='light'] .qm-topbar-quanty {
+  color: var(--topbar-text);
+}
+
 .qm-topbar-btn:focus-visible,
 .qm-me-btn:focus-visible {
   outline: 2px solid var(--topbar-text);
@@ -1140,6 +1154,12 @@
     padding-top: 6px;
     padding-bottom: 6px;
     gap: 6px;
+  }
+}
+
+@media (max-width: 480px) {
+  .qm-wordmark {
+    display: none;
   }
 }
 

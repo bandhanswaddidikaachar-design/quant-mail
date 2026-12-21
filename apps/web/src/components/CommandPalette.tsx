@@ -6,6 +6,7 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCheck,
+  Clapperboard,
   CornerDownLeft,
   Eye,
   FileEdit,
@@ -23,7 +24,6 @@ import {
   Star,
   Tag,
   Trash2,
-  UtensilsCrossed,
 } from 'lucide-react';
 import { QUANTOS_ECOSYSTEM, type EcosystemApp } from '@/lib/app-shell';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
@@ -32,7 +32,7 @@ const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Inbox> = {
   quanty: Sparkles,
   quantgit: GitBranch,
   quantzing: MessageSquare,
-  quantcooks: UtensilsCrossed,
+  quantcooks: Clapperboard,
 };
 
 export interface CommandPaletteProps {
@@ -50,6 +50,8 @@ export interface CommandPaletteProps {
   onCreateLabel?: () => void;
   onCreateView?: () => void;
   onToggleSidebar?: () => void;
+  onOpenQuanty?: () => void;
+  onOpenMcpSettings?: () => void;
 }
 
 interface CommandItem {
@@ -77,6 +79,8 @@ export default function CommandPalette({
   onCreateLabel,
   onCreateView,
   onToggleSidebar,
+  onOpenQuanty,
+  onOpenMcpSettings,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -135,6 +139,38 @@ export default function CommandPalette({
           onNavigate('SENT');
         },
       },
+      ...(onOpenQuanty
+        ? [
+            {
+              id: 'ask-quanty',
+              label: 'Ask Quanty Assistant',
+              section: 'Quick Actions' as const,
+              hint: 'Q',
+              icon: Sparkles,
+              keywords: ['quanty', 'ai', 'assistant', 'mcp', 'briefing', 'summarize', 'draft'],
+              run: () => {
+                onClose();
+                onOpenQuanty();
+              },
+            },
+          ]
+        : []),
+      ...(onOpenMcpSettings
+        ? [
+            {
+              id: 'quanty-mcp-settings',
+              label: 'Quanty & MCP Settings',
+              section: 'Quick Actions' as const,
+              hint: '',
+              icon: Sparkles,
+              keywords: ['quanty', 'mcp', 'settings', 'api key', 'approval', 'connector'],
+              run: () => {
+                onClose();
+                onOpenMcpSettings();
+              },
+            },
+          ]
+        : []),
       {
         id: 'settings',
         label: 'Open Settings',
@@ -317,6 +353,8 @@ export default function CommandPalette({
       onMarkAllRead,
       onNavigate,
       onOpenLabel,
+      onOpenMcpSettings,
+      onOpenQuanty,
       onOpenSettings,
       onOpenView,
       onToggleDensity,

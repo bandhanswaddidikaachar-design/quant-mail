@@ -112,6 +112,17 @@ import { createMailRulesRoutes } from './mail-rules.js';
 import { createSearchRoutes } from './search-routes.js';
 import { IdempotencyError, IdempotencyStore, hashIdempotentRequest, normalizeIdempotencyKey } from './idempotency.js';
 import { WebhookReplayCache, WebhookReplayError } from './webhook-replay.js';
+import {
+  McpToolError,
+  QUANTMAIL_MCP_PROTOCOL_VERSION,
+  executeQuantMailMcpTool,
+  getQuantMailMcpManifest,
+  handleMcpJsonRpcRequest,
+  type McpExecutionDeps,
+  type McpPendingApprovalRecord,
+} from './mcp-server.js';
+
+export { getQuantMailMcpManifest, QUANTMAIL_MCP_PROTOCOL_VERSION };
 
 export class QuantMailServerError extends Error {
   readonly code: string;
@@ -164,10 +175,19 @@ export type ApprovalGrantCheckResult =
  */
 export class ApprovalGrantStore {
   private readonly grants = new Map<string, ApprovalGrant>();
+  private readonly pending = new Map<string, McpPendingApprovalRecord>();
   private readonly now: () => number;
 
   constructor(options: { now?: () => number } = {}) {
     this.now = options.now ?? (() => Date.now());
+  }
+
+  private prunePending(nowMs: number): void {
+    for (const [id, rec] of this.pending.entries()) {
+      if (nowMs > Date.parse(rec.expiresAt) || rec.status !== 'pending') {
+        this.pending.delete(id);
+      }
+    }
   }
 
   issueGrant(input: IssueApprovalGrantInput): ApprovalGrant {
@@ -197,6 +217,72 @@ export class ApprovalGrantStore {
 
     this.grants.set(grant.approvalGrantId, grant);
     return { ...grant };
+  }
+
+  recordPendingRequest(req: Omit<McpPendingApprovalRecord, 'status'>): McpPendingApprovalRecord {
+    const nowMs = this.now();
+    this.prunePending(nowMs);
+    const ownerPending = [...this.pending.values()]
+      .filter((entry) => entry.ownerId === req.ownerId)
+      .sort((a, b) => Date.parse(a.issuedAt) - Date.parse(b.issuedAt));
+    while (ownerPending.length >= 50) {
+      const oldest = ownerPending.shift();
+      if (oldest) this.pending.delete(oldest.approvalId);
+    }
+    const stored: McpPendingApprovalRecord = { ...req, status: 'pending' };
+    this.pending.set(stored.approvalId, stored);
+    return { ...stored };
+  }
+
+  listPendingRequests(ownerId: string): McpPendingApprovalRecord[] {
+    this.prunePending(this.now());
+    return [...this.pending.values()]
+      .filter((entry) => entry.ownerId === ownerId && entry.status === 'pending')
+      .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt))
+      .map((entry) => ({ ...entry }));
+  }
+
+  listGrants(ownerId: string): ApprovalGrant[] {
+    const nowMs = this.now();
+    return [...this.grants.values()]
+      .filter((g) => g.ownerId === ownerId && !g.revoked && g.usedAt === null && nowMs <= Date.parse(g.expiresAt))
+      .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt))
+      .map((g) => ({ ...g }));
+  }
+
+  approvePendingRequest(
+    ownerId: string,
+    approvalId: string,
+    approvedBy: string,
+    ttlMs?: number,
+  ): { request: McpPendingApprovalRecord; grant: ApprovalGrant } | null {
+    this.prunePending(this.now());
+    const rec = this.pending.get(approvalId);
+    if (!rec || rec.ownerId !== ownerId || rec.status !== 'pending') return null;
+    const grant = this.issueGrant({
+      toolName: rec.toolName,
+      ownerId,
+      approvedBy,
+      ttlMs: ttlMs ?? 300_000,
+      singleUse: true,
+    });
+    rec.status = 'approved';
+    rec.approvalGrantId = grant.approvalGrantId;
+    this.pending.delete(approvalId);
+    return { request: { ...rec }, grant };
+  }
+
+  denyPendingRequest(ownerId: string, approvalId: string): boolean {
+    const rec = this.pending.get(approvalId);
+    if (!rec || rec.ownerId !== ownerId) return false;
+    rec.status = 'denied';
+    this.pending.delete(approvalId);
+    return true;
+  }
+
+  getGrant(approvalGrantId: string): ApprovalGrant | null {
+    const grant = this.grants.get(approvalGrantId);
+    return grant ? { ...grant } : null;
   }
 
   verifyGrant(
@@ -424,100 +510,6 @@ function parseJsonBuffer<T>(rawBuffer: Buffer): T {
   } catch {
     throw new QuantMailServerError('INVALID_JSON', 'Request body must be valid JSON', 400);
   }
-}
-
-export function getQuantMailMcpManifest() {
-  return {
-    service: 'quant-mail',
-    protocolVersion: '2025-03-26',
-    natsPrefix: 'quant.mail',
-    endpoint: '/mcp',
-    invokeEndpoint: '/mcp/invoke',
-    tools: [
-      {
-        name: 'mail_search',
-        category: 'read',
-        riskLevel: 'read',
-        approvalRequired: false,
-        requiredScopes: ['mail:read'],
-        description:
-          'Search QuantMail conversation threads by query text, owner, connected account, Smart Inbox category, focus, or folder.',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            ownerId: { type: 'string', description: 'Quant user ID owning the mailbox' },
-            accountId: { type: 'string', description: 'Optional connected account filter' },
-            category: {
-              type: 'string',
-              enum: ['PRIMARY', 'SOCIAL', 'PROMOTIONS', 'UPDATES', 'FORUMS'],
-            },
-            focus: { type: 'string', enum: ['FOCUSED', 'OTHER'] },
-            folder: {
-              type: 'string',
-              enum: ['INBOX', 'SENT', 'DRAFTS', 'SNOOZED', 'ARCHIVE', 'TRASH', 'SPAM', 'SCHEDULED'],
-            },
-            q: { type: 'string', description: 'Case-insensitive search text across subject, body, and participants' },
-          },
-        },
-      },
-      {
-        name: 'mail_create_draft',
-        category: 'write',
-        riskLevel: 'write',
-        approvalRequired: false,
-        requiredScopes: ['mail:draft:write'],
-        description:
-          'Create an email draft in QuantMail with dynamic From alias resolution without transmitting externally.',
-        inputSchema: {
-          type: 'object',
-          required: ['ownerId'],
-          properties: {
-            ownerId: { type: 'string' },
-            accountId: { type: 'string' },
-            from: { type: 'string' },
-            to: { type: 'array', items: { type: 'string' } },
-            cc: { type: 'array', items: { type: 'string' } },
-            bcc: { type: 'array', items: { type: 'string' } },
-            subject: { type: 'string' },
-            body: { type: 'string' },
-            htmlBody: { type: 'string' },
-            inReplyTo: { type: 'string' },
-            references: { type: 'array', items: { type: 'string' } },
-            threadId: { type: 'string' },
-          },
-        },
-      },
-      {
-        name: 'mail_send',
-        category: 'destructive',
-        riskLevel: 'destructive',
-        approvalRequired: true,
-        requiredScopes: ['mail:send'],
-        description:
-          'Transmit an outbound email via Mox WebAPI or schedule delivery. Destructive external action: FAILS CLOSED without a verified user approvalGrantId.',
-        inputSchema: {
-          type: 'object',
-          required: ['ownerId', 'to', 'subject', 'body'],
-          properties: {
-            ownerId: { type: 'string' },
-            accountId: { type: 'string' },
-            from: { type: 'string' },
-            to: { type: 'array', items: { type: 'string' } },
-            cc: { type: 'array', items: { type: 'string' } },
-            bcc: { type: 'array', items: { type: 'string' } },
-            subject: { type: 'string' },
-            body: { type: 'string' },
-            htmlBody: { type: 'string' },
-            inReplyTo: { type: 'string' },
-            references: { type: 'array', items: { type: 'string' } },
-            draftId: { type: 'string' },
-            scheduledAt: { type: 'string' },
-            approvalGrantId: { type: 'string' },
-          },
-        },
-      },
-    ],
-  };
 }
 
 interface McpInvokeBody {
@@ -3063,12 +3055,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           }
         }
       } else if (authSecret) {
-        // Exempt public endpoints
+        // Exempt public endpoints (GET /mcp manifest is public; POST /mcp requires auth).
         const isExempt =
           pathname === '/health' ||
           pathname === '/' ||
           pathname === '/index.html' ||
-          pathname === '/mcp' ||
+          (pathname === '/mcp' && method === 'GET') ||
           pathname === '/v1/webhooks/mox' ||
           pathname === '/v1/webhooks/mox/outgoing' ||
           pathname.startsWith('/v1/unsubscribe/') ||
@@ -3076,41 +3068,50 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           pathname === '/.well-known/mta-sts.txt';
 
         if (!isExempt) {
-          sendJson(res, 401, {
-            error: { code: 'UNAUTHORIZED', message: 'Authentication required' },
-          });
+          sendJson(
+            res,
+            401,
+            { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } },
+            pathname === '/mcp' ? { 'www-authenticate': 'Bearer realm="quant-mail-mcp"' } : undefined,
+          );
           return;
         }
       }
 
       // Without QUANTMAIL_AUTH_SECRET the block above lets anonymous callers through.
       // In production that exposed any mailbox via ?ownerId=, so enforce auth here.
-      // /mcp/invoke is not public in this mode because its tools read arguments.ownerId.
+      // /mcp/invoke and POST /mcp are not public in this mode.
       if (requireAuth && !authenticatedOwnerId) {
         const isPublic =
           pathname === '/health' ||
           pathname === '/' ||
           pathname === '/index.html' ||
-          pathname === '/mcp' ||
+          (pathname === '/mcp' && method === 'GET') ||
           pathname === '/v1/webhooks/mox' ||
           pathname === '/v1/webhooks/mox/outgoing' ||
           pathname.startsWith('/v1/unsubscribe/') ||
           isPublicAuthRoute ||
           pathname === '/.well-known/mta-sts.txt';
         if (!isPublic) {
-          sendJson(res, 401, {
-            error: { code: 'UNAUTHORIZED', message: 'Authentication required' },
-          });
+          sendJson(
+            res,
+            401,
+            { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } },
+            pathname === '/mcp' ? { 'www-authenticate': 'Bearer realm="quant-mail-mcp"' } : undefined,
+          );
           return;
         }
       }
 
-      // MCP tools act on arguments.ownerId. An anonymous caller has no owner to pin that to,
-      // so /mcp/invoke needs a session or API key in every mode (the /mcp manifest stays public).
-      if (pathname === '/mcp/invoke' && !authenticatedOwnerId) {
-        sendJson(res, 401, {
-          error: { code: 'UNAUTHORIZED', message: 'Authentication required' },
-        });
+      // MCP tools act on the caller's mailbox. An anonymous caller has no owner to pin to,
+      // so POST /mcp and /mcp/invoke need a session or API key in every mode (GET /mcp stays public).
+      if ((pathname === '/mcp/invoke' || (pathname === '/mcp' && method !== 'GET')) && !authenticatedOwnerId) {
+        sendJson(
+          res,
+          401,
+          { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } },
+          pathname === '/mcp' ? { 'www-authenticate': 'Bearer realm="quant-mail-mcp"' } : undefined,
+        );
         return;
       }
 
@@ -3799,13 +3800,150 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
-      // GET /mcp
+      const mcpDeps: McpExecutionDeps = {
+        inbox,
+        moxClient,
+        approvalGrants,
+        calendarRoutes,
+        peopleRoutes,
+        filesRoutes,
+        aiAssistant,
+        loadAiThread,
+        ensureOwnerLoaded,
+        ensureThreadLoaded,
+        resolveOutboundIdentity,
+        getProfileSummary: (oid: string) => {
+          const user = getUserById(oid);
+          const accounts = accountSync.listAccounts(oid).map((a) => ({
+            accountId: a.accountId,
+            email: a.email,
+            displayName: a.displayName,
+            provider: a.provider,
+          }));
+          return {
+            id: oid,
+            ...(user?.email ? { email: user.email } : {}),
+            ...(user?.handle ? { handle: user.handle } : {}),
+            ...(user?.displayName ? { displayName: user.displayName } : {}),
+            accounts,
+          };
+        },
+      };
+
+      // GET /mcp — public capability manifest
       if (method === 'GET' && pathname === '/mcp') {
         sendJson(res, 200, getQuantMailMcpManifest());
         return;
       }
 
-      // POST /mcp/invoke
+      // POST /mcp — standard MCP 2025-03-26 Streamable HTTP JSON-RPC 2.0 endpoint
+      if (method === 'POST' && pathname === '/mcp') {
+        const rawBuf = await readRawBody(req);
+        let parsedRpc: unknown;
+        try {
+          parsedRpc = JSON.parse(rawBuf.toString('utf8') || '{}');
+        } catch {
+          sendJson(
+            res,
+            400,
+            { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error: invalid JSON' } },
+            { 'mcp-protocol-version': QUANTMAIL_MCP_PROTOCOL_VERSION },
+          );
+          return;
+        }
+        const rpcRes = await handleMcpJsonRpcRequest(mcpDeps, authenticatedOwnerId ?? '', parsedRpc);
+        if (rpcRes.body === null) {
+          res.writeHead(rpcRes.status, {
+            ...SECURITY_HEADERS,
+            'mcp-protocol-version': QUANTMAIL_MCP_PROTOCOL_VERSION,
+          });
+          res.end();
+          return;
+        }
+        sendJson(res, rpcRes.status, rpcRes.body, {
+          'mcp-protocol-version': QUANTMAIL_MCP_PROTOCOL_VERSION,
+        });
+        return;
+      }
+
+      // GET /v1/mcp/approvals — list pending approval requests and active grants for authenticated owner
+      if (method === 'GET' && pathname === '/v1/mcp/approvals') {
+        if (!authenticatedOwnerId) {
+          sendJson(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+          return;
+        }
+        sendJson(res, 200, {
+          pending: approvalGrants.listPendingRequests(authenticatedOwnerId),
+          grants: approvalGrants.listGrants(authenticatedOwnerId),
+        });
+        return;
+      }
+
+      // POST /v1/mcp/approvals — approve a pending request or mint a single-use grant for mail_send
+      if (method === 'POST' && pathname === '/v1/mcp/approvals') {
+        if (!authenticatedOwnerId) {
+          sendJson(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+          return;
+        }
+        const rawBuf = await readRawBody(req);
+        const body = parseOwnedBody<{ approvalId?: string; toolName?: string; ttlMs?: number }>(rawBuf);
+        const ttlMs =
+          typeof body.ttlMs === 'number' && Number.isFinite(body.ttlMs)
+            ? Math.max(30_000, Math.min(3_600_000, Math.floor(body.ttlMs)))
+            : undefined;
+        if (body.approvalId?.trim()) {
+          const approved = approvalGrants.approvePendingRequest(
+            authenticatedOwnerId,
+            body.approvalId.trim(),
+            authenticatedOwnerId,
+            ttlMs,
+          );
+          if (!approved) {
+            sendJson(res, 404, { error: { code: 'APPROVAL_NOT_FOUND', message: 'Pending approval request not found or expired' } });
+            return;
+          }
+          sendJson(res, 201, approved);
+          return;
+        }
+        const requestedTool = (body.toolName ?? 'mail_send').trim();
+        if (requestedTool !== 'mail_send') {
+          sendJson(res, 400, { error: { code: 'INVALID_TOOL_NAME', message: 'Only mail_send grants may be minted here' } });
+          return;
+        }
+        const grant = approvalGrants.issueGrant({
+          toolName: requestedTool,
+          ownerId: authenticatedOwnerId,
+          approvedBy: authenticatedOwnerId,
+          ttlMs,
+          singleUse: true,
+        });
+        sendJson(res, 201, { grant });
+        return;
+      }
+
+      // DELETE /v1/mcp/approvals/:id — deny pending request or revoke owned grant
+      const mcpApprovalMatch = /^\/v1\/mcp\/approvals\/([^/]+)$/.exec(pathname);
+      if (method === 'DELETE' && mcpApprovalMatch) {
+        if (!authenticatedOwnerId) {
+          sendJson(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+          return;
+        }
+        const id = decodeURIComponent(mcpApprovalMatch[1] ?? '').trim();
+        const existingGrant = approvalGrants.getGrant(id);
+        if (existingGrant && existingGrant.ownerId === authenticatedOwnerId) {
+          approvalGrants.revokeGrant(id);
+          sendJson(res, 200, { ok: true, id, revoked: true });
+          return;
+        }
+        if (approvalGrants.denyPendingRequest(authenticatedOwnerId, id)) {
+          sendJson(res, 200, { ok: true, id, denied: true });
+          return;
+        }
+        sendJson(res, 404, { error: { code: 'APPROVAL_NOT_FOUND', message: 'Approval request or grant not found' } });
+        return;
+      }
+
+      // POST /mcp/invoke — legacy REST invoke sharing unified execution & fail-closed guard
       if (method === 'POST' && pathname === '/mcp/invoke') {
         const rawBuf = await readRawBody(req);
         const payload = parseOwnedBody<McpInvokeBody>(rawBuf);
@@ -3816,163 +3954,39 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           throw new QuantMailServerError('MISSING_TOOL', 'Field "tool" is required', 400);
         }
 
-        if (toolName === 'mail_search') {
-          const categoryArg = args['category'];
-          const folderArg = args['folder'];
-          const focusArg = args['focus'];
+        const ownerId = authenticatedOwnerId ?? (typeof args['ownerId'] === 'string' ? args['ownerId'].trim() : '');
+        const explicitGrantId =
+          payload.approvalGrantId ??
+          (typeof args['approvalGrantId'] === 'string' ? args['approvalGrantId'] : undefined);
 
-          if (categoryArg !== undefined && !isValidMailCategory(categoryArg)) {
-            throw new QuantMailServerError('INVALID_CATEGORY', `Invalid category '${String(categoryArg)}'`, 400);
-          }
-          if (folderArg !== undefined && !isValidMailFolder(folderArg)) {
-            throw new QuantMailServerError('INVALID_FOLDER', `Invalid folder '${String(folderArg)}'`, 400);
-          }
-          if (focusArg !== undefined && focusArg !== 'FOCUSED' && focusArg !== 'OTHER') {
-            throw new QuantMailServerError('INVALID_FOCUS', `Invalid focus '${String(focusArg)}'`, 400);
-          }
-
-          const threads = inbox.listThreads({
-            ownerId: typeof args['ownerId'] === 'string' ? args['ownerId'] : authenticatedOwnerId,
-            accountId: typeof args['accountId'] === 'string' ? args['accountId'] : undefined,
-            category: categoryArg as MailCategory | undefined,
-            focus: focusArg as 'FOCUSED' | 'OTHER' | undefined,
-            folder: folderArg as MailFolder | undefined,
-            q: typeof args['q'] === 'string' ? args['q'] : undefined,
-          });
-
-          sendJson(res, 200, {
-            ok: true,
-            tool: 'mail_search',
-            riskLevel: 'read',
-            result: { threads, total: threads.length },
-          });
-          return;
-        }
-
-        if (toolName === 'mail_create_draft') {
-          const ownerId = (typeof args['ownerId'] === 'string' ? args['ownerId'].trim() : '') || (authenticatedOwnerId ?? '');
-          if (!ownerId) {
-            throw new QuantMailServerError('INVALID_OWNER_ID', 'arguments.ownerId is required', 400);
-          }
-
-          const identity = resolveOutboundIdentity({
-            ownerId,
-            accountId: typeof args['accountId'] === 'string' ? args['accountId'] : undefined,
-            from: typeof args['from'] === 'string' ? args['from'] : undefined,
-          });
-
-          const draft = inbox.createDraft({
-            ownerId,
-            accountId: identity.accountId,
-            from: identity.from,
-            to: Array.isArray(args['to']) ? (args['to'] as string[]) : [],
-            cc: Array.isArray(args['cc']) ? (args['cc'] as string[]) : [],
-            bcc: Array.isArray(args['bcc']) ? (args['bcc'] as string[]) : [],
-            subject: typeof args['subject'] === 'string' ? args['subject'] : '',
-            body: typeof args['body'] === 'string' ? args['body'] : '',
-            htmlBody: typeof args['htmlBody'] === 'string' ? args['htmlBody'] : undefined,
-            inReplyTo: typeof args['inReplyTo'] === 'string' ? args['inReplyTo'] : undefined,
-            references: Array.isArray(args['references']) ? (args['references'] as string[]) : undefined,
-            threadId: typeof args['threadId'] === 'string' ? args['threadId'] : undefined,
-          });
-
-          sendJson(res, 200, {
-            ok: true,
-            tool: 'mail_create_draft',
-            riskLevel: 'write',
-            result: { draft },
-          });
-          return;
-        }
-
-        if (toolName === 'mail_send') {
-          const ownerId = (typeof args['ownerId'] === 'string' ? args['ownerId'].trim() : '') || (authenticatedOwnerId ?? '');
-          const grantId =
-            payload.approvalGrantId ??
-            (typeof args['approvalGrantId'] === 'string' ? args['approvalGrantId'] : undefined);
-
-          const check = approvalGrants.verifyGrant(grantId, 'mail_send', ownerId || undefined);
-          if (!check.valid) {
-            const nowMs = Date.now();
-            const toList = Array.isArray(args['to']) ? args['to'].map(String) : [];
-            sendJson(res, 403, {
+        try {
+          const outcome = await executeQuantMailMcpTool(mcpDeps, ownerId, toolName, args, explicitGrantId);
+          sendJson(res, 200, outcome);
+        } catch (err) {
+          if (err instanceof McpToolError) {
+            if (err.code === 'APPROVAL_REQUIRED') {
+              sendJson(res, 403, {
+                ok: false,
+                error: {
+                  code: err.code,
+                  ...(err.reason ? { reason: err.reason } : {}),
+                  message: err.message,
+                },
+                ...(err.approvalCard ? { approvalCard: err.approvalCard } : {}),
+              });
+              return;
+            }
+            sendJson(res, err.statusCode, {
               ok: false,
               error: {
-                code: 'APPROVAL_REQUIRED',
-                reason: check.reason,
-                message: `Destructive MCP tool 'mail_send' failed closed (${check.reason}): a valid user approvalGrantId is required.`,
-              },
-              approvalCard: {
-                approvalId: `card_${randomUUID()}`,
-                toolName: 'mail_send',
-                service: 'quant-mail',
-                riskLevel: 'destructive',
-                summary: `Send email "${typeof args['subject'] === 'string' ? args['subject'] : '(no subject)'}" to ${toList.join(', ') || '(unspecified)'}`,
-                argumentsPreview: {
-                  ownerId: ownerId || undefined,
-                  to: toList,
-                  subject: typeof args['subject'] === 'string' ? args['subject'] : '',
-                  scheduledAt: typeof args['scheduledAt'] === 'string' ? args['scheduledAt'] : undefined,
-                },
-                issuedAt: new Date(nowMs).toISOString(),
-                expiresAt: new Date(nowMs + 300_000).toISOString(),
+                code: err.code,
+                message: err.message,
               },
             });
             return;
           }
-
-          if (!ownerId) {
-            throw new QuantMailServerError('INVALID_OWNER_ID', 'arguments.ownerId is required', 400);
-          }
-
-          const to = Array.isArray(args['to']) ? args['to'].map(String) : [];
-          if (to.length === 0) {
-            throw new QuantMailServerError('INVALID_RECIPIENTS', 'arguments.to must be a non-empty string array', 400);
-          }
-
-          const identity = resolveOutboundIdentity({
-            ownerId,
-            accountId: typeof args['accountId'] === 'string' ? args['accountId'] : undefined,
-            from: typeof args['from'] === 'string' ? args['from'] : undefined,
-          });
-
-          const sendInput: SendMailInput = {
-            ownerId,
-            accountId: identity.accountId,
-            from: identity.from,
-            to,
-            cc: Array.isArray(args['cc']) ? args['cc'].map(String) : undefined,
-            bcc: Array.isArray(args['bcc']) ? args['bcc'].map(String) : undefined,
-            subject: typeof args['subject'] === 'string' ? args['subject'] : '',
-            body: typeof args['body'] === 'string' ? args['body'] : '',
-            htmlBody: typeof args['htmlBody'] === 'string' ? args['htmlBody'] : undefined,
-            inReplyTo: typeof args['inReplyTo'] === 'string' ? args['inReplyTo'] : undefined,
-            references: Array.isArray(args['references']) ? args['references'].map(String) : undefined,
-            draftId: typeof args['draftId'] === 'string' ? args['draftId'] : undefined,
-            scheduledAt: typeof args['scheduledAt'] === 'string' ? args['scheduledAt'] : undefined,
-            approvalGrantId: check.grant.approvalGrantId,
-          };
-
-          const result = await inbox.queueOrSendEmail(sendInput, moxClient);
-          approvalGrants.consumeGrant(check.grant.approvalGrantId);
-
-          sendJson(res, 200, {
-            ok: true,
-            tool: 'mail_send',
-            riskLevel: 'destructive',
-            approvalGrantId: check.grant.approvalGrantId,
-            result,
-          });
-          return;
+          throw err;
         }
-
-        sendJson(res, 404, {
-          ok: false,
-          error: {
-            code: 'UNKNOWN_MCP_TOOL',
-            message: `Unknown QuantMail MCP tool '${toolName}'`,
-          },
-        });
         return;
       }
 

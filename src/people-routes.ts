@@ -3,7 +3,7 @@
  * Contract: $TEMP/kilo/qm-engines-contract.md section "People".
  */
 import { RouteError, badRequest, decodeSegment, notFound, type DomainRoutes, type RouteContext } from './route-context.js';
-import { CONTACT_SORTS, PeopleStore, type ContactSort } from './people-engine.js';
+import { CONTACT_SORTS, PeopleStore, type Contact, type ContactSort, type ListContactsOptions, type ListContactsResult } from './people-engine.js';
 
 export interface PeopleRoutesOptions {
   /** SQLite file path or ':memory:'. */
@@ -21,6 +21,8 @@ export interface SavedContactMatch {
 export interface PeopleRoutes extends DomainRoutes {
   /** Saved contacts matching q (name or email), for merging into GET /v1/contacts autocomplete. */
   searchSaved(ownerId: string, q: string | undefined, limit: number): SavedContactMatch[];
+  listContacts(ownerId: string, opts?: ListContactsOptions): ListContactsResult;
+  createContact(ownerId: string, raw: unknown): Contact;
 }
 
 const MAX_JSON_BYTES = 1024 * 1024;
@@ -204,6 +206,14 @@ export function createPeopleRoutes(options: PeopleRoutesOptions): PeopleRoutes {
 
     searchSaved(ownerId: string, q: string | undefined, limit: number): SavedContactMatch[] {
       return store.searchSaved(ownerId, q, limit);
+    },
+
+    listContacts(ownerId: string, opts: ListContactsOptions = {}): ListContactsResult {
+      return store.list(ownerId, opts);
+    },
+
+    createContact(ownerId: string, raw: unknown): Contact {
+      return store.create(ownerId, raw);
     },
 
     close(): void {

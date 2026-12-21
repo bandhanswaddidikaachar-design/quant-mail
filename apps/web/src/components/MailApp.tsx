@@ -108,7 +108,8 @@ import AuthFlow from './AuthFlow';
 import AccountSwitcher from './AccountSwitcher';
 import { logout } from '@/lib/api-settings';
 import { avatarInitials } from '@/lib/avatar';
-import SettingsModal from './SettingsModal';
+import SettingsModal, { type SettingsPage } from './SettingsModal';
+import QuantyDrawer from './QuantyDrawer';
 import ThreadView, { type NotifyKind } from './ThreadView';
 import AppRail from './shell/AppRail';
 import MobileTabBar from './shell/MobileTabBar';
@@ -333,11 +334,18 @@ export default function MailApp() {
   const [paletteIndex, setPaletteIndex] = useState(0);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialPage, setSettingsInitialPage] = useState<SettingsPage | undefined>(undefined);
+  const [quantyOpen, setQuantyOpen] = useState(false);
   const [chromeHidden, setChromeHidden] = useState(false);
+
+  const openSettings = useCallback((initial?: SettingsPage) => {
+    setSettingsInitialPage(initial);
+    setSettingsOpen(true);
+  }, []);
 
   useEffect(() => {
     setChromeHidden(false);
-  }, [view, folderKey, readerOpen, selectedId, navDrawerOpen, composeOpen, settingsOpen, paletteOpen, connectOpen, dialog]);
+  }, [view, folderKey, readerOpen, selectedId, navDrawerOpen, composeOpen, settingsOpen, quantyOpen, paletteOpen, connectOpen, dialog]);
 
   // Browser Back / a #module link changes the app behind the modal; close Settings so it doesn't linger over it.
   useEffect(() => {
@@ -1309,7 +1317,15 @@ export default function MailApp() {
   }, [openCompose]);
 
   const handlePaletteOpenSettings = useCallback(() => {
-    setSettingsOpen(true);
+    openSettings();
+  }, [openSettings]);
+
+  const handlePaletteOpenMcpSettings = useCallback(() => {
+    openSettings('general-quanty-mcp');
+  }, [openSettings]);
+
+  const handlePaletteOpenQuanty = useCallback(() => {
+    setQuantyOpen(true);
   }, []);
 
   const handlePaletteToggleDensity = useCallback(() => {
@@ -1848,7 +1864,7 @@ export default function MailApp() {
       className={`qm-suite${view === 'mail' ? ' is-mail' : ''}`}
       data-module={view}
       data-chrome-hidden={
-        chromeHidden && !navDrawerOpen && !composeOpen && !settingsOpen && !paletteOpen && !connectOpen && !dialog
+        chromeHidden && !navDrawerOpen && !composeOpen && !settingsOpen && !quantyOpen && !paletteOpen && !connectOpen && !dialog
           ? 'true'
           : undefined
       }
@@ -1865,7 +1881,8 @@ export default function MailApp() {
         saveSearchHistory={prefs?.search?.saveHistory !== false}
         searchIncludeDeleted={searchIncludeDeleted}
         onToggleNav={toggleNavFromTopBar}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenQuanty={() => setQuantyOpen(true)}
+        onOpenSettings={() => openSettings()}
         onOpenNotifications={() =>
           notify(
             counts.inboxUnread > 0
@@ -2246,6 +2263,7 @@ export default function MailApp() {
               !connectOpen &&
               !paletteOpen &&
               !settingsOpen &&
+              !quantyOpen &&
               !dialog
             }
             onNotify={notify}
@@ -2446,6 +2464,23 @@ export default function MailApp() {
         onCreateLabel={() => setDialog({ kind: 'label' })}
         onCreateView={() => setDialog({ kind: 'view' })}
         onToggleSidebar={toggleSidebar}
+        onOpenQuanty={handlePaletteOpenQuanty}
+        onOpenMcpSettings={handlePaletteOpenMcpSettings}
+      />
+
+      <QuantyDrawer
+        isOpen={quantyOpen}
+        onClose={() => setQuantyOpen(false)}
+        activeThread={thread ? { threadId: thread.threadId, subject: thread.subject } : null}
+        onOpenThread={(threadId) => {
+          setView('mail');
+          void openThreadById(threadId);
+        }}
+        onApplySearch={(q) => handleMailQueryChange(q)}
+        onOpenCompose={(prefill) => openCompose(prefill)}
+        onNavigateModule={(mod) => navigateModule(mod)}
+        onOpenMcpSettings={() => openSettings('general-quanty-mcp')}
+        notify={notify}
       />
 
       {dialog ? (
@@ -2485,7 +2520,11 @@ export default function MailApp() {
 
       <SettingsModal
         isOpen={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        initialPage={settingsInitialPage}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsInitialPage(undefined);
+        }}
         activeAccountEmail={activeAccount?.email || defaultFrom}
         accounts={accounts}
         onAddAccount={() => {

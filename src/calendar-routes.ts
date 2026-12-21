@@ -84,6 +84,12 @@ export interface CalendarRoutes extends DomainRoutes {
    * Returns { action: 'ignored' } for malformed or unauthorized messages instead of throwing.
    */
   ingestInvite(ownerId: string, icsText: string, options?: IngestInviteOptions): IngestResult;
+  listCalendars(ownerId: string): ReturnType<CalendarStore['listCalendars']>;
+  listEvents(
+    ownerId: string,
+    filters: { start: unknown; end: unknown; calendarId?: string | null; q?: string | null },
+  ): EventOccurrence[];
+  createEvent(ownerId: string, body: Record<string, unknown>): CalendarEvent;
 }
 
 const PREFIX = '/v1/calendar/';
@@ -500,6 +506,17 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
         if (error instanceof RouteError) return { action: 'ignored' };
         throw error;
       }
+    },
+    listCalendars(ownerId: string) {
+      return store.listCalendars(ownerId);
+    },
+    listEvents(ownerId: string, filters: { start: unknown; end: unknown; calendarId?: string | null; q?: string | null }): EventOccurrence[] {
+      return store.listEvents(ownerId, filters);
+    },
+    createEvent(ownerId: string, body: Record<string, unknown>): CalendarEvent {
+      const organizer = organizerFor(ownerId);
+      const rec = store.createEvent(ownerId, body, organizer);
+      return toPublicEvent(rec);
     },
     close(): void {
       store.close();

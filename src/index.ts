@@ -162,6 +162,7 @@ export {
   ApprovalGrantStore,
   createQuantMailServer,
   getQuantMailMcpManifest,
+  QUANTMAIL_MCP_PROTOCOL_VERSION,
   QuantMailServerError,
   type ApprovalGrant,
   type ApprovalGrantCheckResult,

@@ -842,8 +842,16 @@ describe('QuantMail Live HTTP Server & Fail-Closed Quanty MCP Approval Gate', ()
     expect(mcpJson.service).toBe('quant-mail');
     expect(mcpJson.tools.map((t) => ({ name: t.name, riskLevel: t.riskLevel, approvalRequired: t.approvalRequired }))).toEqual([
       { name: 'mail_search', riskLevel: 'read', approvalRequired: false },
+      { name: 'mail_get_thread', riskLevel: 'read', approvalRequired: false },
+      { name: 'mail_summarize_thread', riskLevel: 'read', approvalRequired: false },
       { name: 'mail_create_draft', riskLevel: 'write', approvalRequired: false },
+      { name: 'mail_update_thread', riskLevel: 'write', approvalRequired: false },
       { name: 'mail_send', riskLevel: 'destructive', approvalRequired: true },
+      { name: 'calendar_list_events', riskLevel: 'read', approvalRequired: false },
+      { name: 'calendar_create_event', riskLevel: 'write', approvalRequired: false },
+      { name: 'people_search', riskLevel: 'read', approvalRequired: false },
+      { name: 'people_create_contact', riskLevel: 'write', approvalRequired: false },
+      { name: 'files_list', riskLevel: 'read', approvalRequired: false },
     ]);
 
     // 8. POST /mcp/invoke — mail_search & mail_create_draft succeed

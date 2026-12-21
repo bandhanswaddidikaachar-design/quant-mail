@@ -964,7 +964,27 @@
   .list-head .filter-from input {
     width: 96px;
     height: 42px;
-    font-size: 13px;
+    font-size: 16px;
+  }
+
+  .mail-dialog-field input,
+  .mail-dialog-field select {
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .color-swatch {
+    width: 44px;
+    height: 44px;
+    padding: 8px;
+    background-clip: content-box !important;
+    border-color: transparent;
+  }
+  .color-swatch[aria-checked='true'] {
+    border-color: transparent;
+    box-shadow: none;
+    outline: 2px solid var(--text);
+    outline-offset: -5px;
   }
 
   .list-head .filter-clear {

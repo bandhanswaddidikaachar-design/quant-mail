@@ -172,7 +172,18 @@ export function contentDisposition(filename: string, inline: boolean): string {
   return `${inline ? 'inline' : 'attachment'}; filename="${asciiFallback(safe)}"; filename*=UTF-8''${rfc5987(safe)}`;
 }
 
-export function createFilesRoutes(options: FilesRoutesOptions): DomainRoutes {
+export interface ListFilesOptions {
+  q?: string;
+  kind?: FileKind;
+  direction?: 'received' | 'sent';
+  limit?: number;
+}
+
+export interface FilesRoutes extends DomainRoutes {
+  listFiles(ownerId: string, opts?: ListFilesOptions): { files: FileItem[]; total: number };
+}
+
+export function createFilesRoutes(options: FilesRoutesOptions): FilesRoutes {
   const { inbox, ensureOwnerLoaded } = options;
 
   /** All attachments across the owner's non-Trash/Spam mail. */
@@ -274,6 +285,27 @@ export function createFilesRoutes(options: FilesRoutesOptions): DomainRoutes {
         return true;
       }
       throw notFound('Route not found', 'ROUTE_NOT_FOUND');
+    },
+    listFiles(ownerId: string, opts: ListFilesOptions = {}): { files: FileItem[]; total: number } {
+      const q = (opts.q ?? '').trim().toLowerCase();
+      const limit = Math.max(1, Math.min(200, opts.limit ?? 50));
+      let items = collect(ownerId).map((e) => e.item);
+      if (opts.kind) items = items.filter((i) => i.kind === opts.kind);
+      if (opts.direction) items = items.filter((i) => i.direction === opts.direction);
+      if (q) {
+        items = items.filter(
+          (i) =>
+            i.filename.toLowerCase().includes(q) ||
+            i.subject.toLowerCase().includes(q) ||
+            i.from.address.toLowerCase().includes(q) ||
+            (i.from.name?.toLowerCase().includes(q) ?? false),
+        );
+      }
+      items.sort((a, b) => {
+        const cmp = Date.parse(b.date) - Date.parse(a.date);
+        return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+      });
+      return { files: items.slice(0, limit), total: items.length };
     },
     close(): void {},
   };

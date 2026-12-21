@@ -38,6 +38,7 @@ import {
   Search,
   Share2,
   Shield,
+  Sparkles,
   Sun,
   Tag,
   Trash2,
@@ -90,6 +91,7 @@ import SharedCalendarsPage from './settings/SharedCalendarsPage';
 import CalendarEventsPage from './settings/CalendarEventsPage';
 import SearchSettingsPage, { SEARCH_DEFAULTS } from './settings/SearchSettingsPage';
 import CustomDomainWizard from './settings/CustomDomainWizard';
+import QuantyMcpPage from './settings/QuantyMcpPage';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 
 /* ------------------------------------------------------------------ */
@@ -110,6 +112,7 @@ export type SettingsPage =
   | 'general-accessibility'
   | 'general-privacy'
   | 'general-search'
+  | 'general-quanty-mcp'
   | 'mail-layout'
   | 'mail-compose'
   | 'mail-autoreply'
@@ -153,6 +156,7 @@ const PAGES: PageDef[] = [
   { key: 'general-accessibility', group: 'general', label: 'Accessibility', icon: Eye, keywords: 'high contrast keyboard shortcuts' },
   { key: 'general-privacy', group: 'general', label: 'Privacy and data', icon: Shield, keywords: 'export download data privacy' },
   { key: 'general-search', group: 'general', label: 'Search', icon: Search, keywords: 'search scope history deleted items recent searches clear' },
+  { key: 'general-quanty-mcp', group: 'general', label: 'Quanty & MCP', icon: Sparkles, keywords: 'quanty mcp ai assistant agent connector api key tools approval' },
   { key: 'mail-layout', group: 'mail', label: 'Layout', icon: LayoutGrid, keywords: 'focused inbox conversation reading pane hover actions' },
   { key: 'mail-compose', group: 'mail', label: 'Compose and reply', icon: PenLine, keywords: 'signature undo send' },
   { key: 'mail-autoreply', group: 'mail', label: 'Automatic replies', icon: Reply, keywords: 'out of office vacation auto reply' },
@@ -555,7 +559,12 @@ export default function SettingsModal({
     setPasswordError(null);
     setSignatureDirty(false);
     setAutoDirty(false);
-    if (isPageKey(initialPage)) setPage(initialPage);
+    if (isPageKey(initialPage)) {
+      setPage(initialPage);
+      setMobilePane('content');
+    } else {
+      setMobilePane('nav');
+    }
     void loadPrefs();
     void loadLabels();
     void loadBlocked();
@@ -1797,6 +1806,8 @@ export default function SettingsModal({
       </Row>
     ));
 
+  const renderQuantyMcp = () => <QuantyMcpPage showToast={showToast} />;
+
   const body: Record<SettingsPage, () => ReactNode> = {
     'account-profile': renderProfile,
     'account-security': renderSecurity,
@@ -1808,6 +1819,7 @@ export default function SettingsModal({
     'general-notifications': renderNotifications,
     'general-accessibility': renderAccessibility,
     'general-privacy': renderPrivacy,
+    'general-quanty-mcp': renderQuantyMcp,
     'mail-layout': renderLayout,
     'mail-compose': renderCompose,
     'mail-autoreply': renderAutoReply,
