@@ -97,7 +97,7 @@ function fromLabel(file: FileItem): string {
 }
 
 export default function FilesApp(props: SuiteAppProps) {
-  const { onCompose, onNavigate, onNotify, onChromeHiddenChange } = props;
+  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken } = props;
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const scrollChromeRef = useRef(createScrollChromeState());
@@ -214,7 +214,15 @@ export default function FilesApp(props: SuiteAppProps) {
   useEffect(() => {
     scrollChromeRef.current = createScrollChromeState();
     onChromeHiddenChange?.(false);
-  }, [direction, kind, onChromeHiddenChange, order, selectedId, sort]);
+  }, [direction, kind, onChromeHiddenChange, order, sort]);
+
+  // External workspace write (e.g. Quanty MCP tool): refetch files.
+  const refreshSeenRef = useRef(refreshToken);
+  useEffect(() => {
+    if (refreshSeenRef.current === refreshToken) return;
+    refreshSeenRef.current = refreshToken;
+    setReloadKey((n) => n + 1);
+  }, [refreshToken]);
 
   const handleFilesScroll = useCallback(
     (event: React.UIEvent<HTMLElement>) => {

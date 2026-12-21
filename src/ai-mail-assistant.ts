@@ -77,6 +77,12 @@ export interface QuantyChatSource {
   id: string;
   title: string;
   subtitle?: string;
+  /** Event start (ISO-8601), when known from workspace context. */
+  start?: string;
+  /** Calendar id for event sources, when known. */
+  calendarId?: string;
+  /** Thread id for mail attachment file sources. */
+  threadId?: string;
 }
 
 export interface QuantyChatDraft {
@@ -99,6 +105,7 @@ export interface QuantyChatWorkspaceContext {
   }>;
   upcomingEvents: Array<{
     id: string;
+    calendarId?: string;
     title: string;
     start: string;
     end: string;
@@ -776,7 +783,18 @@ function validateChatPayload(
         typeof item['subtitle'] === 'string' && item['subtitle'].trim()
           ? clip(item['subtitle'].replace(/\s+/g, ' '), 140)
           : undefined;
-      sources.push({ kind, id, title, ...(subtitle ? { subtitle } : {}) });
+      const enriched: QuantyChatSource = { kind, id, title, ...(subtitle ? { subtitle } : {}) };
+      if (kind === 'event') {
+        const ev = workspace.upcomingEvents.find((e) => e.id === id);
+        if (ev) {
+          if (ev.start) enriched.start = ev.start;
+          if (ev.calendarId) enriched.calendarId = ev.calendarId;
+        }
+      } else if (kind === 'file') {
+        const file = workspace.recentFiles.find((f) => f.id === id);
+        if (file?.threadId) enriched.threadId = file.threadId;
+      }
+      sources.push(enriched);
       if (sources.length >= 6) break;
     }
   }

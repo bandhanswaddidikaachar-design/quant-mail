@@ -66,7 +66,7 @@ function sectionKey(contact: Contact, sort: ContactSort): string {
 }
 
 export default function PeopleApp(props: SuiteAppProps) {
-  const { onCompose, onNavigate, onNotify, onChromeHiddenChange } = props;
+  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken } = props;
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const scrollChromeRef = useRef(createScrollChromeState());
@@ -140,7 +140,15 @@ export default function PeopleApp(props: SuiteAppProps) {
   useEffect(() => {
     scrollChromeRef.current = createScrollChromeState();
     onChromeHiddenChange?.(false);
-  }, [filterKey, mobileDetail, onChromeHiddenChange, sort]);
+  }, [filterKey, onChromeHiddenChange, sort]);
+
+  // External workspace write (e.g. Quanty MCP tool): refetch contacts.
+  const refreshSeenRef = useRef(refreshToken);
+  useEffect(() => {
+    if (refreshSeenRef.current === refreshToken) return;
+    refreshSeenRef.current = refreshToken;
+    setReloadKey((value) => value + 1);
+  }, [refreshToken]);
 
   const handlePeopleScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {

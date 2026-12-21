@@ -24,6 +24,12 @@ interface SuiteSearchProps {
   onPick: (target: SuiteTarget) => void;
   saveHistory: boolean;
   includeDeleted: boolean;
+  /** Focus the search input on mount (used by the mobile search sheet). */
+  autoFocus?: boolean;
+  /** Called on Escape when the dropdown is closed and the query is empty (lets the mobile sheet dismiss). */
+  onEscape?: () => void;
+  /** Input element id (defaults to the desktop topbar input). */
+  inputId?: string;
 }
 
 type GroupKey = 'mail' | 'events' | 'people' | 'files' | 'recent';
@@ -116,6 +122,9 @@ export default function SuiteSearch({
   onPick,
   saveHistory,
   includeDeleted,
+  autoFocus = false,
+  onEscape,
+  inputId = 'qm-top-search',
 }: SuiteSearchProps) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
@@ -127,6 +136,10 @@ export default function SuiteSearch({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const seq = useRef(0);
   const listId = useId();
+
+  useEffect(() => {
+    if (autoFocus) inputRef.current?.focus();
+  }, [autoFocus]);
 
   const query = value.trim();
   const searching = query.length >= SEARCH_MIN_CHARS;
@@ -246,8 +259,12 @@ export default function SuiteSearch({
         return;
       }
       onChange('');
-      onSubmit('');
       event.currentTarget.blur();
+      if (onEscape) {
+        onEscape();
+        return;
+      }
+      onSubmit('');
     }
   };
 
@@ -268,7 +285,7 @@ export default function SuiteSearch({
         <SearchIcon />
       </span>
       <input
-        id="qm-top-search"
+        id={inputId}
         ref={inputRef}
         type="search"
         role="combobox"
@@ -281,6 +298,7 @@ export default function SuiteSearch({
         aria-label={placeholder}
         autoComplete="off"
         spellCheck={false}
+        autoFocus={autoFocus}
         onFocus={() => {
           if (saveHistory) setHistory(readSearchHistory());
           setOpen(true);

@@ -326,6 +326,7 @@ export default function MailApp() {
   const [focus, setFocus] = useState<FocusFilter>('');
   const [query, setQuery] = useState('');
   const [reloadToken, setReloadToken] = useState(0);
+  const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState(0);
   const [listFilters, setListFilters] = useState<ListFilters>(EMPTY_LIST_FILTERS);
   const [pageOffset, setPageOffset] = useState(0);
   const [hasMore, setHasMore] = useState(false);
@@ -1207,7 +1208,13 @@ export default function MailApp() {
       const top = document.getElementById('qm-top-search');
       const list = document.getElementById('mail-search');
       const visible = [top, list].find((node) => node && node.offsetParent !== null);
-      (visible ?? top ?? list)?.focus();
+      if (visible) {
+        visible.focus();
+      } else if (window.matchMedia('(max-width: 767px)').matches) {
+        window.dispatchEvent(new CustomEvent('qm:open-mobile-search'));
+      } else {
+        (top ?? list)?.focus();
+      }
     }, 0);
   }, [setView]);
 
@@ -1226,15 +1233,35 @@ export default function MailApp() {
   }, []);
 
   const navigateModule = useCallback(
-    (next: SuiteModule, options?: { query?: string }) => {
+    (next: SuiteModule, options?: { query?: string; folder?: string; target?: SuiteTarget }) => {
       setView(next);
       setNavDrawerOpen(false);
+      if (options?.target) {
+        if (options.target.kind === 'mail') {
+          setSuiteTarget(null);
+          void openThreadById(options.target.threadId);
+          return;
+        }
+        setSuiteTarget(options.target);
+      } else {
+        setSuiteTarget(null);
+      }
+      if (next === 'mail' && options?.folder) {
+        setFolderKey(options.folder.toUpperCase() as FolderKey);
+        setCategory('');
+        setFocus('');
+        setActiveLabelId(null);
+        setActiveViewId(null);
+        setSelectedId(null);
+        setThread(null);
+        setReaderOpen(false);
+      }
       if (options?.query !== undefined && next === 'mail') {
         setQuery(options.query);
         setTopSearch(options.query);
       }
     },
-    [setView],
+    [openThreadById, setView],
   );
 
   const pickSearchResult = useCallback(
@@ -1436,9 +1463,10 @@ export default function MailApp() {
 
   const handlePaletteNavigate = useCallback(
     (folder: string) => {
+      setView('mail');
       selectFolder(folder as FolderKey);
     },
-    [selectFolder],
+    [selectFolder, setView],
   );
 
   const selectCategory = useCallback((next: MailCategory) => {
@@ -1933,6 +1961,7 @@ export default function MailApp() {
     onChromeHiddenChange: setChromeHidden,
     target: suiteTarget,
     onTargetHandled: clearSuiteTarget,
+    refreshToken: workspaceRefreshNonce,
   };
   const paneClass = view === 'mail' ? ` rp-${readingPane}` : '';
 
@@ -1960,6 +1989,7 @@ export default function MailApp() {
         searchIncludeDeleted={searchIncludeDeleted}
         onToggleNav={toggleNavFromTopBar}
         onOpenQuanty={() => setQuantyOpen(true)}
+        quantyOpen={quantyOpen}
         onOpenSettings={() => openSettings()}
         onOpenNotifications={() =>
           notify(
@@ -2567,6 +2597,8 @@ export default function MailApp() {
         onToggleSidebar={toggleSidebar}
         onOpenQuanty={handlePaletteOpenQuanty}
         onOpenMcpSettings={handlePaletteOpenMcpSettings}
+        onNavigateModule={(mod) => navigateModule(mod)}
+        onFocusSearch={focusSearch}
       />
 
       <QuantyDrawer
@@ -2574,13 +2606,14 @@ export default function MailApp() {
         onClose={() => setQuantyOpen(false)}
         module={view}
         activeThread={thread ? { threadId: thread.threadId, subject: thread.subject } : null}
-        onOpenThread={(threadId) => {
-          setView('mail');
-          void openThreadById(threadId);
-        }}
         onApplySearch={(q) => handleMailQueryChange(q)}
         onOpenCompose={(prefill) => openCompose(prefill)}
-        onNavigateModule={(mod) => navigateModule(mod)}
+        onNavigateModule={(mod, target) => navigateModule(mod, { target })}
+        onOpenFolder={(folder) => navigateModule('mail', { folder })}
+        onWorkspaceChanged={(scope) => {
+          if (scope === 'mail') reloadAll();
+          setWorkspaceRefreshNonce((n) => n + 1);
+        }}
         onOpenMcpSettings={() => openSettings('general-quanty-mcp')}
         notify={notify}
       />

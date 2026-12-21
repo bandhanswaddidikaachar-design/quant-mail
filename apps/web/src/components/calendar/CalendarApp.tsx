@@ -288,7 +288,7 @@ function ConfirmDialog({
   );
 }
 
-export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled, onChromeHiddenChange }: SuiteAppProps) {
+export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled, onChromeHiddenChange, refreshToken }: SuiteAppProps) {
   const isMobile = useMediaQuery('(max-width: 767px)');
   const notify = useCallback(
     (message: string, kind?: 'info' | 'ok' | 'error') => {
@@ -434,6 +434,15 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
 
   const reloadEvents = useCallback(() => setEvNonce((n) => n + 1), []);
 
+  // External workspace write (e.g. Quanty MCP tool): refetch calendars + events.
+  const refreshSeenRef = useRef(refreshToken);
+  useEffect(() => {
+    if (refreshSeenRef.current === refreshToken) return;
+    refreshSeenRef.current = refreshToken;
+    setCalNonce((n) => n + 1);
+    setEvNonce((n) => n + 1);
+  }, [refreshToken]);
+
   /* ---------------- open an event picked in the suite search ---------------- */
   const targetEvent = target?.kind === 'event' ? target : null;
   const targetStart = targetEvent?.start;
@@ -444,9 +453,11 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
   }, [targetStart]);
 
   const peekedTargetRef = useRef<string | null>(null);
+  const targetRetryRef = useRef<string | null>(null);
   useEffect(() => {
     if (!targetEvent) {
       peekedTargetRef.current = null;
+      targetRetryRef.current = null;
       return;
     }
     if (evState !== 'ready' || peekedTargetRef.current === targetEvent.id) return;
@@ -457,6 +468,12 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
       // The range may still be loading for the new anchor; give up only once the right day is showing.
       const start = new Date(targetEvent.start);
       if (days.some((d) => sameDay(d, start))) {
+        if (targetRetryRef.current !== targetEvent.id) {
+          // One forced refetch: a freshly created event may not be in the cached day range yet.
+          targetRetryRef.current = targetEvent.id;
+          reloadEvents();
+          return;
+        }
         peekedTargetRef.current = targetEvent.id;
         notify(`Couldn’t find “${targetEvent.title || 'that event'}” on the calendar.`, 'info');
         onTargetHandled?.();
@@ -469,7 +486,7 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
     setQuick(null);
     setPeek({ occ, anchor: new DOMRect(w / 2 - 20, h / 3, 40, 24) });
     onTargetHandled?.();
-  }, [days, evState, events, notify, onTargetHandled, targetEvent]);
+  }, [days, evState, events, notify, onTargetHandled, reloadEvents, targetEvent]);
 
   const calendarById = useMemo(() => new Map(calendars.map((c) => [c.id, c])), [calendars]);
   const visibleCalIds = useMemo(() => new Set(calendars.filter((c) => c.visible).map((c) => c.id)), [calendars]);

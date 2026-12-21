@@ -1043,21 +1043,38 @@
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 6px;
     padding: 0 4px;
-    background: color-mix(in srgb, var(--topbar) 90%, transparent);
-    backdrop-filter: blur(10px) saturate(130%);
-    -webkit-backdrop-filter: blur(10px) saturate(130%);
-    transition: margin-top 220ms cubic-bezier(.2, .8, .2, 1), transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
-    will-change: transform, margin-top;
+    background: var(--topbar);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    transition: transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
+    will-change: transform, opacity;
   }
   .qm-suite[data-chrome-hidden='true']:not([data-module='mail']) .qm-topbar,
   .qm-suite[data-chrome-hidden='true'][data-reader-open='true'] .qm-topbar {
-    margin-top: calc(var(--topbar-h) * -1);
     transform: translateY(-100%);
     opacity: 0;
     pointer-events: none;
   }
   .qm-topbar-search {
     display: none;
+  }
+  .qm-topbar-mobile-search {
+    display: grid;
+  }
+  .qm-mobile-search-sheet .qm-topbar-search {
+    display: flex;
+    height: 44px;
+  }
+  .qm-mobile-search-sheet .qm-search-panel {
+    position: static;
+    top: auto;
+    margin-top: 8px;
+    max-height: 55dvh;
+    background: transparent;
+    border: 0;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
   .qm-launcher,
   .qm-topbar-bell,
@@ -1073,12 +1090,10 @@
     display: flex;
     height: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
     padding-bottom: env(safe-area-inset-bottom, 0px);
-    background: color-mix(in srgb, var(--card) 90%, transparent);
-    backdrop-filter: blur(10px) saturate(130%);
-    -webkit-backdrop-filter: blur(10px) saturate(130%);
+    background: var(--card);
     border-top: 1px solid var(--border-soft);
-    transition: margin-bottom 220ms cubic-bezier(.2, .8, .2, 1), transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
-    will-change: transform, margin-bottom;
+    transition: transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
+    will-change: transform, opacity;
   }
   .qm-tab {
     transition: transform 120ms cubic-bezier(.2, .8, .2, 1), color 120ms ease;
@@ -1087,7 +1102,6 @@
     transform: scale(0.92);
   }
   .qm-suite[data-chrome-hidden='true'] .qm-tabbar {
-    margin-bottom: calc((var(--tabbar-h) + env(safe-area-inset-bottom, 0px)) * -1);
     transform: translateY(100%);
     opacity: 0;
     pointer-events: none;
@@ -1115,7 +1129,7 @@
     white-space: nowrap;
     box-shadow: var(--shadow-lg);
     cursor: pointer;
-    transition: bottom 220ms cubic-bezier(.2, .8, .2, 1), padding 200ms cubic-bezier(.2, .8, .2, 1), gap 200ms ease, transform 120ms cubic-bezier(.2, .8, .2, 1), background-color 140ms ease;
+    transition: transform 120ms cubic-bezier(.2, .8, .2, 1), opacity 160ms ease, background-color 140ms ease;
   }
 
   .qm-fab-label {
@@ -1124,17 +1138,14 @@
     opacity: 1;
     line-height: 1;
     overflow: hidden;
-    transition: max-width 200ms cubic-bezier(.2, .8, .2, 1), opacity 140ms ease;
+    transition: opacity 140ms ease;
   }
   .qm-suite[data-chrome-hidden='true'] .qm-fab {
-    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
-    width: 52px;
-    height: 52px;
-    padding: 0;
-    gap: 0;
+    transform: translateY(calc(var(--tabbar-h) + 24px + env(safe-area-inset-bottom, 0px))) scale(0.94);
+    opacity: 0;
+    pointer-events: none;
   }
   .qm-suite[data-chrome-hidden='true'] .qm-fab .qm-fab-label {
-    max-width: 0;
     opacity: 0;
   }
   .qm-fab:active {
@@ -1229,12 +1240,14 @@
   .qm-quanty-star {
     animation: none !important;
   }
-  .qm-rail-item::after,
-  .qm-rail-item,
   .qm-topbar,
   .qm-tabbar,
   .qm-fab,
-  .qm-fab-label,
+  .qm-fab-label {
+    transition: none !important;
+  }
+  .qm-rail-item::after,
+  .qm-rail-item,
   .qm-topbar-btn,
   .qm-me-btn,
   .qm-tab,

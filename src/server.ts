@@ -2903,6 +2903,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       });
       upcomingEvents = evs.slice(0, 10).map((ev) => ({
         id: ev.id,
+        ...(ev.calendarId ? { calendarId: ev.calendarId } : {}),
         title: ev.title,
         start: ev.occurrenceStart,
         end: ev.occurrenceEnd,

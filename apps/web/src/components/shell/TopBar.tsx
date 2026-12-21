@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Clapperboard, GitBranch, Mail, MessageSquare, ShieldCheck, Sparkles } from 'lucide-react';
+import { Clapperboard, GitBranch, Mail, MessageSquare, Search, ShieldCheck, Sparkles } from 'lucide-react';
 import { QUANTRINITY_APPS, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
 import { MODULE_LABEL, ModuleIcon, QuantMailLogo, QuantyMark } from './icons';
 import SuiteSearch from './SuiteSearch';
@@ -32,6 +32,8 @@ interface TopBarProps {
   onToggleNav?: () => void;
   onOpenSettings: () => void;
   onOpenQuanty?: () => void;
+  /** Whether the Quanty drawer is currently open (for aria-expanded parity). */
+  quantyOpen?: boolean;
   onOpenNotifications?: () => void;
   onSignOut: () => void;
   onOpenPalette?: () => void;
@@ -119,6 +121,7 @@ export default function TopBar({
   onToggleNav,
   onOpenSettings,
   onOpenQuanty,
+  quantyOpen = false,
   onOpenNotifications,
   onSignOut,
   onOpenPalette,
@@ -127,6 +130,7 @@ export default function TopBar({
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [launcherOpen, setLauncherOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const launcherRef = useRef<HTMLDivElement | null>(null);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
@@ -134,7 +138,27 @@ export default function TopBar({
   useDismiss(menuOpen, menuRef, closeMenu);
   useDismiss(launcherOpen, launcherRef, closeLauncher);
 
+  useEffect(() => {
+    if (!mobileSearchOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setMobileSearchOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [mobileSearchOpen]);
+
+  useEffect(() => {
+    setMobileSearchOpen(false);
+  }, [module]);
+
+  useEffect(() => {
+    const onOpen = () => setMobileSearchOpen(true);
+    window.addEventListener('qm:open-mobile-search', onOpen);
+    return () => window.removeEventListener('qm:open-mobile-search', onOpen);
+  }, []);
+
   return (
+    <>
     <header className="qm-topbar" role="banner">
       <div className="qm-topbar-start">
         {onToggleNav ? (
@@ -235,6 +259,17 @@ export default function TopBar({
       />
 
       <div className="qm-topbar-end">
+        <button
+          type="button"
+          className="qm-topbar-btn qm-topbar-mobile-search"
+          onClick={() => setMobileSearchOpen(true)}
+          aria-label="Search workspace"
+          title="Search workspace"
+          aria-haspopup="dialog"
+          aria-expanded={mobileSearchOpen}
+        >
+          <Search size={18} aria-hidden />
+        </button>
         {onOpenQuanty ? (
           <button
             type="button"
@@ -242,6 +277,8 @@ export default function TopBar({
             onClick={onOpenQuanty}
             aria-label="Quanty Assistant"
             title="Quanty Assistant"
+            aria-expanded={quantyOpen}
+            aria-controls="qm-quanty-drawer"
           >
             <QuantyMark size={22} />
           </button>
@@ -320,5 +357,36 @@ export default function TopBar({
         )}
       </div>
     </header>
+    {mobileSearchOpen ? (
+      <div
+        className="qm-mobile-search-overlay"
+        role="presentation"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) setMobileSearchOpen(false);
+        }}
+      >
+        <div className="qm-mobile-search-sheet" role="dialog" aria-modal="true" aria-label="Search workspace">
+          <SuiteSearch
+            autoFocus
+            module={module}
+            value={searchValue}
+            onChange={onSearchChange}
+            onSubmit={(value) => {
+              setMobileSearchOpen(false);
+              onSearchSubmit(value);
+            }}
+            onPick={(target) => {
+              setMobileSearchOpen(false);
+              onSearchPick?.(target);
+            }}
+            onEscape={() => setMobileSearchOpen(false)}
+            inputId="qm-mobile-search"
+            saveHistory={saveSearchHistory}
+            includeDeleted={searchIncludeDeleted}
+          />
+        </div>
+      </div>
+    ) : null}
+    </>
   );
 }

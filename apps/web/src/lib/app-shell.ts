@@ -104,7 +104,9 @@ export interface SuiteAppProps {
   /** Shared toast. */
   onNotify?: (message: string, kind?: NotifyKind) => void;
   /** Switches the suite to another module (e.g. People -> Mail search for a contact). */
-  onNavigate?: (module: SuiteModule, options?: { query?: string }) => void;
+  onNavigate?: (module: SuiteModule, options?: { query?: string; folder?: string; target?: SuiteTarget }) => void;
   /** Reports scroll-retracting mobile chrome state to the suite shell. */
   onChromeHiddenChange?: (hidden: boolean) => void;
+  /** Incremented when a workspace write (e.g. Quanty MCP tool) changes shared data so the module refreshes. */
+  refreshToken?: number;
 }

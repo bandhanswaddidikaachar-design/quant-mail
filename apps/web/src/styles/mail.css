@@ -1476,23 +1476,30 @@
   .list-head {
     padding: 8px 10px;
     gap: 8px;
-    transition: padding 200ms cubic-bezier(.2, .8, .2, 1), gap 200ms cubic-bezier(.2, .8, .2, 1);
+    background: var(--obsidian);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .list-head > .list-title-row,
   .list-head > .search {
     max-height: 52px;
     opacity: 1;
-    transition: max-height 220ms cubic-bezier(.2, .8, .2, 1), opacity 160ms ease, padding 200ms ease, margin 200ms ease;
+  }
+
+  .focus-filter-sticky {
+    background: var(--obsidian);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .list-head > .batch-bar {
     padding: 6px;
     border-radius: 12px;
     border: 1px solid var(--border);
-    background: color-mix(in srgb, var(--card-raised) 92%, transparent);
-    backdrop-filter: blur(10px) saturate(130%);
-    -webkit-backdrop-filter: blur(10px) saturate(130%);
+    background: var(--card-raised);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .list-head .batch-close {

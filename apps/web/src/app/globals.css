@@ -5365,3 +5365,85 @@ a:hover {
     transform: none !important;
   }
 }
+
+/* Mobile workspace search trigger + overlay sheet (hidden on desktop; full SuiteSearch is inline there) */
+.qm-topbar-mobile-search {
+  display: none;
+}
+
+.qm-mobile-search-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  background: var(--overlay);
+  padding: calc(var(--topbar-h, 56px) + 8px + env(safe-area-inset-top, 0px)) 12px 12px;
+}
+
+.qm-mobile-search-sheet {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  max-height: 100%;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--card-raised);
+  box-shadow: var(--shadow-lg);
+}
+
+@media (min-width: 768px) {
+  .qm-topbar-mobile-search,
+  .qm-mobile-search-overlay {
+    display: none !important;
+  }
+}
+
+/* Quanty saved-action confirmation row */
+.qm-chat-saved-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.qm-chat-saved-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ok);
+}
+
+/* Mobile scroll stability: solid sticky surfaces, no backdrop-blur repaints.
+   Chrome bar hiding is transform-only so layout height never changes mid-scroll. */
+@media (max-width: 767px) {
+  .list-head,
+  .focus-filter-sticky,
+  .reader-head,
+  .qm-quanty-overlay,
+  .qm-quanty-drawer {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+  }
+  .list-head,
+  .focus-filter-sticky,
+  .reader-head {
+    background: var(--obsidian);
+  }
+  .qm-quanty-overlay {
+    background: var(--overlay);
+  }
+  .qm-quanty-drawer {
+    background: var(--obsidian);
+  }
+  .qm-mobile-search-overlay {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .qm-topbar-mobile-search {
+    display: grid;
+  }
+}

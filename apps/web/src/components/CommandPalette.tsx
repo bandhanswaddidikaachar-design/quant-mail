@@ -5,14 +5,17 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
+  CalendarDays,
   CheckCheck,
   Clapperboard,
   CornerDownLeft,
   Eye,
   FileEdit,
+  FolderOpen,
   GitBranch,
   Inbox,
   LayoutGrid,
+  Mail,
   MessageSquare,
   PanelLeft,
   Plus,
@@ -24,8 +27,9 @@ import {
   Star,
   Tag,
   Trash2,
+  Users,
 } from 'lucide-react';
-import { QUANTOS_ECOSYSTEM, type EcosystemApp } from '@/lib/app-shell';
+import { QUANTOS_ECOSYSTEM, type EcosystemApp, type SuiteModule } from '@/lib/app-shell';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 
 const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Inbox> = {
@@ -52,12 +56,16 @@ export interface CommandPaletteProps {
   onToggleSidebar?: () => void;
   onOpenQuanty?: () => void;
   onOpenMcpSettings?: () => void;
+  /** Switch the suite to another module (Mail / Calendar / People / Files). */
+  onNavigateModule?: (module: SuiteModule) => void;
+  /** Focus the workspace search field. */
+  onFocusSearch?: () => void;
 }
 
 interface CommandItem {
   id: string;
   label: string;
-  section: 'Quick Actions' | 'Mailbox' | 'Labels' | 'Views' | 'QuantOS';
+  section: 'Workspace' | 'Quick Actions' | 'Mailbox' | 'Labels' | 'Views' | 'QuantOS';
   hint: string;
   icon: typeof Inbox;
   keywords: string[];
@@ -81,6 +89,8 @@ export default function CommandPalette({
   onToggleSidebar,
   onOpenQuanty,
   onOpenMcpSettings,
+  onNavigateModule,
+  onFocusSearch,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -91,6 +101,74 @@ export default function CommandPalette({
 
   const commands = useMemo<CommandItem[]>(
     () => [
+      ...(onFocusSearch
+        ? [
+            {
+              id: 'search-workspace',
+              label: 'Search workspace',
+              section: 'Workspace' as const,
+              hint: '/',
+              icon: Search,
+              keywords: ['search', 'find', 'workspace', 'global', 'all', 'files', 'events', 'people', 'mail'],
+              run: () => {
+                onClose();
+                onFocusSearch();
+              },
+            },
+          ]
+        : []),
+      ...(onNavigateModule
+        ? [
+            {
+              id: 'module-mail',
+              label: 'Go to Mail',
+              section: 'Workspace' as const,
+              hint: 'G M',
+              icon: Mail,
+              keywords: ['mail', 'inbox', 'email', 'go', 'navigate'],
+              run: () => {
+                onClose();
+                onNavigateModule('mail');
+              },
+            },
+            {
+              id: 'module-calendar',
+              label: 'Go to Calendar',
+              section: 'Workspace' as const,
+              hint: 'G C',
+              icon: CalendarDays,
+              keywords: ['calendar', 'events', 'schedule', 'agenda', 'go', 'navigate'],
+              run: () => {
+                onClose();
+                onNavigateModule('calendar');
+              },
+            },
+            {
+              id: 'module-people',
+              label: 'Go to People',
+              section: 'Workspace' as const,
+              hint: 'G P',
+              icon: Users,
+              keywords: ['people', 'contacts', 'address book', 'go', 'navigate'],
+              run: () => {
+                onClose();
+                onNavigateModule('people');
+              },
+            },
+            {
+              id: 'module-files',
+              label: 'Go to Files',
+              section: 'Workspace' as const,
+              hint: 'G F',
+              icon: FolderOpen,
+              keywords: ['files', 'attachments', 'documents', 'drive', 'go', 'navigate'],
+              run: () => {
+                onClose();
+                onNavigateModule('files');
+              },
+            },
+          ]
+        : []),
       {
         id: 'compose',
         label: 'Compose New Email',
@@ -352,6 +430,7 @@ export default function CommandPalette({
       onCreateView,
       onMarkAllRead,
       onNavigate,
+      onNavigateModule,
       onOpenLabel,
       onOpenMcpSettings,
       onOpenQuanty,
@@ -359,6 +438,7 @@ export default function CommandPalette({
       onOpenView,
       onToggleDensity,
       onToggleSidebar,
+      onFocusSearch,
       views,
     ],
   );
@@ -479,7 +559,7 @@ export default function CommandPalette({
             className="palette-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Search actions, folders, labels, or views..."
+            placeholder="Search actions, workspace modules, folders, labels..."
             aria-label="Search commands"
             role="combobox"
             aria-autocomplete="list"

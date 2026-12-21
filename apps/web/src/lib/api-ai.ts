@@ -285,6 +285,12 @@ export interface QuantyChatSource {
   id: string;
   title: string;
   subtitle?: string;
+  /** Event start (ISO-8601), when known. */
+  start?: string;
+  /** Calendar id for event sources, when known. */
+  calendarId?: string;
+  /** Thread id for mail attachment file sources. */
+  threadId?: string;
 }
 
 export interface QuantyChatDraft {
@@ -340,6 +346,9 @@ export async function chatWithQuanty(input: {
         id: item['id'].trim(),
         title: item['title'].trim(),
         ...(typeof item['subtitle'] === 'string' && item['subtitle'].trim() ? { subtitle: item['subtitle'].trim() } : {}),
+        ...(typeof item['start'] === 'string' && item['start'].trim() ? { start: item['start'].trim() } : {}),
+        ...(typeof item['calendarId'] === 'string' && item['calendarId'].trim() ? { calendarId: item['calendarId'].trim() } : {}),
+        ...(typeof item['threadId'] === 'string' && item['threadId'].trim() ? { threadId: item['threadId'].trim() } : {}),
       });
     }
   }
