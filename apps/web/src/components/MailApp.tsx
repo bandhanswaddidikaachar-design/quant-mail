@@ -4,14 +4,21 @@ import {
   Archive,
   Bell,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clapperboard,
   Clock3,
+  ExternalLink,
   Eye,
+  EyeOff,
   FileEdit,
   Flag,
+  GitBranch,
   Inbox,
   Loader2,
   LogOut,
   Mail,
+  MessageSquare,
   MessagesSquare,
   PanelLeft,
   Plus,
@@ -21,6 +28,7 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Tag,
   Trash2,
@@ -35,6 +43,7 @@ import {
   createDraft,
   deleteDraft,
   UNAUTHORIZED_EVENT,
+  getAccountProviders,
   getMe,
   getThread,
   hydrateIdentity,
@@ -45,9 +54,12 @@ import {
   sendMail,
   setActiveAccountId,
   setOwnerId,
+  startAccountOAuth,
+  testAccountConnection,
   updateDraft,
   type AccountCredentials,
   type AuthSession,
+  type ExternalProviderInfo,
   type MailAccount,
   type MailCategory,
   type MailDraft,
@@ -119,7 +131,16 @@ import { ComposeIcon } from './shell/icons';
 import CalendarApp from './calendar/CalendarApp';
 import PeopleApp from './people/PeopleApp';
 import FilesApp from './files/FilesApp';
-import { SUITE_MODULES, type SuiteAppProps, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
+import { QUANTRINITY_APPS, SUITE_MODULES, type EcosystemApp, type SuiteAppProps, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
+
+const ECOSYSTEM_DRAWER_ICON: Record<EcosystemApp['id'], typeof Sparkles> = {
+  quantmail: Mail,
+  quanty: Sparkles,
+  quantgit: GitBranch,
+  quantzing: MessageSquare,
+  quantcooks: Clapperboard,
+  quantid: ShieldCheck,
+};
 
 type View = SuiteModule;
 
@@ -281,6 +302,24 @@ export default function MailApp() {
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
+  // Show OAuth account-connect feedback after redirect back from Google / Microsoft.
+  useEffect(() => {
+    if (authState !== 'authed' || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const connected = params.get('connected');
+    const connectedAcct = params.get('account');
+    const oauthErr = params.get('oauthError');
+    if (!connected && !oauthErr) return;
+    if (connected) {
+      notify(connectedAcct ? `Connected ${connectedAcct}` : `Connected ${connected} account`, 'ok');
+      void refreshAccounts();
+    } else if (oauthErr) {
+      notify(`Could not connect account (${oauthErr})`, 'error');
+    }
+    window.history.replaceState({}, '', `${window.location.pathname}${window.location.hash}`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authState]);
 
   const [folderKey, setFolderKey] = useState<FolderKey>('INBOX');
   const [category, setCategory] = useState<MailCategory | ''>('');
@@ -1774,29 +1813,59 @@ export default function MailApp() {
           ? 'category'
           : folder.short;
 
-  // Account menu, opened from the sidebar switcher.
+  // Account menu, opened from the sidebar switcher — mirrors Primary + Connected hierarchy.
   const readerIndex = selectedId ? displayThreads.findIndex((entry) => entry.threadId === selectedId) : -1;
-  const renderAccountMenu = () => (
-    <div className="account-list" role="menu" aria-label="Accounts">
-      {accounts.length === 0 ? (
-        defaultFrom ? (
-          <div className="account-option" role="menuitemradio" aria-checked={true} style={{ cursor: 'default' }}>
-            <span className="nav-dot" style={{ background: 'var(--accent)' }} aria-hidden />
-            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{defaultFrom}</span>
-          </div>
-        ) : (
-          <span className="account-option" style={{ cursor: 'default' }}>
-            No accounts connected
-          </span>
-        )
-      ) : (
-        accounts.map((account) => (
+  const renderAccountMenu = () => {
+    const sovereignEmail = userHandle ? `${userHandle.toLowerCase()}@quantmail.in` : '';
+    const primary =
+      accounts.find((a) => a.provider === 'QUANT_MOX' && sovereignEmail && a.email.toLowerCase() === sovereignEmail) ??
+      accounts.find((a) => a.provider === 'QUANT_MOX') ??
+      null;
+    const linked = accounts.filter((a) => !primary || a.accountId !== primary.accountId);
+    const primaryAddr = primary?.email || defaultFrom || sovereignEmail;
+
+    return (
+      <div className="account-list" role="menu" aria-label="Accounts">
+        {linked.length > 0 ? (
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={!activeAccountId}
+            className="account-option"
+            onClick={() => {
+              setAccountMenuOpen(false);
+              setActiveAccountId(undefined);
+              setActiveAccount(undefined);
+            }}
+          >
+            <span className="nav-dot" style={{ background: 'var(--brand)' }} aria-hidden />
+            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>All inboxes</span>
+          </button>
+        ) : null}
+
+        {primaryAddr ? (
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={primary ? activeAccountId === primary.accountId || !activeAccountId : true}
+            className="account-option"
+            onClick={() => {
+              setAccountMenuOpen(false);
+              if (primary) handleAccountSelect(primary);
+            }}
+          >
+            <span className="nav-dot" style={{ background: primary?.badgeColor || 'var(--accent)' }} aria-hidden />
+            <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{primaryAddr}</span>
+            <span className="qa-role-pill">Primary</span>
+          </button>
+        ) : null}
+
+        {linked.map((account) => (
           <button
             key={account.accountId}
             type="button"
             role="menuitemradio"
             aria-checked={account.accountId === activeAccountId}
-            aria-selected={account.accountId === activeAccountId}
             className="account-option"
             onClick={() => {
               setAccountMenuOpen(false);
@@ -1806,34 +1875,35 @@ export default function MailApp() {
             <span className="nav-dot" style={{ background: account.badgeColor || 'var(--accent)' }} aria-hidden />
             <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{account.email}</span>
           </button>
-        ))
-      )}
-      <button
-        type="button"
-        role="menuitem"
-        className="account-option"
-        onClick={() => {
-          setAccountMenuOpen(false);
-          setConnectOpen(true);
-        }}
-      >
-        <Plus size={13} aria-hidden />
-        <span>Add account</span>
-      </button>
-      <button
-        type="button"
-        role="menuitem"
-        className="account-option"
-        onClick={() => {
-          setAccountMenuOpen(false);
-          void signOut();
-        }}
-      >
-        <LogOut size={13} aria-hidden />
-        <span>Sign out</span>
-      </button>
-    </div>
-  );
+        ))}
+
+        <button
+          type="button"
+          role="menuitem"
+          className="account-option"
+          onClick={() => {
+            setAccountMenuOpen(false);
+            setConnectOpen(true);
+          }}
+        >
+          <Plus size={13} aria-hidden />
+          <span>Add account</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          className="account-option"
+          onClick={() => {
+            setAccountMenuOpen(false);
+            void signOut();
+          }}
+        >
+          <LogOut size={13} aria-hidden />
+          <span>Sign out</span>
+        </button>
+      </div>
+    );
+  };
 
   if (authState === 'checking') {
     return (
@@ -1863,6 +1933,7 @@ export default function MailApp() {
     <div
       className={`qm-suite${view === 'mail' ? ' is-mail' : ''}`}
       data-module={view}
+      data-reader-open={readerOpen ? 'true' : undefined}
       data-chrome-hidden={
         chromeHidden && !navDrawerOpen && !composeOpen && !settingsOpen && !quantyOpen && !paletteOpen && !connectOpen && !dialog
           ? 'true'
@@ -2171,6 +2242,28 @@ export default function MailApp() {
             ) : null}
           </div>
 
+          <div className="nav-section nav-apps-section">
+            <div className="nav-label">Quantrinity Apps</div>
+            <div className="nav-apps-grid">
+              {QUANTRINITY_APPS.filter((item) => item.id !== 'quantmail').map((item) => {
+                const Icon = ECOSYSTEM_DRAWER_ICON[item.id] ?? Sparkles;
+                return (
+                  <a
+                    key={item.id}
+                    href={item.href}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="nav-app-pill"
+                    onClick={() => setNavDrawerOpen(false)}
+                  >
+                    <Icon size={15} aria-hidden />
+                    <span>{item.label}</span>
+                  </a>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="nav-section">
             <div className="nav-label">Workspace</div>
             <button
@@ -2471,6 +2564,7 @@ export default function MailApp() {
       <QuantyDrawer
         isOpen={quantyOpen}
         onClose={() => setQuantyOpen(false)}
+        module={view}
         activeThread={thread ? { threadId: thread.threadId, subject: thread.subject } : null}
         onOpenThread={(threadId) => {
           setView('mail');
@@ -2531,6 +2625,7 @@ export default function MailApp() {
           setSettingsOpen(false);
           setConnectOpen(true);
         }}
+        onAccountsChange={() => void refreshAccounts()}
         onPrefsChange={setPrefs}
         onLabelsChange={() => void refreshLabels()}
         onSignOut={() => {
@@ -2569,69 +2664,208 @@ interface ConnectModalProps {
   notify: (message: string, kind?: NotifyKind) => void;
 }
 
+const FALLBACK_PROVIDERS: ExternalProviderInfo[] = [
+  {
+    id: 'google',
+    label: 'Google / Gmail',
+    provider: 'GMAIL_OAUTH',
+    oauthEnabled: false,
+    imapHost: 'imap.gmail.com',
+    imapPort: 993,
+    smtpHost: 'smtp.gmail.com',
+    smtpPort: 587,
+    appPasswordUrl: 'https://myaccount.google.com/apppasswords',
+  },
+  {
+    id: 'microsoft',
+    label: 'Outlook / Microsoft 365',
+    provider: 'OUTLOOK_GRAPH',
+    oauthEnabled: false,
+    imapHost: 'outlook.office365.com',
+    imapPort: 993,
+    smtpHost: 'smtp.office365.com',
+    smtpPort: 587,
+    appPasswordUrl: 'https://account.live.com/proofs/manage/additional',
+  },
+  {
+    id: 'icloud',
+    label: 'iCloud Mail',
+    provider: 'CUSTOM_IMAP',
+    oauthEnabled: false,
+    imapHost: 'imap.mail.me.com',
+    imapPort: 993,
+    smtpHost: 'smtp.mail.me.com',
+    smtpPort: 587,
+    appPasswordUrl: 'https://appleid.apple.com/account/manage',
+  },
+  {
+    id: 'yahoo',
+    label: 'Yahoo Mail',
+    provider: 'CUSTOM_IMAP',
+    oauthEnabled: false,
+    imapHost: 'imap.mail.yahoo.com',
+    imapPort: 993,
+    smtpHost: 'smtp.mail.yahoo.com',
+    smtpPort: 587,
+    appPasswordUrl: 'https://login.yahoo.com/myaccount/security/',
+  },
+  {
+    id: 'imap',
+    label: 'Other IMAP / Work Mail',
+    provider: 'CUSTOM_IMAP',
+    oauthEnabled: false,
+    imapPort: 993,
+    smtpPort: 587,
+  },
+];
+
+function providerGlyph(id: ExternalProviderInfo['id']): string {
+  switch (id) {
+    case 'google':
+      return 'G';
+    case 'microsoft':
+      return 'O';
+    case 'icloud':
+      return 'iC';
+    case 'yahoo':
+      return 'Y';
+    default:
+      return '@';
+  }
+}
+
 function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
-  const [provider, setProvider] = useState<MailProviderType>('QUANT_MOX');
+  const [presets, setPresets] = useState<ExternalProviderInfo[]>(FALLBACK_PROVIDERS);
+  const [selected, setSelected] = useState<ExternalProviderInfo | null>(null);
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
-  const [secretField, setSecretField] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [imapHost, setImapHost] = useState('');
   const [smtpHost, setSmtpHost] = useState('');
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
+  const [imapPort, setImapPort] = useState('993');
+  const [smtpPort, setSmtpPort] = useState('587');
+  const [testing, setTesting] = useState(false);
+  const [testOk, setTestOk] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const submit = useCallback(async () => {
-    if (busy) return;
-    if (!email.trim()) {
-      setError('Email address is required.');
-      return;
-    }
-    const credentials: AccountCredentials = {};
-    if (provider === 'QUANT_MOX') {
-      if (!secretField.trim()) {
-        setError('Mox WebAPI key is required.');
-        return;
-      }
-      credentials.moxApiKey = secretField.trim();
-    } else if (provider === 'CUSTOM_IMAP') {
-      if (!imapHost.trim() || !username.trim() || !password) {
-        setError('IMAP host, username, and password are required.');
-        return;
-      }
-      credentials.imapHost = imapHost.trim();
-      credentials.imapPort = 993;
-      credentials.smtpHost = smtpHost.trim() || imapHost.trim();
-      credentials.smtpPort = 587;
-      credentials.username = username.trim();
-      credentials.password = password;
-    } else {
-      if (!secretField.trim()) {
-        setError('OAuth access token is required.');
-        return;
-      }
-      credentials.accessToken = secretField.trim();
-    }
+  useEffect(() => {
+    let alive = true;
+    getAccountProviders()
+      .then((list) => {
+        if (alive && list.length > 0) setPresets(list);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
 
+  const pickPreset = (preset: ExternalProviderInfo) => {
+    setSelected(preset);
+    setImapHost(preset.imapHost ?? '');
+    setSmtpHost(preset.smtpHost ?? '');
+    setImapPort(String(preset.imapPort || 993));
+    setSmtpPort(String(preset.smtpPort || 587));
+    setError(null);
+    setTestOk(null);
+  };
+
+  const deriveHosts = (addr: string) => {
+    if (!selected || selected.id !== 'imap') return;
+    const domain = addr.split('@')[1]?.trim().toLowerCase();
+    if (!domain || !domain.includes('.')) return;
+    if (!imapHost) setImapHost(`imap.${domain}`);
+    if (!smtpHost) setSmtpHost(`smtp.${domain}`);
+  };
+
+  const buildImapCreds = (): AccountCredentials | null => {
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setError('Enter a valid email address.');
+      return null;
+    }
+    const domain = cleanEmail.split('@')[1]?.trim().toLowerCase() ?? '';
+    const resolvedImap = imapHost.trim() || selected?.imapHost || (domain ? `imap.${domain}` : '');
+    const resolvedSmtp = smtpHost.trim() || selected?.smtpHost || (domain ? `smtp.${domain}` : '');
+    if (!resolvedImap) {
+      setError('IMAP server host is required.');
+      return null;
+    }
+    if (!password) {
+      setError(selected?.appPasswordUrl ? 'Enter your app password.' : 'Enter your mailbox password.');
+      return null;
+    }
+    return {
+      imapHost: resolvedImap,
+      imapPort: Number(imapPort) || 993,
+      smtpHost: resolvedSmtp || resolvedImap,
+      smtpPort: Number(smtpPort) || 587,
+      username: cleanEmail,
+      password,
+    };
+  };
+
+  const startOAuth = async () => {
+    if (!selected || (selected.id !== 'google' && selected.id !== 'microsoft')) return;
     setBusy(true);
     setError(null);
     try {
+      const started = await startAccountOAuth(selected.id);
+      if (typeof window !== 'undefined' && started.authUrl) {
+        window.location.assign(started.authUrl);
+      }
+    } catch (cause) {
+      const message = cause instanceof ApiError || cause instanceof Error ? cause.message : 'OAuth sign-in failed';
+      setError(message);
+      notify(message, 'error');
+      setBusy(false);
+    }
+  };
+
+  const runTest = async () => {
+    if (testing || busy) return;
+    setError(null);
+    setTestOk(null);
+    const creds = buildImapCreds();
+    if (!creds) return;
+    setTesting(true);
+    try {
+      const out = await testAccountConnection({ provider: 'CUSTOM_IMAP', credentials: creds });
+      if (out.ok) setTestOk('Connection verified — IMAP & SMTP reachable.');
+      else setError(out.imap?.error || out.smtp?.error || out.message || 'Could not reach mail server.');
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Connection test failed.');
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const submit = useCallback(async () => {
+    if (busy || !selected) return;
+    setError(null);
+    setTestOk(null);
+    const creds = buildImapCreds();
+    if (!creds) return;
+    setBusy(true);
+    try {
       const account = await connectAccount({
-        provider,
+        provider: 'CUSTOM_IMAP',
         email: email.trim(),
         displayName: displayName.trim() || email.trim(),
-        credentials,
+        credentials: creds,
       });
       onConnected(account);
     } catch (cause) {
-      const message =
-        cause instanceof ApiError || cause instanceof Error ? cause.message : 'Connection failed';
+      const message = cause instanceof ApiError || cause instanceof Error ? cause.message : 'Connection failed';
       setError(message);
       notify(message, 'error');
     } finally {
       setBusy(false);
     }
-  }, [busy, displayName, email, imapHost, notify, onConnected, password, provider, secretField, smtpHost, username]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [busy, displayName, email, imapHost, imapPort, notify, onConnected, password, selected, smtpHost, smtpPort]);
 
   const panelRef = useRef<HTMLDivElement | null>(null);
   const busyRef = useRef(busy);
@@ -2640,161 +2874,218 @@ function ConnectModal({ onClose, onConnected, notify }: ConnectModalProps) {
     if (!busyRef.current) onClose();
   });
 
+  const canOAuth = Boolean(selected && (selected.id === 'google' || selected.id === 'microsoft') && selected.oauthEnabled);
+
   return (
     <div className="overlay" role="presentation" onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
-      <div ref={panelRef} tabIndex={-1} className="modal narrow" role="dialog" aria-modal="true" aria-label="Connect mail account">
+      <div ref={panelRef} tabIndex={-1} className="modal narrow" role="dialog" aria-modal="true" aria-label="Add mail account">
         <div className="modal-head">
-          <h2 className="modal-title">Connect account</h2>
+          <h2 className="modal-title">{selected ? selected.label : 'Add account'}</h2>
           <button type="button" className="act" onClick={onClose} aria-label="Close">
             <X size={16} aria-hidden />
           </button>
         </div>
-        <form
-          noValidate
-          className="modal-form"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit();
-          }}
-        >
-        <div className="modal-body">
-          <div className="field">
-            <label htmlFor="connect-provider">Provider</label>
-            <select
-              id="connect-provider"
-              className="select"
-              value={provider}
-              onChange={(event) => setProvider(event.target.value as MailProviderType)}
-            >
-              {PROVIDERS.map((item) => (
-                <option key={item.value} value={item.value}>
-                  {item.label}
-                </option>
+
+        {!selected ? (
+          <div className="modal-body">
+            <p className="hint" style={{ marginTop: 0 }}>
+              Link another mailbox to manage all your emails under your primary QuantMail account.
+            </p>
+            <div className="connect-providers">
+              {presets.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="connect-provider-card"
+                  onClick={() => pickPreset(preset)}
+                >
+                  <span className="connect-provider-badge" aria-hidden>
+                    {providerGlyph(preset.id)}
+                  </span>
+                  <span className="connect-provider-meta">
+                    <strong>{preset.label}</strong>
+                    <span>
+                      {preset.oauthEnabled
+                        ? '1-click sign-in'
+                        : preset.id === 'imap'
+                          ? 'Work or custom IMAP / SMTP server'
+                          : 'Email & App Password (auto-configured)'}
+                    </span>
+                  </span>
+                  <ChevronRight size={16} aria-hidden style={{ color: 'var(--dim)' }} />
+                </button>
               ))}
-            </select>
-          </div>
-          <div className="field">
-            <label htmlFor="connect-email">Email address</label>
-            <input
-              id="connect-email"
-              className="input"
-              value={email}
-              onChange={(event) => setEmail(event.target.value)}
-              placeholder="founder@quantmail.in"
-              autoComplete="off"
-              spellCheck={false}
-            />
-          </div>
-          <div className="field">
-            <label htmlFor="connect-name">Display name</label>
-            <input
-              id="connect-name"
-              className="input"
-              value={displayName}
-              onChange={(event) => setDisplayName(event.target.value)}
-              placeholder="Founder"
-              autoComplete="off"
-            />
-          </div>
-
-          {provider === 'QUANT_MOX' || provider === 'GMAIL_OAUTH' || provider === 'OUTLOOK_GRAPH' ? (
-            // Chrome wants a username before any password field in a form; type="hidden" is ignored.
-            <input type="text" hidden readOnly autoComplete="username" value={email} tabIndex={-1} aria-hidden />
-          ) : null}
-
-          {provider === 'QUANT_MOX' ? (
-            <div className="field">
-              <label htmlFor="connect-mox">Mox WebAPI key</label>
-              <input
-                id="connect-mox"
-                className="input mono"
-                type="password"
-                value={secretField}
-                onChange={(event) => setSecretField(event.target.value)}
-                autoComplete="off"
-              />
             </div>
-          ) : null}
+            <p className="hint">Credentials are encrypted with AES-256-GCM under your QuantMail account.</p>
+          </div>
+        ) : (
+          <form
+            noValidate
+            className="modal-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit();
+            }}
+          >
+            <div className="modal-body">
+              <button
+                type="button"
+                className="connect-back-btn"
+                onClick={() => {
+                  setSelected(null);
+                  setError(null);
+                  setTestOk(null);
+                }}
+              >
+                <ChevronLeft size={14} aria-hidden />
+                All providers
+              </button>
 
-          {provider === 'GMAIL_OAUTH' || provider === 'OUTLOOK_GRAPH' ? (
-            <div className="field">
-              <label htmlFor="connect-token">OAuth access token</label>
-              <input
-                id="connect-token"
-                className="input mono"
-                type="password"
-                value={secretField}
-                onChange={(event) => setSecretField(event.target.value)}
-                autoComplete="off"
-              />
-            </div>
-          ) : null}
+              {canOAuth ? (
+                <button
+                  type="button"
+                  className="btn primary"
+                  style={{ width: '100%', minHeight: 44 }}
+                  disabled={busy}
+                  onClick={() => void startOAuth()}
+                >
+                  {busy ? <span className="spinner" aria-hidden /> : null}
+                  Continue with {selected.id === 'google' ? 'Google' : 'Microsoft'}
+                </button>
+              ) : selected.id === 'google' || selected.id === 'microsoft' ? (
+                <div className="connect-oauth-note">
+                  Direct 1-click {selected.id === 'google' ? 'Google' : 'Microsoft'} sign-in unlocks as soon as OAuth keys are configured on this server. Connect now with your App Password — server settings are pre-filled automatically.
+                </div>
+              ) : null}
 
-          {provider === 'CUSTOM_IMAP' ? (
-            <>
-              <div className="form-grid">
-                <div className="field">
-                  <label htmlFor="connect-imap">IMAP host</label>
-                  <input
-                    id="connect-imap"
-                    className="input mono"
-                    value={imapHost}
-                    onChange={(event) => setImapHost(event.target.value)}
-                    placeholder="imap.example.com"
-                    spellCheck={false}
-                  />
-                </div>
-                <div className="field">
-                  <label htmlFor="connect-smtp">SMTP host</label>
-                  <input
-                    id="connect-smtp"
-                    className="input mono"
-                    value={smtpHost}
-                    onChange={(event) => setSmtpHost(event.target.value)}
-                    placeholder="smtp.example.com"
-                    spellCheck={false}
-                  />
-                </div>
-              </div>
               <div className="field">
-                <label htmlFor="connect-user">Username</label>
+                <label htmlFor="connect-email">Email address</label>
                 <input
-                  id="connect-user"
+                  id="connect-email"
                   className="input"
-                  value={username}
-                  onChange={(event) => setUsername(event.target.value)}
-                  autoComplete="username"
+                  type="email"
+                  value={email}
+                  onChange={(event) => setEmail(event.target.value)}
+                  onBlur={() => deriveHosts(email)}
+                  placeholder={selected.id === 'google' ? 'you@gmail.com' : selected.id === 'microsoft' ? 'you@outlook.com' : 'you@domain.com'}
+                  autoComplete="email"
                   spellCheck={false}
                 />
               </div>
-              <div className="field">
-                <label htmlFor="connect-pass">Password</label>
-                <input
-                  id="connect-pass"
-                  className="input"
-                  type="password"
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                  autoComplete="new-password"
-                />
-              </div>
-            </>
-          ) : null}
 
-          <p className="hint">Credentials are sealed with AES-256-GCM and bound to this owner scope.</p>
-          {error ? <div className="inline-error">{error}</div> : null}
-        </div>
-        <div className="modal-foot">
-          <button type="submit" className="btn primary" disabled={busy}>
-            {busy ? <span className="spinner" aria-hidden /> : null}
-            Connect
-          </button>
-          <span className="act-spacer" />
-          <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
-            Cancel
-          </button>
-        </div>
-        </form>
+              <div className="field">
+                <label htmlFor="connect-pass">
+                  {selected.appPasswordUrl ? 'App password' : 'Password'}
+                </label>
+                <div className="connect-pw-wrap">
+                  <input
+                    id="connect-pass"
+                    className="input"
+                    type={showPassword ? 'text' : 'password'}
+                    value={password}
+                    onChange={(event) => setPassword(event.target.value)}
+                    placeholder={selected.appPasswordUrl ? '16-character app password' : 'Mailbox password'}
+                    autoComplete="new-password"
+                  />
+                  <button
+                    type="button"
+                    className="connect-pw-toggle"
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    onClick={() => setShowPassword((v) => !v)}
+                  >
+                    {showPassword ? <EyeOff size={15} aria-hidden /> : <Eye size={15} aria-hidden />}
+                  </button>
+                </div>
+                {selected.appPasswordUrl ? (
+                  <a
+                    href={selected.appPasswordUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="hint"
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: 'var(--brand-hover)' }}
+                  >
+                    Create an App Password
+                    <ExternalLink size={11} aria-hidden />
+                  </a>
+                ) : null}
+              </div>
+
+              <details className="connect-details" open={selected.id === 'imap'}>
+                <summary>Server settings {selected.id === 'imap' ? '' : '(auto-filled)'}</summary>
+                <div className="form-grid">
+                  <div className="field">
+                    <label htmlFor="connect-imap">IMAP host</label>
+                    <input
+                      id="connect-imap"
+                      className="input mono"
+                      value={imapHost}
+                      onChange={(event) => setImapHost(event.target.value)}
+                      placeholder="imap.example.com"
+                      spellCheck={false}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="connect-imap-port">IMAP port</label>
+                    <input
+                      id="connect-imap-port"
+                      className="input mono"
+                      value={imapPort}
+                      onChange={(event) => setImapPort(event.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="connect-smtp">SMTP host</label>
+                    <input
+                      id="connect-smtp"
+                      className="input mono"
+                      value={smtpHost}
+                      onChange={(event) => setSmtpHost(event.target.value)}
+                      placeholder="smtp.example.com"
+                      spellCheck={false}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="connect-smtp-port">SMTP port</label>
+                    <input
+                      id="connect-smtp-port"
+                      className="input mono"
+                      value={smtpPort}
+                      onChange={(event) => setSmtpPort(event.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="field" style={{ marginTop: 8 }}>
+                  <label htmlFor="connect-name">Display name (optional)</label>
+                  <input
+                    id="connect-name"
+                    className="input"
+                    value={displayName}
+                    onChange={(event) => setDisplayName(event.target.value)}
+                    placeholder="Personal Gmail"
+                    autoComplete="off"
+                  />
+                </div>
+              </details>
+
+              {testOk ? <div className="connect-ok">{testOk}</div> : null}
+              {error ? <div className="inline-error">{error}</div> : null}
+            </div>
+            <div className="modal-foot">
+              <button type="submit" className="btn primary" disabled={busy || testing}>
+                {busy ? <span className="spinner" aria-hidden /> : null}
+                Connect
+              </button>
+              <button type="button" className="btn ghost" onClick={() => void runTest()} disabled={busy || testing}>
+                {testing ? <span className="spinner" aria-hidden /> : null}
+                Test connection
+              </button>
+              <span className="act-spacer" />
+              <button type="button" className="btn ghost" onClick={onClose} disabled={busy}>
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </div>
   );

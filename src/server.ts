@@ -31,7 +31,8 @@ import {
   type QuantIdOptions,
 } from './quant-id/config.js';
 import { listPortalActivity, readAvatar } from './quant-id/account-portal.js';
-import { createAiMailAssistant, handleAiMailRequest } from './ai-mail-assistant.js';
+import { createAiMailAssistant, handleAiMailRequest, type QuantyChatWorkspaceContext } from './ai-mail-assistant.js';
+import { AccountOAuthError, AccountOAuthManager, isOAuthProviderId } from './account-oauth.js';
 import { handlePushRequest, notifyNewMail, PushTokenStore } from './push-notifications.js';
 import {
   evaluateDomainDnsRecords,
@@ -2850,6 +2851,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   };
 
   const aiAssistant = createAiMailAssistant();
+  const accountOAuth = new AccountOAuthManager();
   const addressOf = (entry: { name?: string; address: string }): string => {
     const name = entry.name?.trim();
     return name ? `${name} <${entry.address}>` : entry.address;
@@ -2871,6 +2873,80 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         subject: message.subject,
         body: message.body,
       })),
+    };
+  };
+  /** Owner-scoped live workspace snapshot for conversational POST /v1/ai/chat. */
+  const loadAiWorkspaceContext = (
+    ownerId: string,
+    activeThreadId?: string,
+    module?: string,
+  ): QuantyChatWorkspaceContext => {
+    ensureOwnerLoaded(ownerId);
+    const loadedActive = activeThreadId ? loadAiThread(ownerId, activeThreadId) : null;
+    const recentThreads = inbox.listThreads({ ownerId, folder: 'INBOX', limit: 12 }).map((t) => ({
+      threadId: t.threadId,
+      subject: t.subject,
+      primarySender: t.primarySender,
+      unread: t.unread,
+      lastMessageAt: t.lastMessageAt,
+      snippet: t.snippet,
+      hasAttachments: Boolean(t.hasAttachments),
+    }));
+    const nowMs = Date.now();
+    let upcomingEvents: QuantyChatWorkspaceContext['upcomingEvents'] = [];
+    try {
+      const evs = calendarRoutes.listEvents(ownerId, {
+        start: new Date(nowMs).toISOString(),
+        end: new Date(nowMs + 7 * 86_400_000).toISOString(),
+      });
+      upcomingEvents = evs.slice(0, 10).map((ev) => ({
+        id: ev.id,
+        title: ev.title,
+        start: ev.occurrenceStart,
+        end: ev.occurrenceEnd,
+        ...(ev.location ? { location: ev.location } : {}),
+      }));
+    } catch {
+      upcomingEvents = [];
+    }
+    let recentFiles: QuantyChatWorkspaceContext['recentFiles'] = [];
+    try {
+      const fileOut = filesRoutes.listFiles(ownerId, { limit: 8 });
+      recentFiles = fileOut.files.map((f) => ({
+        id: f.id,
+        filename: f.filename,
+        kind: f.kind,
+        sizeBytes: f.sizeBytes,
+        threadId: f.threadId,
+      }));
+    } catch {
+      recentFiles = [];
+    }
+    let contactsCount = 0;
+    let recentContacts: QuantyChatWorkspaceContext['recentContacts'] = [];
+    try {
+      const peopleOut = peopleRoutes.listContacts(ownerId, { limit: 10 });
+      contactsCount = peopleOut.total;
+      recentContacts = peopleOut.contacts.map((c) => {
+        const primaryEmail = c.emails[0]?.address;
+        return {
+          id: c.id,
+          displayName: c.displayName || primaryEmail || 'Contact',
+          ...(primaryEmail ? { email: primaryEmail } : {}),
+        };
+      });
+    } catch {
+      contactsCount = 0;
+      recentContacts = [];
+    }
+    return {
+      ...(module ? { module } : {}),
+      ...(loadedActive && activeThreadId ? { activeThread: { ...loadedActive, threadId: activeThreadId } } : {}),
+      recentThreads,
+      upcomingEvents,
+      recentFiles,
+      contactsCount,
+      recentContacts,
     };
   };
 
@@ -3003,7 +3079,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       let authenticatedApiKey: ApiKeyRecord | undefined = undefined;
       let authenticatedSessionToken: string | undefined = undefined;
 
-      const isPublicAuthRoute = pathname.startsWith('/v1/auth/') && pathname !== '/v1/auth/me';
+      const isOAuthCallbackRoute =
+        method === 'GET' && /^\/v1\/accounts\/oauth\/(google|microsoft)\/callback$/.test(pathname);
+      const isPublicAuthRoute = (pathname.startsWith('/v1/auth/') && pathname !== '/v1/auth/me') || isOAuthCallbackRoute;
 
       // On the Mox webhook routes the Authorization header carries the webhook secret, which the
       // route handler checks itself. It is not a session or API key, so do not parse it as one.
@@ -3167,12 +3245,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
-      // Quanty AI routes: /v1/ai/{summarize-thread,draft-assist,smart-search}.
+      // Quanty AI routes: /v1/ai/{summarize-thread,draft-assist,smart-search,chat}.
       if (pathname === '/v1/ai' || pathname.startsWith('/v1/ai/')) {
         const ownerId = authenticatedOwnerId ?? null;
         const handled = await handleAiMailRequest(req, res, pathname, {
           ownerId,
           loadThread: loadAiThread,
+          loadWorkspaceContext: loadAiWorkspaceContext,
           assistant: aiAssistant,
         });
         if (handled) return;
@@ -3986,6 +4065,77 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             return;
           }
           throw err;
+        }
+        return;
+      }
+
+      // GET /v1/accounts/providers
+      if (method === 'GET' && pathname === '/v1/accounts/providers') {
+        sendJson(res, 200, { providers: accountOAuth.listProviders() });
+        return;
+      }
+
+      // POST /v1/accounts/oauth/:provider/start
+      const oauthStartMatch = /^\/v1\/accounts\/oauth\/([^/]+)\/start$/.exec(pathname);
+      if (method === 'POST' && oauthStartMatch) {
+        const providerParam = decodeURIComponent(oauthStartMatch[1] ?? '').toLowerCase();
+        if (!isOAuthProviderId(providerParam)) {
+          throw new QuantMailServerError('INVALID_OAUTH_PROVIDER', 'Supported OAuth providers: google, microsoft', 400);
+        }
+        if (!authenticatedOwnerId) {
+          throw new QuantMailServerError('UNAUTHORIZED', 'Authentication required', 401);
+        }
+        const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0]?.trim() || 'https';
+        const host = String(req.headers['x-forwarded-host'] || req.headers['host'] || 'quantmail.in').split(',')[0]?.trim() || 'quantmail.in';
+        const inferredOrigin = `${proto}://${host}`;
+        try {
+          const started = accountOAuth.startOAuth(providerParam, authenticatedOwnerId, inferredOrigin);
+          sendJson(res, 200, { ok: true, provider: started.provider, authUrl: started.authUrl });
+        } catch (err) {
+          if (err instanceof AccountOAuthError) {
+            sendJson(res, err.statusCode, { error: { code: err.code, message: err.message } });
+            return;
+          }
+          throw err;
+        }
+        return;
+      }
+
+      // GET /v1/accounts/oauth/:provider/callback (browser redirect authenticated by one-time state)
+      const oauthCbMatch = /^\/v1\/accounts\/oauth\/([^/]+)\/callback$/.exec(pathname);
+      if (method === 'GET' && oauthCbMatch) {
+        const providerParam = decodeURIComponent(oauthCbMatch[1] ?? '').toLowerCase();
+        if (!isOAuthProviderId(providerParam)) {
+          res.writeHead(302, { location: '/?oauthError=INVALID_PROVIDER' });
+          res.end();
+          return;
+        }
+        const providerErr = parsedUrl.searchParams.get('error');
+        if (providerErr) {
+          res.writeHead(302, { location: `/?oauthError=${encodeURIComponent(providerErr.slice(0, 64))}` });
+          res.end();
+          return;
+        }
+        const code = parsedUrl.searchParams.get('code') ?? '';
+        const state = parsedUrl.searchParams.get('state') ?? '';
+        try {
+          const completed = await accountOAuth.completeOAuth(providerParam, code, state);
+          const account = accountSync.connectAccount({
+            ownerId: completed.ownerId,
+            provider: completed.provider,
+            email: completed.email,
+            displayName: completed.displayName,
+            credentials: completed.credentials,
+          });
+          persistAccount(account);
+          res.writeHead(302, {
+            location: `/?connected=${encodeURIComponent(providerParam)}&account=${encodeURIComponent(account.email)}`,
+          });
+          res.end();
+        } catch (err) {
+          const codeOut = err instanceof AccountOAuthError ? err.code : 'OAUTH_FAILED';
+          res.writeHead(302, { location: `/?oauthError=${encodeURIComponent(codeOut)}` });
+          res.end();
         }
         return;
       }

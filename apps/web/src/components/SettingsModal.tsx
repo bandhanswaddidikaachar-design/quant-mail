@@ -46,7 +46,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { getStoredUser, type AuthUser } from '@/lib/api';
+import { disconnectAccount, getStoredUser, syncAccount, type AuthUser } from '@/lib/api';
 import { resolveHoverActions, shortcutsEnabled } from '@/lib/api-mail';
 import {
   applyLanguage,
@@ -274,6 +274,7 @@ export interface SettingsModalProps {
   accounts: SettingsAccount[];
   onSignOut?: () => void;
   onAddAccount?: () => void;
+  onAccountsChange?: () => void;
   /** Called with the server's merged prefs after every successful save. */
   onPrefsChange?: (prefs: MailPrefs) => void;
   /** Called after a label is created, renamed, recoloured or deleted. */
@@ -448,6 +449,7 @@ export default function SettingsModal({
   accounts,
   onSignOut,
   onAddAccount,
+  onAccountsChange,
   onPrefsChange,
   onLabelsChange,
   initialPage,
@@ -990,36 +992,93 @@ export default function SettingsModal({
 
   const renderCustomDomain = () => <CustomDomainWizard />;
 
-  const renderAccounts = () => (
-    <>
-      {accounts.length === 0 ? (
-        <div className="qs-empty">No mail accounts connected.</div>
-      ) : (
-        accounts.map((account) => (
-          <div className="qs-account-row" key={account.accountId}>
-            <span className="qs-avatar" aria-hidden>
-              {initialsOf(account.displayName || account.email)}
-            </span>
-            <div className="meta">
-              <div>{account.email}</div>
-              <div>{providerName(account.provider)}</div>
-            </div>
-            {account.status && account.status !== 'CONNECTED' ? (
-              <span className="qs-status error">{account.status === 'SYNC_ERROR' ? 'Sync error' : 'Disconnected'}</span>
-            ) : null}
+  const renderAccounts = () => {
+    const sovereignEmail = handle ? `${handle.toLowerCase()}@quantmail.in` : '';
+    const primary =
+      accounts.find((a) => a.provider === 'QUANT_MOX' && sovereignEmail && a.email.toLowerCase() === sovereignEmail) ??
+      accounts.find((a) => a.provider === 'QUANT_MOX') ??
+      null;
+    const linked = accounts.filter((a) => !primary || a.accountId !== primary.accountId);
+    const primaryEmail = primary?.email || address || sovereignEmail;
+
+    return (
+      <>
+        <div className="qs-section-title">Primary account</div>
+        <div className="qs-account-row">
+          <span className="qs-avatar" aria-hidden>
+            {initialsOf(primary?.displayName || displayName || primaryEmail)}
+          </span>
+          <div className="meta">
+            <div>{primaryEmail || 'Primary mailbox'}</div>
+            <div>Controls connected accounts &amp; Quanty MCP permissions</div>
           </div>
-        ))
-      )}
-      {onAddAccount ? (
-        <div style={{ marginTop: 12 }}>
-          <button type="button" className="qs-btn" onClick={onAddAccount}>
-            <Plus aria-hidden />
-            Add account
-          </button>
+          <span className="qa-role-pill">Primary</span>
         </div>
-      ) : null}
-    </>
-  );
+
+        <div className="qs-section-title" style={{ marginTop: 18 }}>
+          Connected accounts
+        </div>
+        {linked.length === 0 ? (
+          <div className="qs-empty">
+            Connect Gmail, Outlook, iCloud, or IMAP mailboxes to control them under this QuantMail account.
+          </div>
+        ) : (
+          linked.map((account) => (
+            <div className="qs-account-row" key={account.accountId}>
+              <span className="qs-avatar" aria-hidden>
+                {initialsOf(account.displayName || account.email)}
+              </span>
+              <div className="meta">
+                <div>{account.email}</div>
+                <div>{providerName(account.provider)}</div>
+              </div>
+              {account.status && account.status !== 'CONNECTED' ? (
+                <span className="qs-status error">{account.status === 'SYNC_ERROR' ? 'Sync error' : 'Disconnected'}</span>
+              ) : null}
+              <div className="qs-account-actions">
+                <button
+                  type="button"
+                  className="qs-btn sm"
+                  onClick={() => {
+                    void syncAccount(account.accountId)
+                      .then(() => {
+                        showToast(`Synced ${account.email}`, 'ok');
+                        onAccountsChange?.();
+                      })
+                      .catch((err) => showToast(err instanceof Error ? err.message : 'Sync failed', 'error'));
+                  }}
+                >
+                  Sync
+                </button>
+                <button
+                  type="button"
+                  className="qs-btn sm danger"
+                  onClick={() => {
+                    void disconnectAccount(account.accountId)
+                      .then(() => {
+                        showToast(`Disconnected ${account.email}`, 'ok');
+                        onAccountsChange?.();
+                      })
+                      .catch((err) => showToast(err instanceof Error ? err.message : 'Disconnect failed', 'error'));
+                  }}
+                >
+                  Remove
+                </button>
+              </div>
+            </div>
+          ))
+        )}
+        {onAddAccount ? (
+          <div style={{ marginTop: 12 }}>
+            <button type="button" className="qs-btn primary" onClick={onAddAccount}>
+              <Plus aria-hidden />
+              Add account
+            </button>
+          </div>
+        ) : null}
+      </>
+    );
+  };
 
   /* ---------------- General ---------------- */
 

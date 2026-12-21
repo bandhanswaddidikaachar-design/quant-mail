@@ -274,3 +274,101 @@ export async function smartSearchWithQuanty(query: string): Promise<QuantySmartS
   if (typeof parsed['beforeDate'] === 'string' && parsed['beforeDate'].trim()) result.beforeDate = parsed['beforeDate'].trim();
   return result;
 }
+
+export interface QuantyChatMessage {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface QuantyChatSource {
+  kind: 'thread' | 'event' | 'file';
+  id: string;
+  title: string;
+  subtitle?: string;
+}
+
+export interface QuantyChatDraft {
+  to?: string;
+  subject: string;
+  body: string;
+}
+
+export interface QuantyChatSuccess {
+  ok: true;
+  reply: string;
+  sources: QuantyChatSource[];
+  draft?: QuantyChatDraft;
+  detectedEvents: QuantyDetectedEvent[];
+  detectedOtp: string | null;
+  searchQuery?: string;
+  followUps: string[];
+}
+
+export type QuantyChatResult = QuantyChatSuccess | QuantyAiFailure;
+
+export async function chatWithQuanty(input: {
+  messages: QuantyChatMessage[];
+  activeThreadId?: string;
+  module?: string;
+}): Promise<QuantyChatResult> {
+  const payload: {
+    messages: QuantyChatMessage[];
+    activeThreadId?: string;
+    module?: string;
+  } = {
+    messages: input.messages.slice(-20),
+    ...(input.activeThreadId ? { activeThreadId: input.activeThreadId } : {}),
+    ...(input.module ? { module: input.module } : {}),
+  };
+  const outcome = await aiPost('/v1/ai/chat', payload);
+  if (!outcome.ok) return toPublicFailure(outcome.failure);
+  const parsed = outcome.parsed;
+  if (!isRecord(parsed) || parsed['ok'] !== true || typeof parsed['reply'] !== 'string' || !parsed['reply'].trim()) {
+    return unavailableFailure();
+  }
+
+  const sources: QuantyChatSource[] = [];
+  if (Array.isArray(parsed['sources'])) {
+    for (const item of parsed['sources']) {
+      if (!isRecord(item)) continue;
+      const kind = item['kind'];
+      if (kind !== 'thread' && kind !== 'event' && kind !== 'file') continue;
+      if (typeof item['id'] !== 'string' || !item['id'].trim()) continue;
+      if (typeof item['title'] !== 'string' || !item['title'].trim()) continue;
+      sources.push({
+        kind,
+        id: item['id'].trim(),
+        title: item['title'].trim(),
+        ...(typeof item['subtitle'] === 'string' && item['subtitle'].trim() ? { subtitle: item['subtitle'].trim() } : {}),
+      });
+    }
+  }
+
+  let draft: QuantyChatDraft | undefined;
+  if (isRecord(parsed['draft']) && typeof parsed['draft']['body'] === 'string' && parsed['draft']['body'].trim()) {
+    draft = {
+      ...(typeof parsed['draft']['to'] === 'string' && parsed['draft']['to'].trim()
+        ? { to: parsed['draft']['to'].trim() }
+        : {}),
+      subject: typeof parsed['draft']['subject'] === 'string' ? parsed['draft']['subject'].trim() : '',
+      body: parsed['draft']['body'].trim(),
+    };
+  }
+
+  const followUps = Array.isArray(parsed['followUps'])
+    ? parsed['followUps'].filter((item): item is string => typeof item === 'string' && item.trim().length > 0).slice(0, 3)
+    : [];
+
+  return {
+    ok: true,
+    reply: parsed['reply'].trim(),
+    sources,
+    ...(draft ? { draft } : {}),
+    detectedEvents: normalizeEvents(parsed['detectedEvents']),
+    detectedOtp: typeof parsed['detectedOtp'] === 'string' && parsed['detectedOtp'].trim() ? parsed['detectedOtp'].trim() : null,
+    ...(typeof parsed['searchQuery'] === 'string' && parsed['searchQuery'].trim()
+      ? { searchQuery: parsed['searchQuery'].trim() }
+      : {}),
+    followUps,
+  };
+}

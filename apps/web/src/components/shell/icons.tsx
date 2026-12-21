@@ -8,12 +8,25 @@ export const MODULE_LABEL: Record<SuiteModule, string> = {
   files: 'Files',
 };
 
-/** Unified flagship QuantMail squircle mark: sapphire Q-orbit wrapping a precision envelope. */
-export function QuantMailLogo({ size = 24, className }: { size?: number; className?: string }) {
+/**
+ * Bespoke Hermes-inspired celestial astrolabe emblem for QuantMail.
+ * Pure vector geometry with subtle orbital rotation and polar star pulse
+ * (disabled automatically under prefers-reduced-motion).
+ */
+export function QuantMailLogo({
+  size = 24,
+  className,
+  animated = true,
+}: {
+  size?: number;
+  className?: string;
+  animated?: boolean;
+}) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const bgId = `qm-bg-${uid}`;
-  const orbitId = `qm-orbit-${uid}`;
-  const glowId = `qm-glow-${uid}`;
+  const metalId = `qm-metal-${uid}`;
+  const wingId = `qm-wing-${uid}`;
+  const starId = `qm-star-${uid}`;
+  const auraId = `qm-aura-${uid}`;
   return (
     <svg
       width={size}
@@ -25,51 +38,177 @@ export function QuantMailLogo({ size = 24, className }: { size?: number; classNa
       fill="none"
     >
       <defs>
-        <radialGradient id={bgId} cx="50%" cy="18%" r="82%">
-          <stop offset="0" stopColor="#1A3260" />
-          <stop offset="0.58" stopColor="#0E1729" />
-          <stop offset="1" stopColor="#080B12" />
+        <radialGradient id={auraId} cx="50%" cy="46%" r="50%">
+          <stop offset="0" stopColor="#60A5FA" stopOpacity="0.28" />
+          <stop offset="0.65" stopColor="#A78BFA" stopOpacity="0.1" />
+          <stop offset="1" stopColor="#22D3EE" stopOpacity="0" />
         </radialGradient>
-        <linearGradient id={orbitId} x1="88" y1="88" x2="424" y2="424" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#60A5FA" />
-          <stop offset="0.48" stopColor="#3B82F6" />
-          <stop offset="1" stopColor="#22D3EE" />
+        <linearGradient id={metalId} x1="96" y1="64" x2="416" y2="448" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#FDE68A" />
+          <stop offset="0.38" stopColor="#60A5FA" />
+          <stop offset="0.72" stopColor="#38BDF8" />
+          <stop offset="1" stopColor="#C4B5FD" />
         </linearGradient>
-        <linearGradient id={glowId} x1="160" y1="184" x2="352" y2="316" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#FFFFFF" />
-          <stop offset="1" stopColor="#DBEAFE" />
+        <linearGradient id={wingId} x1="112" y1="184" x2="400" y2="336" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#93C5FD" />
+          <stop offset="0.5" stopColor="#E0F2FE" />
+          <stop offset="1" stopColor="#FDE68A" />
+        </linearGradient>
+        <linearGradient id={starId} x1="232" y1="54" x2="280" y2="118" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#FFFBEB" />
+          <stop offset="1" stopColor="#67E8F9" />
         </linearGradient>
       </defs>
-      <rect width="512" height="512" rx="116" fill={`url(#${bgId})`} />
-      <rect
-        x="12"
-        y="12"
-        width="488"
-        height="488"
-        rx="104"
-        stroke="#FFFFFF"
-        strokeOpacity="0.12"
-        strokeWidth="6"
-      />
-      <circle cx="252" cy="240" r="132" stroke={`url(#${orbitId})`} strokeWidth="38" />
-      <path d="M332 320L396 388" stroke={`url(#${orbitId})`} strokeWidth="42" strokeLinecap="round" />
-      <circle cx="360" cy="120" r="18" fill="#22D3EE" />
-      <rect
-        x="176"
-        y="190"
-        width="152"
-        height="100"
-        rx="20"
-        fill="#0A0F1C"
-        stroke={`url(#${glowId})`}
-        strokeWidth="18"
-      />
+
+      {/* Soft ethereal halo (works transparently on dark & light chrome) */}
+      <circle cx="256" cy="256" r="236" fill={`url(#${auraId})`} />
+
+      {/* Outer rotating engraved astrolabe meridian ring & cardinal ticks */}
+      <g className={animated ? 'qm-logo-orbit' : undefined}>
+        <circle
+          cx="256"
+          cy="256"
+          r="214"
+          stroke={`url(#${metalId})`}
+          strokeWidth="12"
+          strokeOpacity="0.88"
+        />
+        <circle
+          cx="256"
+          cy="256"
+          r="190"
+          stroke={`url(#${metalId})`}
+          strokeWidth="5"
+          strokeOpacity="0.46"
+          strokeDasharray="18 22"
+        />
+        <path
+          d="M256 26v30M256 456v30M26 256h30M456 256h30M94 94l22 22M396 396l22 22M418 94l-22 22M116 396l-22 22"
+          stroke={`url(#${metalId})`}
+          strokeWidth="9"
+          strokeLinecap="round"
+          strokeOpacity="0.72"
+        />
+      </g>
+
+      {/* Sacred octagonal / diamond inner seal */}
       <path
-        d="M190 208L252 254L314 208"
-        stroke={`url(#${glowId})`}
-        strokeWidth="18"
+        d="M256 106L388 184L388 328L256 406L124 328L124 184Z"
+        stroke={`url(#${metalId})`}
+        strokeWidth="10"
+        strokeLinejoin="round"
+        strokeOpacity="0.62"
+      />
+
+      {/* Hermes twin winged dispatch sigil + architectural envelope */}
+      <path
+        d="M96 206C136 204 168 222 190 250L128 242C146 264 168 278 192 284L142 292C162 308 186 314 210 310"
+        stroke={`url(#${wingId})`}
+        strokeWidth="16"
         strokeLinecap="round"
         strokeLinejoin="round"
+      />
+      <path
+        d="M416 206C376 204 344 222 322 250L384 242C366 264 344 278 320 284L370 292C350 308 326 314 302 310"
+        stroke={`url(#${wingId})`}
+        strokeWidth="16"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M196 218H316C326 218 334 226 334 236V308C334 318 326 326 316 326H196C186 326 178 318 178 308V236C178 226 186 218 196 218Z"
+        stroke={`url(#${metalId})`}
+        strokeWidth="16"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M188 232L256 284L324 232"
+        stroke={`url(#${wingId})`}
+        strokeWidth="16"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {/* Luminous polar beacon star */}
+      <path
+        className={animated ? 'qm-logo-star' : undefined}
+        d="M256 54Q264 82 292 90Q264 98 256 126Q248 98 220 90Q248 82 256 54Z"
+        fill={`url(#${starId})`}
+      />
+    </svg>
+  );
+}
+
+/**
+ * Mystical Quanty celestial Q-orbit sigil inspired by Hermes / quanty-agent.
+ * Pure vector code with hairline spinning astrolabe ring and ember-cyan star.
+ */
+export function QuantyMark({
+  size = 20,
+  className,
+  animated = true,
+}: {
+  size?: number;
+  className?: string;
+  animated?: boolean;
+}) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const ringId = `qy-ring-${uid}`;
+  const slashId = `qy-slash-${uid}`;
+  const starId = `qy-star-${uid}`;
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 512 512"
+      className={className}
+      aria-hidden="true"
+      focusable="false"
+      fill="none"
+    >
+      <defs>
+        <linearGradient id={ringId} x1="96" y1="96" x2="392" y2="392" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#22D3EE" />
+          <stop offset="0.52" stopColor="#818CF8" />
+          <stop offset="1" stopColor="#C4B5FD" />
+        </linearGradient>
+        <linearGradient id={slashId} x1="290" y1="290" x2="404" y2="404" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#FDE68A" />
+          <stop offset="0.5" stopColor="#FB923C" />
+          <stop offset="1" stopColor="#F472B6" />
+        </linearGradient>
+        <linearGradient id={starId} x1="364" y1="68" x2="444" y2="148" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#FFFFFF" />
+          <stop offset="1" stopColor="#67E8F9" />
+        </linearGradient>
+      </defs>
+      <g className={animated ? 'qm-logo-orbit' : undefined}>
+        <circle
+          cx="256"
+          cy="256"
+          r="214"
+          stroke={`url(#${ringId})`}
+          strokeWidth="12"
+          strokeDasharray="34 28"
+          strokeOpacity="0.65"
+        />
+      </g>
+      <path
+        d="M262 364A120 120 0 1 1 364 268"
+        stroke={`url(#${ringId})`}
+        strokeWidth="44"
+        strokeLinecap="round"
+      />
+      <path
+        d="M300 300L392 392"
+        stroke={`url(#${slashId})`}
+        strokeWidth="44"
+        strokeLinecap="round"
+      />
+      <path
+        className={animated ? 'qm-quanty-star' : undefined}
+        d="M404 68Q412 100 444 108Q412 116 404 148Q396 116 364 108Q396 100 404 68Z"
+        fill={`url(#${starId})`}
       />
     </svg>
   );

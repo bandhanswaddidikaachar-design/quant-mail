@@ -1,57 +1,53 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUp,
+  Calendar,
   CalendarPlus,
   Check,
+  ChevronDown,
   Copy,
-  ExternalLink,
   FileText,
   Loader2,
   Mail,
-  RefreshCw,
+  RotateCcw,
   Search,
   Send,
-  Sparkles,
-  Wand2,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import {
-  assistDraftWithQuanty,
-  smartSearchWithQuanty,
-  summarizeThreadWithQuanty,
-  type DraftAssistMode,
+  chatWithQuanty,
+  type QuantyChatDraft,
+  type QuantyChatMessage,
+  type QuantyChatSource,
   type QuantyDetectedEvent,
-  type QuantySmartSearchSuccess,
-  type QuantyThreadSummarySuccess,
 } from '@/lib/api-ai';
 import { callMcpTool } from '@/lib/api-mcp';
 import type { SuiteModule } from '@/lib/app-shell';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 import type { ComposePrefill } from './ComposeModal';
+import { QuantyMark } from './shell/icons';
 import type { NotifyKind } from './ThreadView';
 
-type DrawerTab = 'briefing' | 'thread' | 'search' | 'draft';
-
-interface BriefingData {
-  threads: Array<{ threadId: string; subject: string; primarySender: string; unread: boolean; lastMessageAt: string }>;
-  totalThreads: number;
-  events: Array<{ id: string; title: string; occurrenceStart: string; occurrenceEnd: string; location?: string }>;
-  totalEvents: number;
-  files: Array<{ id: string; filename: string; sizeBytes: number; kind: string; threadId: string }>;
-  totalFiles: number;
+interface ChatTurn {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  sources?: QuantyChatSource[];
+  draft?: QuantyChatDraft;
+  detectedEvents?: QuantyDetectedEvent[];
+  detectedOtp?: string | null;
+  searchQuery?: string;
+  followUps?: string[];
+  error?: boolean;
 }
-
-const DRAFT_MODES: Array<{ value: DraftAssistMode; label: string }> = [
-  { value: 'formal', label: 'Formal' },
-  { value: 'concise', label: 'Concise' },
-  { value: 'friendly', label: 'Friendly' },
-  { value: 'hinglish', label: 'Hinglish' },
-];
 
 export interface QuantyDrawerProps {
   isOpen: boolean;
   onClose: () => void;
+  module?: SuiteModule;
   activeThread?: { threadId: string; subject: string } | null;
   onOpenThread: (threadId: string) => void;
   onApplySearch: (query: string) => void;
@@ -59,19 +55,6 @@ export interface QuantyDrawerProps {
   onNavigateModule: (module: SuiteModule) => void;
   onOpenMcpSettings: () => void;
   notify: (message: string, kind?: NotifyKind) => void;
-}
-
-function fmtTime(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-}
-
-function fmtBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function eventWindow(ev: QuantyDetectedEvent): { start: string; end: string } {
@@ -83,9 +66,66 @@ function eventWindow(ev: QuantyDetectedEvent): { start: string; end: string } {
   };
 }
 
+/** Renders plain text reply safely into paragraphs and bullet lists (no dangerouslySetInnerHTML). */
+function ReplyBody({ text }: { text: string }) {
+  const blocks = useMemo(() => {
+    const out: Array<{ kind: 'p' | 'ul'; items: string[] }> = [];
+    const lines = text.replace(/\r\n?/g, '\n').split('\n');
+    let listBuf: string[] = [];
+    let paraBuf: string[] = [];
+
+    const flushPara = () => {
+      if (paraBuf.length === 0) return;
+      out.push({ kind: 'p', items: [paraBuf.join(' ')] });
+      paraBuf = [];
+    };
+    const flushList = () => {
+      if (listBuf.length === 0) return;
+      out.push({ kind: 'ul', items: listBuf });
+      listBuf = [];
+    };
+
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) {
+        flushPara();
+        flushList();
+        continue;
+      }
+      if (/^[-•*]\s+/.test(line)) {
+        flushPara();
+        listBuf.push(line.replace(/^[-•*]\s+/, ''));
+      } else {
+        flushList();
+        paraBuf.push(line);
+      }
+    }
+    flushPara();
+    flushList();
+    return out;
+  }, [text]);
+
+  return (
+    <div className="qm-chat-prose">
+      {blocks.map((block, idx) =>
+        block.kind === 'ul' ? (
+          <ul key={idx}>
+            {block.items.map((item, i) => (
+              <li key={i}>{item}</li>
+            ))}
+          </ul>
+        ) : (
+          <p key={idx}>{block.items[0]}</p>
+        ),
+      )}
+    </div>
+  );
+}
+
 export default function QuantyDrawer({
   isOpen,
   onClose,
+  module,
   activeThread,
   onOpenThread,
   onApplySearch,
@@ -95,174 +135,182 @@ export default function QuantyDrawer({
   notify,
 }: QuantyDrawerProps) {
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const [tab, setTab] = useState<DrawerTab>('briefing');
-  const [briefing, setBriefing] = useState<BriefingData | null>(null);
-  const [briefingLoading, setBriefingLoading] = useState(false);
-  const [briefingError, setBriefingError] = useState<string | null>(null);
+  const endRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const turnSeqRef = useRef(0);
 
-  const [summary, setSummary] = useState<QuantyThreadSummarySuccess | null>(null);
-  const [summaryOtp, setSummaryOtp] = useState<string | null>(null);
-  const [summaryError, setSummaryError] = useState<string | null>(null);
-  const [summaryLoading, setSummaryLoading] = useState(false);
-  const [savingEventIdx, setSavingEventIdx] = useState<number | null>(null);
-
-  const [searchPrompt, setSearchPrompt] = useState('');
-  const [searchResult, setSearchResult] = useState<QuantySmartSearchSuccess | null>(null);
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const [searchLoading, setSearchLoading] = useState(false);
-
-  const [draftMode, setDraftMode] = useState<DraftAssistMode>('concise');
-  const [draftSubject, setDraftSubject] = useState('');
-  const [draftPrompt, setDraftPrompt] = useState('');
-  const [draftResult, setDraftResult] = useState<{ subject: string; body: string } | null>(null);
-  const [draftError, setDraftError] = useState<string | null>(null);
-  const [draftLoading, setDraftLoading] = useState(false);
-  const [draftSaving, setDraftSaving] = useState(false);
-
+  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const [input, setInput] = useState('');
+  const [sending, setSending] = useState(false);
+  const [lastPrompt, setLastPrompt] = useState<string | null>(null);
+  const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [savingDraftId, setSavingDraftId] = useState<string | null>(null);
+  const [savingEventKey, setSavingEventKey] = useState<string | null>(null);
 
   useDialogFocus(panelRef, onClose, 'button[aria-label="Close Quanty"]', isOpen);
 
-  const loadBriefing = useCallback(async () => {
-    setBriefingLoading(true);
-    setBriefingError(null);
-    try {
-      const [mailRes, calRes, filesRes] = await Promise.all([
-        callMcpTool<{ threads?: BriefingData['threads']; total?: number }>('mail_search', { folder: 'INBOX', limit: 6 }),
-        callMcpTool<{ events?: BriefingData['events']; total?: number }>('calendar_list_events', {}),
-        callMcpTool<{ files?: BriefingData['files']; total?: number }>('files_list', { limit: 5 }),
-      ]);
-      if (!mailRes.ok && !calRes.ok && !filesRes.ok) {
-        setBriefingError(mailRes.message || 'Could not reach QuantMail MCP tools.');
-        return;
-      }
-      setBriefing({
-        threads: mailRes.ok && Array.isArray(mailRes.data?.threads) ? mailRes.data.threads : [],
-        totalThreads: mailRes.ok && typeof mailRes.data?.total === 'number' ? mailRes.data.total : 0,
-        events: calRes.ok && Array.isArray(calRes.data?.events) ? calRes.data.events : [],
-        totalEvents: calRes.ok && typeof calRes.data?.total === 'number' ? calRes.data.total : 0,
-        files: filesRes.ok && Array.isArray(filesRes.data?.files) ? filesRes.data.files : [],
-        totalFiles: filesRes.ok && typeof filesRes.data?.total === 'number' ? filesRes.data.total : 0,
-      });
-    } finally {
-      setBriefingLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
     if (!isOpen) return;
-    void loadBriefing();
-  }, [isOpen, loadBriefing]);
+    const timer = window.setTimeout(() => {
+      endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, turns.length, sending]);
 
-  useEffect(() => {
-    setSummary(null);
-    setSummaryOtp(null);
-    setSummaryError(null);
-  }, [activeThread?.threadId]);
+  const prompts = useMemo(
+    () =>
+      activeThread
+        ? [
+            'Summarize this email & action items',
+            'Draft a concise reply to this thread',
+            'Extract dates, meetings, or OTP codes',
+            'What else is urgent in my inbox?',
+          ]
+        : [
+            'Catch me up on my unread emails',
+            "What's on my calendar this week?",
+            'Find recent emails with attachments',
+            'Help me draft a quick follow-up email',
+          ],
+    [activeThread],
+  );
 
-  const copyText = useCallback(async (key: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600);
-    } catch {
-      notify('Could not copy to clipboard.', 'error');
-    }
-  }, [notify]);
+  const nextId = () => {
+    turnSeqRef.current += 1;
+    return `turn-${turnSeqRef.current}`;
+  };
 
-  const runSummarize = useCallback(async () => {
-    if (!activeThread?.threadId) return;
-    setSummaryLoading(true);
-    setSummaryError(null);
-    setSummary(null);
-    setSummaryOtp(null);
-    try {
-      const res = await summarizeThreadWithQuanty(activeThread.threadId);
-      if (res.detectedOtp) setSummaryOtp(res.detectedOtp);
-      if (res.ok) setSummary(res);
-      else setSummaryError(res.message);
-    } finally {
-      setSummaryLoading(false);
-    }
-  }, [activeThread?.threadId]);
+  const sendMessage = useCallback(
+    async (rawText: string, replaceTrailingError = false) => {
+      const prompt = rawText.trim();
+      if (!prompt || sending) return;
+      setInput('');
+      setLastPrompt(prompt);
 
-  const saveDetectedEvent = useCallback(async (ev: QuantyDetectedEvent, idx: number) => {
-    setSavingEventIdx(idx);
-    try {
-      const win = eventWindow(ev);
-      const outcome = await callMcpTool('calendar_create_event', {
-        title: ev.title,
-        start: win.start,
-        end: win.end,
-        description: ev.dateHint ? `Suggested by Quanty: ${ev.dateHint}` : 'Added from QuantMail thread',
-      });
-      if (outcome.ok) {
-        notify(`Saved "${ev.title}" to Calendar`, 'ok');
-        void loadBriefing();
-      } else {
-        notify(outcome.message, 'error');
+      const baseTurns = replaceTrailingError
+        ? turns.filter((t, i) => !(i === turns.length - 1 && t.error))
+        : turns;
+
+      const userTurn: ChatTurn = { id: nextId(), role: 'user', content: prompt };
+      const historyForApi: QuantyChatMessage[] = [
+        ...baseTurns.filter((t) => !t.error).map((t) => ({ role: t.role, content: t.content })),
+        ...(replaceTrailingError && baseTurns[baseTurns.length - 1]?.role === 'user'
+          ? []
+          : [{ role: 'user' as const, content: prompt }]),
+      ];
+
+      setTurns(replaceTrailingError && baseTurns[baseTurns.length - 1]?.role === 'user' ? baseTurns : [...baseTurns, userTurn]);
+      setSending(true);
+      try {
+        const res = await chatWithQuanty({
+          messages: historyForApi,
+          ...(activeThread?.threadId ? { activeThreadId: activeThread.threadId } : {}),
+          ...(module ? { module } : {}),
+        });
+        if (res.ok) {
+          setTurns((cur) => [
+            ...cur,
+            {
+              id: nextId(),
+              role: 'assistant',
+              content: res.reply,
+              sources: res.sources,
+              draft: res.draft,
+              detectedEvents: res.detectedEvents,
+              detectedOtp: res.detectedOtp,
+              searchQuery: res.searchQuery,
+              followUps: res.followUps,
+            },
+          ]);
+        } else {
+          setTurns((cur) => [
+            ...cur,
+            { id: nextId(), role: 'assistant', content: res.message, error: true },
+          ]);
+        }
+      } finally {
+        setSending(false);
       }
-    } finally {
-      setSavingEventIdx(null);
-    }
-  }, [loadBriefing, notify]);
+    },
+    [activeThread?.threadId, module, sending, turns],
+  );
 
-  const runSmartSearch = useCallback(async () => {
-    const q = searchPrompt.trim();
-    if (!q) return;
-    setSearchLoading(true);
-    setSearchError(null);
-    setSearchResult(null);
-    try {
-      const res = await smartSearchWithQuanty(q);
-      if (res.ok) setSearchResult(res);
-      else setSearchError(res.message);
-    } finally {
-      setSearchLoading(false);
-    }
-  }, [searchPrompt]);
+  const resetChat = useCallback(() => {
+    setTurns([]);
+    setInput('');
+    setLastPrompt(null);
+    setExpandedSources({});
+    inputRef.current?.focus();
+  }, []);
 
-  const runDraft = useCallback(async () => {
-    const prompt = draftPrompt.trim();
-    if (!prompt) return;
-    setDraftLoading(true);
-    setDraftError(null);
-    setDraftResult(null);
-    try {
-      const res = await assistDraftWithQuanty({
-        mode: draftMode,
-        subject: draftSubject.trim(),
-        currentBody: prompt,
-        customPrompt: prompt,
-      });
-      if (res.ok) setDraftResult({ subject: res.subject, body: res.body });
-      else setDraftError(res.message);
-    } finally {
-      setDraftLoading(false);
-    }
-  }, [draftMode, draftPrompt, draftSubject]);
-
-  const saveDraftMcp = useCallback(async () => {
-    if (!draftResult) return;
-    setDraftSaving(true);
-    try {
-      const outcome = await callMcpTool('mail_create_draft', {
-        subject: draftResult.subject,
-        body: draftResult.body,
-      });
-      if (outcome.ok) {
-        notify('Saved draft via QuantMail MCP', 'ok');
-      } else {
-        notify(outcome.message, 'error');
+  const copyText = useCallback(
+    async (key: string, text: string) => {
+      try {
+        await navigator.clipboard.writeText(text);
+        setCopiedKey(key);
+        window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1600);
+      } catch {
+        notify('Could not copy to clipboard.', 'error');
       }
-    } finally {
-      setDraftSaving(false);
-    }
-  }, [draftResult, notify]);
+    },
+    [notify],
+  );
+
+  const saveDraftMcp = useCallback(
+    async (turnId: string, draft: QuantyChatDraft) => {
+      setSavingDraftId(turnId);
+      try {
+        const outcome = await callMcpTool('mail_create_draft', {
+          ...(draft.to ? { to: [draft.to] } : {}),
+          subject: draft.subject,
+          body: draft.body,
+        });
+        if (outcome.ok) notify('Saved draft via QuantMail MCP', 'ok');
+        else notify(outcome.message, 'error');
+      } finally {
+        setSavingDraftId(null);
+      }
+    },
+    [notify],
+  );
+
+  const saveDetectedEvent = useCallback(
+    async (key: string, ev: QuantyDetectedEvent) => {
+      setSavingEventKey(key);
+      try {
+        const win = eventWindow(ev);
+        const outcome = await callMcpTool('calendar_create_event', {
+          title: ev.title,
+          start: win.start,
+          end: win.end,
+          description: ev.dateHint ? `Suggested by Quanty: ${ev.dateHint}` : 'Added from Quanty chat',
+        });
+        if (outcome.ok) notify(`Saved "${ev.title}" to Calendar`, 'ok');
+        else notify(outcome.message, 'error');
+      } finally {
+        setSavingEventKey(null);
+      }
+    },
+    [notify],
+  );
+
+  const openSource = useCallback(
+    (src: QuantyChatSource) => {
+      if (src.kind === 'thread') {
+        onNavigateModule('mail');
+        onOpenThread(src.id);
+      } else if (src.kind === 'event') {
+        onNavigateModule('calendar');
+      } else {
+        onNavigateModule('files');
+      }
+      onClose();
+    },
+    [onClose, onNavigateModule, onOpenThread],
+  );
 
   if (!isOpen) return null;
-
-  const unreadCount = briefing ? briefing.threads.filter((t) => t.unread).length : 0;
 
   return (
     <div
@@ -280,371 +328,355 @@ export default function QuantyDrawer({
         aria-modal="true"
         aria-label="Quanty Assistant"
       >
-        <div className="qm-quanty-head">
-          <span className="qm-quanty-badge" aria-hidden>
-            <Sparkles size={16} />
-          </span>
-          <div className="qm-quanty-head-meta">
-            <h2>Quanty Assistant</h2>
-            <span>Connected via QuantMail MCP</span>
+        <span className="qm-quanty-handle" aria-hidden />
+
+        <header className="qm-quanty-head">
+          <button
+            type="button"
+            className="qm-quanty-icon-btn"
+            onClick={resetChat}
+            disabled={turns.length === 0 && !sending}
+            aria-label="New conversation"
+            title="New conversation"
+          >
+            <RotateCcw size={17} aria-hidden />
+          </button>
+
+          <div className="qm-quanty-head-brand">
+            <QuantyMark size={22} />
+            <h2>Quanty</h2>
+            <span className="qm-quanty-mcp-tag">MCP</span>
           </div>
-          <button type="button" className="qm-quanty-icon-btn" onClick={onClose} aria-label="Close Quanty">
-            <X size={18} aria-hidden />
-          </button>
-        </div>
 
-        <div className="qm-quanty-tabs" role="tablist" aria-label="Quanty tools">
-          <button type="button" role="tab" aria-selected={tab === 'briefing'} onClick={() => setTab('briefing')}>
-            Briefing
-          </button>
-          {activeThread ? (
-            <button type="button" role="tab" aria-selected={tab === 'thread'} onClick={() => setTab('thread')}>
-              Thread AI
+          <div className="qm-quanty-head-actions">
+            <button
+              type="button"
+              className="qm-quanty-icon-btn"
+              onClick={() => {
+                onClose();
+                onOpenMcpSettings();
+              }}
+              aria-label="Quanty & MCP settings"
+              title="Quanty & MCP settings"
+            >
+              <SlidersHorizontal size={17} aria-hidden />
             </button>
-          ) : null}
-          <button type="button" role="tab" aria-selected={tab === 'search'} onClick={() => setTab('search')}>
-            Search
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'draft'} onClick={() => setTab('draft')}>
-            Draft
-          </button>
-        </div>
+            <button
+              type="button"
+              className="qm-quanty-icon-btn"
+              onClick={onClose}
+              aria-label="Close Quanty"
+              title="Close Quanty"
+            >
+              <X size={18} aria-hidden />
+            </button>
+          </div>
+        </header>
 
-        <div className="qm-quanty-body">
-          {tab === 'briefing' ? (
-            <div className="qm-quanty-section">
-              <div className="qm-quanty-section-head">
-                <span>Live MCP Briefing</span>
-                <button
-                  type="button"
-                  className="btn sm ghost"
-                  onClick={() => void loadBriefing()}
-                  disabled={briefingLoading}
-                >
-                  <RefreshCw size={13} className={briefingLoading ? 'qs-spin' : undefined} aria-hidden />
-                  Refresh
-                </button>
+        <div className="qm-quanty-body qm-quanty-chat" aria-live="polite">
+          {turns.length === 0 ? (
+            <div className="qm-quanty-welcome">
+              <div className="qm-quanty-welcome-mark">
+                <QuantyMark size={48} />
               </div>
-              {briefingError ? (
-                <div className="qm-quanty-error" role="alert">{briefingError}</div>
-              ) : null}
-              {briefingLoading && !briefing ? (
-                <div className="qm-quanty-loading" role="status">
-                  <Loader2 size={16} className="qs-spin" aria-hidden />
-                  Running mail_search, calendar_list_events &amp; files_list…
+              <h3 className="qm-quanty-greeting">How can I help you today?</h3>
+              <p className="qm-quanty-sub">
+                Ask anything about your inbox, calendar, files, or let me draft a reply.
+              </p>
+
+              {activeThread ? (
+                <div className="qm-quanty-context-pill" title={activeThread.subject}>
+                  <Mail size={13} aria-hidden />
+                  <span>{activeThread.subject || '(no subject)'}</span>
                 </div>
               ) : null}
-              {briefing ? (
-                <>
-                  <div className="qm-quanty-stats">
-                    <button type="button" className="qm-quanty-stat" onClick={() => { onNavigateModule('mail'); onClose(); }}>
-                      <strong>{briefing.totalThreads}</strong>
-                      <span>Inbox ({unreadCount} unread)</span>
-                    </button>
-                    <button type="button" className="qm-quanty-stat" onClick={() => { onNavigateModule('calendar'); onClose(); }}>
-                      <strong>{briefing.totalEvents}</strong>
-                      <span>Events (7d)</span>
-                    </button>
-                    <button type="button" className="qm-quanty-stat" onClick={() => { onNavigateModule('files'); onClose(); }}>
-                      <strong>{briefing.totalFiles}</strong>
-                      <span>Files</span>
-                    </button>
-                  </div>
 
-                  <div className="qm-quanty-group">
-                    <div className="qm-quanty-group-title">
-                      <Mail size={13} aria-hidden /> Latest Inbox
-                    </div>
-                    {briefing.threads.length === 0 ? (
-                      <div className="qm-quanty-empty">Inbox is empty.</div>
-                    ) : (
-                      briefing.threads.map((t) => (
-                        <button
-                          key={t.threadId}
-                          type="button"
-                          className={`qm-quanty-row${t.unread ? ' unread' : ''}`}
-                          onClick={() => {
-                            onOpenThread(t.threadId);
-                            onClose();
-                          }}
-                        >
-                          <span className="qm-quanty-row-title">{t.subject || '(no subject)'}</span>
-                          <span className="qm-quanty-row-meta">{t.primarySender}</span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-
-                  <div className="qm-quanty-group">
-                    <div className="qm-quanty-group-title">
-                      <CalendarPlus size={13} aria-hidden /> Upcoming Events
-                    </div>
-                    {briefing.events.length === 0 ? (
-                      <div className="qm-quanty-empty">No events in the next 7 days.</div>
-                    ) : (
-                      briefing.events.slice(0, 4).map((ev) => (
-                        <button
-                          key={`${ev.id}-${ev.occurrenceStart}`}
-                          type="button"
-                          className="qm-quanty-row"
-                          onClick={() => {
-                            onNavigateModule('calendar');
-                            onClose();
-                          }}
-                        >
-                          <span className="qm-quanty-row-title">{ev.title}</span>
-                          <span className="qm-quanty-row-meta">
-                            {fmtTime(ev.occurrenceStart)}{ev.location ? ` · ${ev.location}` : ''}
-                          </span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-
-                  <div className="qm-quanty-group">
-                    <div className="qm-quanty-group-title">
-                      <FileText size={13} aria-hidden /> Recent Files
-                    </div>
-                    {briefing.files.length === 0 ? (
-                      <div className="qm-quanty-empty">No attachments found.</div>
-                    ) : (
-                      briefing.files.map((f) => (
-                        <button
-                          key={f.id}
-                          type="button"
-                          className="qm-quanty-row"
-                          onClick={() => {
-                            onNavigateModule('files');
-                            onClose();
-                          }}
-                        >
-                          <span className="qm-quanty-row-title">{f.filename}</span>
-                          <span className="qm-quanty-row-meta">{f.kind} · {fmtBytes(f.sizeBytes)}</span>
-                        </button>
-                      ))
-                    )}
-                  </div>
-                </>
-              ) : null}
-            </div>
-          ) : null}
-
-          {tab === 'thread' && activeThread ? (
-            <div className="qm-quanty-section">
-              <div className="qm-quanty-card">
-                <div className="qm-quanty-row-meta">Active thread</div>
-                <div className="qm-quanty-row-title">{activeThread.subject || '(no subject)'}</div>
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={summaryLoading}
-                  onClick={() => void runSummarize()}
-                >
-                  {summaryLoading ? <Loader2 size={14} className="qs-spin" aria-hidden /> : <Sparkles size={14} aria-hidden />}
-                  Summarize Thread
-                </button>
-              </div>
-              {summaryError ? <div className="qm-quanty-error" role="alert">{summaryError}</div> : null}
-              {summaryOtp ? (
-                <div className="qm-quanty-card">
-                  <div className="qm-quanty-row-meta">Detected OTP</div>
-                  <div className="qm-quanty-inline">
-                    <code className="mono">{summaryOtp}</code>
-                    <button type="button" className="btn sm" onClick={() => void copyText('otp', summaryOtp)}>
-                      {copiedKey === 'otp' ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
-                      {copiedKey === 'otp' ? 'Copied' : 'Copy'}
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-              {summary ? (
-                <>
-                  <div className="qm-quanty-card">
-                    <div className="qm-quanty-group-title">Summary</div>
-                    <ul className="qm-quanty-list">
-                      {summary.summaryBullets.map((b, i) => <li key={i}>{b}</li>)}
-                    </ul>
-                  </div>
-                  {summary.actionItems.length > 0 ? (
-                    <div className="qm-quanty-card">
-                      <div className="qm-quanty-group-title">Action items</div>
-                      <ul className="qm-quanty-list">
-                        {summary.actionItems.map((b, i) => <li key={i}>{b}</li>)}
-                      </ul>
-                    </div>
-                  ) : null}
-                  {summary.detectedEvents.length > 0 ? (
-                    <div className="qm-quanty-card">
-                      <div className="qm-quanty-group-title">Detected events</div>
-                      {summary.detectedEvents.map((ev, i) => (
-                        <div key={i} className="qm-quanty-event">
-                          <div>
-                            <div className="qm-quanty-row-title">{ev.title}</div>
-                            <div className="qm-quanty-row-meta">{ev.dateHint || ev.startDate || 'Time suggested in email'}</div>
-                          </div>
-                          <button
-                            type="button"
-                            className="btn sm primary"
-                            disabled={savingEventIdx === i}
-                            onClick={() => void saveDetectedEvent(ev, i)}
-                          >
-                            {savingEventIdx === i ? <Loader2 size={13} className="qs-spin" aria-hidden /> : <CalendarPlus size={13} aria-hidden />}
-                            Save to Calendar
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  ) : null}
-                </>
-              ) : null}
-            </div>
-          ) : null}
-
-          {tab === 'search' ? (
-            <div className="qm-quanty-section">
-              <label className="qm-quanty-field">
-                <span>Ask Quanty to find mail</span>
-                <input
-                  className="input"
-                  value={searchPrompt}
-                  onChange={(e) => setSearchPrompt(e.target.value)}
-                  placeholder="e.g. budget PDFs from studio last week"
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void runSmartSearch();
-                    }
-                  }}
-                />
-              </label>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={searchLoading || !searchPrompt.trim()}
-                onClick={() => void runSmartSearch()}
-              >
-                {searchLoading ? <Loader2 size={14} className="qs-spin" aria-hidden /> : <Search size={14} aria-hidden />}
-                Build Smart Search
-              </button>
-              {searchError ? <div className="qm-quanty-error" role="alert">{searchError}</div> : null}
-              {searchResult ? (
-                <div className="qm-quanty-card">
-                  <div className="qm-quanty-row-meta">Parsed query</div>
-                  <div className="qm-quanty-row-title mono">{searchResult.query || searchPrompt}</div>
+              <div className="qm-quanty-prompts">
+                {prompts.map((prompt) => (
                   <button
+                    key={prompt}
                     type="button"
-                    className="btn primary"
-                    onClick={() => {
-                      onNavigateModule('mail');
-                      onApplySearch(searchResult.query || searchPrompt.trim());
-                      onClose();
-                    }}
+                    className="qm-quanty-prompt-card"
+                    onClick={() => void sendMessage(prompt)}
                   >
-                    Apply in Inbox
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {tab === 'draft' ? (
-            <div className="qm-quanty-section">
-              <div className="qm-quanty-pills" role="group" aria-label="Tone">
-                {DRAFT_MODES.map((m) => (
-                  <button
-                    key={m.value}
-                    type="button"
-                    className={`qm-quanty-pill${draftMode === m.value ? ' active' : ''}`}
-                    aria-pressed={draftMode === m.value}
-                    onClick={() => setDraftMode(m.value)}
-                  >
-                    {m.label}
+                    <span>{prompt}</span>
+                    <ArrowUp size={14} aria-hidden className="qm-prompt-arrow" />
                   </button>
                 ))}
               </div>
-              <label className="qm-quanty-field">
-                <span>Subject (optional)</span>
-                <input
-                  className="input"
-                  value={draftSubject}
-                  onChange={(e) => setDraftSubject(e.target.value)}
-                  placeholder="Quick follow-up"
-                />
-              </label>
-              <label className="qm-quanty-field">
-                <span>What should Quanty write?</span>
-                <textarea
-                  className="textarea"
-                  rows={3}
-                  value={draftPrompt}
-                  onChange={(e) => setDraftPrompt(e.target.value)}
-                  placeholder="Thank Aarav for the v5 Obsidian kit and confirm tomorrow's 11 AM review."
-                />
-              </label>
-              <button
-                type="button"
-                className="btn primary"
-                disabled={draftLoading || !draftPrompt.trim()}
-                onClick={() => void runDraft()}
-              >
-                {draftLoading ? <Loader2 size={14} className="qs-spin" aria-hidden /> : <Wand2 size={14} aria-hidden />}
-                Generate Draft
-              </button>
-              {draftError ? <div className="qm-quanty-error" role="alert">{draftError}</div> : null}
-              {draftResult ? (
-                <div className="qm-quanty-card">
-                  <div className="qm-quanty-row-title">{draftResult.subject || '(no subject)'}</div>
-                  <div className="qm-quanty-pre">{draftResult.body}</div>
-                  <div className="qm-quanty-inline">
-                    <button
-                      type="button"
-                      className="btn primary"
-                      onClick={() => {
-                        onOpenCompose({ subject: draftResult.subject, body: draftResult.body });
-                        onClose();
-                      }}
-                    >
-                      <Send size={13} aria-hidden />
-                      Open in Compose
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={draftSaving}
-                      onClick={() => void saveDraftMcp()}
-                    >
-                      {draftSaving ? <Loader2 size={13} className="qs-spin" aria-hidden /> : <Mail size={13} aria-hidden />}
-                      Save Draft via MCP
-                    </button>
+            </div>
+          ) : (
+            <div className="qm-chat-list">
+              {turns.map((turn, idx) => {
+                const isLast = idx === turns.length - 1;
+                if (turn.role === 'user') {
+                  return (
+                    <div key={turn.id} className="qm-chat-row user">
+                      <div className="qm-chat-bubble user">{turn.content}</div>
+                    </div>
+                  );
+                }
+
+                if (turn.error) {
+                  return (
+                    <div key={turn.id} className="qm-chat-row assistant">
+                      <div className="qm-chat-avatar" aria-hidden>
+                        <QuantyMark size={20} animated={false} />
+                      </div>
+                      <div className="qm-quanty-error" role="alert">
+                        <span>{turn.content}</span>
+                        {lastPrompt ? (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => void sendMessage(lastPrompt, true)}
+                          >
+                            Retry
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                }
+
+                const sourcesCount = turn.sources?.length ?? 0;
+                const srcOpen = Boolean(expandedSources[turn.id]);
+
+                return (
+                  <div key={turn.id} className="qm-chat-row assistant">
+                    <div className="qm-chat-avatar" aria-hidden>
+                      <QuantyMark size={20} animated={false} />
+                    </div>
+                    <div className="qm-chat-assistant-col">
+                      <ReplyBody text={turn.content} />
+
+                      {turn.detectedOtp ? (
+                        <div className="qm-chat-card qm-chat-otp">
+                          <div>
+                            <span className="qm-chat-card-label">Verification code</span>
+                            <code className="mono">{turn.detectedOtp}</code>
+                          </div>
+                          <button
+                            type="button"
+                            className="qm-chat-pill-btn"
+                            onClick={() => void copyText(`otp-${turn.id}`, turn.detectedOtp!)}
+                          >
+                            {copiedKey === `otp-${turn.id}` ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                            {copiedKey === `otp-${turn.id}` ? 'Copied' : 'Copy'}
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {turn.draft ? (
+                        <div className="qm-chat-card">
+                          <div className="qm-chat-card-label">Suggested draft</div>
+                          {turn.draft.subject ? (
+                            <div className="qm-chat-card-title">{turn.draft.subject}</div>
+                          ) : null}
+                          <div className="qm-quanty-pre">{turn.draft.body}</div>
+                          <div className="qm-chat-actions">
+                            <button
+                              type="button"
+                              className="qm-chat-pill-btn"
+                              onClick={() => void copyText(`draft-${turn.id}`, turn.draft!.body)}
+                            >
+                              {copiedKey === `draft-${turn.id}` ? <Check size={13} aria-hidden /> : <Copy size={13} aria-hidden />}
+                              {copiedKey === `draft-${turn.id}` ? 'Copied' : 'Copy'}
+                            </button>
+                            <button
+                              type="button"
+                              className="qm-chat-pill-btn primary"
+                              onClick={() => {
+                                onOpenCompose({
+                                  ...(turn.draft!.to ? { to: [turn.draft!.to] } : {}),
+                                  subject: turn.draft!.subject,
+                                  body: turn.draft!.body,
+                                });
+                                onClose();
+                              }}
+                            >
+                              <Send size={13} aria-hidden />
+                              Insert
+                            </button>
+                            <button
+                              type="button"
+                              className="qm-chat-pill-btn"
+                              disabled={savingDraftId === turn.id}
+                              onClick={() => void saveDraftMcp(turn.id, turn.draft!)}
+                            >
+                              {savingDraftId === turn.id ? <Loader2 size={13} className="qs-spin" aria-hidden /> : <Mail size={13} aria-hidden />}
+                              Save Draft
+                            </button>
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {turn.detectedEvents && turn.detectedEvents.length > 0 ? (
+                        <div className="qm-chat-card">
+                          <div className="qm-chat-card-label">Calendar suggestion</div>
+                          {turn.detectedEvents.map((ev, eIdx) => {
+                            const evKey = `${turn.id}-ev-${eIdx}`;
+                            return (
+                              <div key={evKey} className="qm-quanty-event">
+                                <div>
+                                  <div className="qm-chat-card-title">{ev.title}</div>
+                                  <div className="qm-quanty-row-meta">{ev.dateHint || ev.startDate || 'Suggested time'}</div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="qm-chat-pill-btn primary"
+                                  disabled={savingEventKey === evKey}
+                                  onClick={() => void saveDetectedEvent(evKey, ev)}
+                                >
+                                  {savingEventKey === evKey ? (
+                                    <Loader2 size={13} className="qs-spin" aria-hidden />
+                                  ) : (
+                                    <CalendarPlus size={13} aria-hidden />
+                                  )}
+                                  Save to Calendar
+                                </button>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+
+                      {turn.searchQuery ? (
+                        <div className="qm-chat-actions">
+                          <button
+                            type="button"
+                            className="qm-chat-pill-btn primary"
+                            onClick={() => {
+                              onNavigateModule('mail');
+                              onApplySearch(turn.searchQuery!);
+                              onClose();
+                            }}
+                          >
+                            <Search size={13} aria-hidden />
+                            Search &ldquo;{turn.searchQuery}&rdquo;
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {sourcesCount > 0 ? (
+                        <div className="qm-chat-sources">
+                          <button
+                            type="button"
+                            className="qm-chat-sources-toggle"
+                            aria-expanded={srcOpen}
+                            onClick={() =>
+                              setExpandedSources((cur) => ({ ...cur, [turn.id]: !cur[turn.id] }))
+                            }
+                          >
+                            <ChevronDown size={14} className={srcOpen ? 'open' : undefined} aria-hidden />
+                            <span>Sources ({sourcesCount})</span>
+                          </button>
+                          {srcOpen ? (
+                            <div className="qm-chat-sources-list">
+                              {turn.sources!.map((src) => (
+                                <button
+                                  key={`${src.kind}:${src.id}`}
+                                  type="button"
+                                  className="qm-chat-source-pill"
+                                  onClick={() => openSource(src)}
+                                >
+                                  {src.kind === 'thread' ? (
+                                    <Mail size={13} aria-hidden />
+                                  ) : src.kind === 'event' ? (
+                                    <Calendar size={13} aria-hidden />
+                                  ) : (
+                                    <FileText size={13} aria-hidden />
+                                  )}
+                                  <span>{src.title}</span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {isLast && !sending && turn.followUps && turn.followUps.length > 0 ? (
+                        <div className="qm-chat-followups">
+                          {turn.followUps.map((f) => (
+                            <button
+                              key={f}
+                              type="button"
+                              className="qm-chat-followup-chip"
+                              onClick={() => void sendMessage(f)}
+                            >
+                              {f}
+                            </button>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {sending ? (
+                <div className="qm-chat-row assistant" role="status">
+                  <div className="qm-chat-avatar" aria-hidden>
+                    <QuantyMark size={20} />
+                  </div>
+                  <div className="qm-chat-thinking">
+                    <span className="qm-thinking-dot" />
+                    <span className="qm-thinking-dot" />
+                    <span className="qm-thinking-dot" />
+                    <span>Checking your workspace…</span>
                   </div>
                 </div>
               ) : null}
+              <div ref={endRef} />
             </div>
-          ) : null}
+          )}
         </div>
 
-        <div className="qm-quanty-foot">
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              onClose();
-              onOpenMcpSettings();
-            }}
-          >
-            <Sparkles size={14} aria-hidden />
-            Quanty &amp; MCP Setup
-          </button>
-          <a
-            href="https://quanty.quantrinity.in/"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="btn ghost"
-          >
-            Open Quanty
-            <ExternalLink size={13} aria-hidden />
-          </a>
-        </div>
+        <form
+          className="qm-quanty-composer"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void sendMessage(input);
+          }}
+        >
+          <div className="qm-quanty-input-pill">
+            <textarea
+              ref={inputRef}
+              rows={1}
+              value={input}
+              onChange={(event) => setInput(event.target.value)}
+              placeholder="Ask Quanty…"
+              aria-label="Message Quanty"
+              disabled={sending}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.shiftKey) {
+                  event.preventDefault();
+                  void sendMessage(input);
+                }
+              }}
+            />
+            <button
+              type="submit"
+              className={`qm-quanty-send${input.trim() ? ' ready' : ''}`}
+              disabled={sending || !input.trim()}
+              aria-label="Send message"
+            >
+              {sending ? <Loader2 size={17} className="qs-spin" aria-hidden /> : <ArrowUp size={18} aria-hidden />}
+            </button>
+          </div>
+          <div className="qm-quanty-disclaimer">
+            Quanty uses live QuantMail MCP ·{' '}
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenMcpSettings();
+              }}
+            >
+              MCP settings
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

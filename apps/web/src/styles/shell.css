@@ -1024,6 +1024,7 @@
 /* Tablet and up: the top bar owns search. */
 @media (min-width: 768px) {
   .qm-suite .app .list-head > .search,
+  .qm-suite .app .list-scroll-intro > .search,
   .qm-suite .app .nav-search {
     display: none;
   }
@@ -1048,13 +1049,19 @@
     transition: margin-top 220ms cubic-bezier(.2, .8, .2, 1), transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
     will-change: transform, margin-top;
   }
-  .qm-suite[data-chrome-hidden='true'] .qm-topbar {
+  .qm-suite[data-chrome-hidden='true']:not([data-module='mail']) .qm-topbar,
+  .qm-suite[data-chrome-hidden='true'][data-reader-open='true'] .qm-topbar {
     margin-top: calc(var(--topbar-h) * -1);
     transform: translateY(-100%);
     opacity: 0;
     pointer-events: none;
   }
   .qm-topbar-search {
+    display: none;
+  }
+  .qm-launcher,
+  .qm-topbar-bell,
+  .qm-topbar-settings {
     display: none;
   }
   .qm-rail,
@@ -1138,32 +1145,90 @@
   .qm-suite .nav-scrim {
     bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
   }
-  .qm-suite[data-chrome-hidden='true'] .list-head[data-chrome-hidden='true'] .list-title-row,
-  .qm-suite[data-chrome-hidden='true'] .list-head[data-chrome-hidden='true'] > .search {
-    max-height: 0;
-    min-height: 0;
-    margin: 0;
-    padding-top: 0;
-    padding-bottom: 0;
-    opacity: 0;
-    overflow: hidden;
-    border-width: 0;
-    pointer-events: none;
-  }
-  .qm-suite[data-chrome-hidden='true'] .list-head[data-chrome-hidden='true'] {
-    padding-top: 6px;
-    padding-bottom: 6px;
-    gap: 6px;
-  }
 }
 
-@media (max-width: 480px) {
-  .qm-wordmark {
+/* Hermes / Quanty celestial SVG mark animations */
+@keyframes qmAstrolabeSpin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes qmStarPulse {
+  0%, 100% { opacity: 0.84; transform: scale(1); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+.qm-logo-orbit {
+  transform-origin: 256px 256px;
+  animation: qmAstrolabeSpin 32s linear infinite;
+}
+
+.qm-logo-star {
+  transform-origin: 256px 90px;
+  animation: qmStarPulse 3.6s ease-in-out infinite;
+}
+
+.qm-quanty-star {
+  transform-origin: 404px 108px;
+  animation: qmStarPulse 3.2s ease-in-out infinite;
+}
+
+.qm-suite .app .list {
+  position: relative;
+}
+
+/* Mobile drawer Quantrinity apps grid */
+.nav-apps-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 4px 6px 2px;
+}
+
+.nav-app-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  background: color-mix(in srgb, var(--card-raised) 65%, transparent);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 120ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.nav-app-pill:hover {
+  background: var(--card-hover);
+  border-color: var(--border);
+  text-decoration: none;
+}
+
+.nav-app-pill:active {
+  transform: scale(0.96);
+}
+
+@media (min-width: 1024px) {
+  .nav-apps-section {
     display: none;
   }
 }
 
+@media (max-width: 767px) {
+  .nav-app-pill {
+    min-height: 44px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .qm-logo-orbit,
+  .qm-logo-star,
+  .qm-quanty-star {
+    animation: none !important;
+  }
   .qm-rail-item::after,
   .qm-rail-item,
   .qm-topbar,

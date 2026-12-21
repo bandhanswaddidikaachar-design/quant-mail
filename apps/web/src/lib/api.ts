@@ -649,6 +649,47 @@ export interface AccountCredentials {
   password?: string;
 }
 
+export interface ExternalProviderInfo {
+  id: 'google' | 'microsoft' | 'icloud' | 'yahoo' | 'imap';
+  label: string;
+  provider: MailProviderType;
+  oauthEnabled: boolean;
+  imapHost?: string;
+  imapPort: number;
+  smtpHost?: string;
+  smtpPort: number;
+  appPasswordUrl?: string;
+}
+
+export async function getAccountProviders(): Promise<ExternalProviderInfo[]> {
+  const data = await request<{ providers: ExternalProviderInfo[] }>('/v1/accounts/providers');
+  return data.providers;
+}
+
+export async function startAccountOAuth(
+  provider: 'google' | 'microsoft',
+): Promise<{ ok: true; provider: string; authUrl: string }> {
+  return request(`/v1/accounts/oauth/${provider}/start`, { method: 'POST' });
+}
+
+export async function testAccountConnection(payload: {
+  provider?: MailProviderType;
+  credentials: AccountCredentials;
+}): Promise<{ ok: boolean; message?: string; imap?: { ok: boolean; error?: string }; smtp?: { ok: boolean; error?: string } }> {
+  return request('/v1/accounts/test', {
+    method: 'POST',
+    body: payload,
+  });
+}
+
+export async function syncAccount(accountId: string): Promise<void> {
+  await request(withOwner(`/v1/accounts/${encodeURIComponent(accountId)}/sync`), { method: 'POST' });
+}
+
+export async function disconnectAccount(accountId: string): Promise<void> {
+  await request(withOwner(`/v1/accounts/${encodeURIComponent(accountId)}`), { method: 'DELETE' });
+}
+
 export async function connectAccount(input: {
   provider: MailProviderType;
   email: string;

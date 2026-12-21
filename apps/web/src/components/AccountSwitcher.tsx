@@ -82,10 +82,16 @@ export default function AccountSwitcher({
   }, [load, open]);
 
   const name = user?.name || user?.handle || 'QuantMail user';
-  const email = user?.email ?? '';
-  const active = accounts.find((account) => account.accountId === activeId);
+  const sovereignEmail = user?.handle ? `${user.handle.toLowerCase()}@quantmail.in` : '';
+  const primaryAccount =
+    accounts.find((a) => a.provider === 'QUANT_MOX' && sovereignEmail && a.email.toLowerCase() === sovereignEmail) ??
+    accounts.find((a) => a.provider === 'QUANT_MOX') ??
+    null;
+  const linkedAccounts = accounts.filter((a) => !primaryAccount || a.accountId !== primaryAccount.accountId);
+  const primaryDisplayEmail = primaryAccount?.email || sovereignEmail || user?.email || '';
+  const active = accounts.find((account) => account.accountId === activeId) ?? primaryAccount;
   const shownName = active?.displayName || name;
-  const shownEmail = active?.email || email;
+  const shownEmail = active?.email || primaryDisplayEmail;
 
   const choose = (accountId: string | undefined) => {
     setActiveAccountId(accountId);
@@ -105,6 +111,8 @@ export default function AccountSwitcher({
       else if (typeof window !== 'undefined') window.location.reload();
     }
   };
+
+  const isPrimarySelected = !activeId || (primaryAccount !== null && activeId === primaryAccount.accountId);
 
   return (
     <div className={`qa-switch${compact ? ' is-compact' : ''}`} ref={rootRef}>
@@ -135,49 +143,83 @@ export default function AccountSwitcher({
         <div className="qa-menu" id={menuId} role="menu" aria-label="Accounts">
           <div className="qa-head">
             <span className="qa-avatar qa-avatar-lg" aria-hidden>
-              {user?.avatarUrl ? <img src={user.avatarUrl} alt="" /> : initials(name, email)}
+              {user?.avatarUrl ? <img src={user.avatarUrl} alt="" /> : initials(name, primaryDisplayEmail)}
             </span>
             <span className="qa-ident">
               <span className="qa-name">{name}</span>
-              <span className="qa-email">{email}</span>
+              <span className="qa-email">{primaryDisplayEmail}</span>
             </span>
           </div>
 
-          <div className="qa-section-label">Accounts</div>
-          <button type="button" role="menuitemradio" aria-checked={!activeId} className="qa-item" onClick={() => choose(undefined)}>
-            <span className="qa-avatar qa-avatar-sm" aria-hidden>
-              {initials(name, email)}
-            </span>
-            <span className="qa-ident">
-              <span className="qa-name">{email || 'Primary mailbox'}</span>
-              <span className="qa-email">QuantMail</span>
-            </span>
-            {!activeId ? <Check size={14} aria-hidden className="qa-check" /> : null}
-          </button>
-          {accounts.map((account) => (
+          {linkedAccounts.length > 0 ? (
             <button
-              key={account.accountId}
               type="button"
               role="menuitemradio"
-              aria-checked={account.accountId === activeId}
+              aria-checked={!activeId}
               className="qa-item"
-              onClick={() => choose(account.accountId)}
+              onClick={() => choose(undefined)}
             >
               <span className="qa-avatar qa-avatar-sm" aria-hidden>
-                {initials(account.displayName, account.email)}
+                All
               </span>
               <span className="qa-ident">
-                <span className="qa-name">{account.email}</span>
-                <span className="qa-email">
-                  {account.providerName}
-                  {account.status !== 'CONNECTED' ? (
-                    <span className="qa-warn"> · {account.status === 'SYNC_ERROR' ? 'Sync error' : 'Disconnected'}</span>
-                  ) : null}
-                </span>
+                <span className="qa-name">All inboxes</span>
+                <span className="qa-email">{accounts.length} accounts unified</span>
               </span>
-              {account.accountId === activeId ? <Check size={14} aria-hidden className="qa-check" /> : null}
+              {!activeId ? <Check size={14} aria-hidden className="qa-check" /> : null}
             </button>
-          ))}
+          ) : null}
+
+          <div className="qa-section-label">Primary account</div>
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={linkedAccounts.length > 0 ? primaryAccount !== null && activeId === primaryAccount.accountId : isPrimarySelected}
+            className="qa-item"
+            onClick={() => choose(primaryAccount?.accountId)}
+          >
+            <span className="qa-avatar qa-avatar-sm" aria-hidden>
+              {initials(primaryAccount?.displayName || name, primaryDisplayEmail)}
+            </span>
+            <span className="qa-ident">
+              <span className="qa-name">{primaryDisplayEmail || 'Primary mailbox'}</span>
+              <span className="qa-email">QuantMail Admin</span>
+            </span>
+            <span className="qa-role-pill">Primary</span>
+            {(linkedAccounts.length > 0 ? primaryAccount !== null && activeId === primaryAccount.accountId : isPrimarySelected) ? (
+              <Check size={14} aria-hidden className="qa-check" />
+            ) : null}
+          </button>
+
+          {linkedAccounts.length > 0 ? (
+            <>
+              <div className="qa-section-label">Connected accounts</div>
+              {linkedAccounts.map((account) => (
+                <button
+                  key={account.accountId}
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={account.accountId === activeId}
+                  className="qa-item"
+                  onClick={() => choose(account.accountId)}
+                >
+                  <span className="qa-avatar qa-avatar-sm" aria-hidden>
+                    {initials(account.displayName, account.email)}
+                  </span>
+                  <span className="qa-ident">
+                    <span className="qa-name">{account.email}</span>
+                    <span className="qa-email">
+                      {account.providerName}
+                      {account.status !== 'CONNECTED' ? (
+                        <span className="qa-warn"> · {account.status === 'SYNC_ERROR' ? 'Sync error' : 'Disconnected'}</span>
+                      ) : null}
+                    </span>
+                  </span>
+                  {account.accountId === activeId ? <Check size={14} aria-hidden className="qa-check" /> : null}
+                </button>
+              ))}
+            </>
+          ) : null}
 
           <div className="qa-sep" role="separator" />
           {onAddAccount ? (

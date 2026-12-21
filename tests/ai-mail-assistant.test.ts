@@ -737,4 +737,90 @@ describe('handleAiMailRequest', () => {
       retryAfter: null,
     });
   });
+
+  it('handles POST /v1/ai/chat with grounded sources, strips hallucinated IDs, and fails closed', async () => {
+    routeCtx = {
+      ownerId: 'owner_chat_1',
+      loadThread: () => null,
+      loadWorkspaceContext: () => ({
+        module: 'mail',
+        activeThread: {
+          threadId: 'th_real_1',
+          subject: 'Security OTP',
+          messages: [{ from: 'id@quantmail.in', body: 'Your verification code is 482917.' }],
+        },
+        recentThreads: [
+          {
+            threadId: 'th_real_1',
+            subject: 'Security OTP',
+            primarySender: 'id@quantmail.in',
+            unread: true,
+            lastMessageAt: '2026-12-21T12:00:00Z',
+            snippet: 'Your verification code is 482917.',
+            hasAttachments: false,
+          },
+        ],
+        upcomingEvents: [],
+        recentFiles: [],
+        contactsCount: 1,
+        recentContacts: [{ id: 'c_1', displayName: 'Bhavna', email: 'bhavna@quantrinity.in' }],
+      }),
+      assistant: makeAssistant(),
+    };
+
+    const unauthCtx = routeCtx;
+    routeCtx = { ...unauthCtx, ownerId: null };
+    const unauth = await aiCall('/v1/ai/chat', { body: { messages: [{ role: 'user', content: 'Hi' }] } });
+    expect(unauth.status).toBe(401);
+    routeCtx = unauthCtx;
+
+    const badMsgs = await aiCall('/v1/ai/chat', { body: { messages: [] } });
+    expect(badMsgs.status).toBe(400);
+
+    const trailingAssistant = await aiCall('/v1/ai/chat', {
+      body: { messages: [{ role: 'assistant', content: 'Hello' }] },
+    });
+    expect(trailingAssistant.status).toBe(400);
+
+    handler = (_req, res) =>
+      sendChat(
+        res,
+        JSON.stringify({
+          reply: 'You have 1 unread security email with an OTP code.',
+          sources: [
+            { kind: 'thread', id: 'th_real_1', title: 'Security OTP' },
+            { kind: 'thread', id: 'th_fake_999', title: 'Hallucinated' },
+          ],
+          draft: { to: 'bhavna@quantrinity.in', subject: 'Re: Security OTP', body: 'Thanks, received!' },
+          detectedEvents: [],
+          searchQuery: 'Security OTP',
+          followUps: ['Draft a reply', 'Check calendar'],
+        }),
+      );
+
+    const okRes = await aiCall('/v1/ai/chat', {
+      body: {
+        messages: [{ role: 'user', content: 'What is urgent?' }],
+        activeThreadId: 'th_real_1',
+        module: 'mail',
+      },
+    });
+    expect(okRes.status).toBe(200);
+    expect(await okRes.json()).toEqual({
+      ok: true,
+      reply: 'You have 1 unread security email with an OTP code.',
+      sources: [{ kind: 'thread', id: 'th_real_1', title: 'Security OTP' }],
+      draft: { to: 'bhavna@quantrinity.in', subject: 'Re: Security OTP', body: 'Thanks, received!' },
+      detectedEvents: [],
+      detectedOtp: '482917',
+      searchQuery: 'Security OTP',
+      followUps: ['Draft a reply', 'Check calendar'],
+    });
+
+    handler = (_req, res) => sendUpstreamError(res, 503, { error: 'down' });
+    const downRes = await aiCall('/v1/ai/chat', {
+      body: { messages: [{ role: 'user', content: 'Hi again' }] },
+    });
+    expect(downRes.status).toBe(503);
+  });
 });

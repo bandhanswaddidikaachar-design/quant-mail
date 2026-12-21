@@ -13,6 +13,7 @@ import {
   Flag,
   FolderInput,
   Inbox,
+  ListFilter,
   Mail,
   MailOpen,
   MessagesSquare,
@@ -366,9 +367,12 @@ export default function MailList({
   const [swipeState, setSwipeState] = useState<{ threadId: string; offsetX: number } | null>(null);
   const [pullOffset, setPullOffset] = useState(0);
   const [searchFocused, setSearchFocused] = useState(false);
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const rowMenuRef = useRef<HTMLDivElement | null>(null);
+  const filterWrapRef = useRef<HTMLDivElement | null>(null);
+  const filterSheetRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const scrollChromeRef = useRef(createScrollChromeState());
@@ -1252,14 +1256,34 @@ export default function MailList({
     };
   }, [rowMenu]);
 
-  const filtersActive =
-    filters.unread ||
-    filters.hasAttachment ||
-    Boolean(filters.flagged) ||
-    Boolean(filters.pinned) ||
-    Boolean(filters.mentions) ||
-    filters.from.trim().length > 0 ||
-    filters.label.length > 0;
+  useEffect(() => {
+    if (!filterSheetOpen) return;
+    const onPointerDown = (event: globalThis.MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && (filterWrapRef.current?.contains(target) || filterSheetRef.current?.contains(target))) return;
+      setFilterSheetOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setFilterSheetOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [filterSheetOpen]);
+
+  const activeFilterCount =
+    (filters.unread ? 1 : 0) +
+    (filters.hasAttachment ? 1 : 0) +
+    (filters.flagged ? 1 : 0) +
+    (filters.pinned ? 1 : 0) +
+    (filters.mentions ? 1 : 0) +
+    (filters.from.trim().length > 0 ? 1 : 0) +
+    (filters.label.length > 0 ? 1 : 0);
+
+  const filtersActive = activeFilterCount > 0;
 
   const updateFilters = useCallback(
     (patch: Partial<ListFilters>) => {
@@ -1329,8 +1353,8 @@ export default function MailList({
       aria-label="Thread list"
       data-chrome-hidden={isChromeHidden ? 'true' : undefined}
     >
-      <div className="list-head" data-chrome-hidden={isChromeHidden ? 'true' : undefined}>
-        {selectionCount > 0 ? (
+      {selectionCount > 0 ? (
+        <div className="list-head" data-chrome-hidden={isChromeHidden ? 'true' : undefined}>
           <div className="batch-bar">
             <div className="batch-head">
               <button
@@ -1560,193 +1584,6 @@ export default function MailList({
               </button>
             </div>
           </div>
-        ) : (
-          <>
-            <div className="list-title-row">
-              <h1 className="list-title">{title}</h1>
-              <span className="list-count">
-                {loading ? 'syncing' : `${threads.length} ${threads.length === 1 ? 'thread' : 'threads'}`}
-              </span>
-              <button
-                type="button"
-                className="list-refresh"
-                onClick={onRefresh}
-                disabled={loading}
-                aria-label="Refresh"
-                title="Refresh"
-              >
-                <RefreshCw size={14} aria-hidden />
-              </button>
-            </div>
-
-            <div className="search">
-              <Search size={15} aria-hidden />
-              <input
-                id="mail-search"
-                type="search"
-                value={query}
-                onChange={(event) => onQueryChange(event.target.value)}
-                placeholder={`Search ${subtitle.toLowerCase()} - full text`}
-                aria-label="Search mail"
-                spellCheck={false}
-                autoComplete="off"
-                onFocus={() => setSearchFocused(true)}
-                onBlur={() => setSearchFocused(false)}
-              />
-              {query.length > 0 ? (
-                <button
-                  type="button"
-                  className="search-clear"
-                  aria-label="Clear search"
-                  onClick={() => onQueryChange('')}
-                >
-                  <X size={13} aria-hidden />
-                </button>
-              ) : null}
-            </div>
-
-            <div className="focus-tabs" role="tablist" aria-label="Inbox focus">
-              {FOCUS_TABS.map((tab) => {
-                const count =
-                  tab.value === '' ? focusCounts?.all : tab.value === 'FOCUSED' ? focusCounts?.focused : focusCounts?.other;
-                return (
-                  <button
-                    key={tab.label}
-                    type="button"
-                    role="tab"
-                    className="focus-tab"
-                    aria-selected={focus === tab.value}
-                    onClick={() => onFocusChange(tab.value)}
-                  >
-                    {tab.label}
-                    {typeof count === 'number' ? (
-                      <span className="focus-tab-count" aria-label={`${count} conversations`}>
-                        {count}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-
-            {onFiltersChange ? (
-              <div className="filter-bar" role="group" aria-label="Filters">
-                <button
-                  type="button"
-                  className={`filter-chip${filters.unread ? ' on' : ''}`}
-                  aria-pressed={filters.unread}
-                  onClick={() => updateFilters({ unread: !filters.unread })}
-                >
-                  <Mail size={12} aria-hidden />
-                  Unread
-                </button>
-                <button
-                  type="button"
-                  className={`filter-chip${filters.hasAttachment ? ' on' : ''}`}
-                  aria-pressed={filters.hasAttachment}
-                  onClick={() => updateFilters({ hasAttachment: !filters.hasAttachment })}
-                >
-                  <Paperclip size={12} aria-hidden />
-                  Has files
-                </button>
-                <button
-                  type="button"
-                  className={`filter-chip${filters.flagged ? ' on' : ''}`}
-                  aria-pressed={Boolean(filters.flagged)}
-                  onClick={() => updateFilters({ flagged: !filters.flagged })}
-                >
-                  <Flag size={12} aria-hidden />
-                  Flagged
-                </button>
-                <button
-                  type="button"
-                  className={`filter-chip${filters.pinned ? ' on' : ''}`}
-                  aria-pressed={Boolean(filters.pinned)}
-                  onClick={() => updateFilters({ pinned: !filters.pinned })}
-                >
-                  <Pin size={12} aria-hidden />
-                  Pinned
-                </button>
-                <button
-                  type="button"
-                  className={`filter-chip${filters.mentions ? ' on' : ''}`}
-                  aria-pressed={Boolean(filters.mentions)}
-                  onClick={() => updateFilters({ mentions: !filters.mentions })}
-                >
-                  <AtSign size={12} aria-hidden />
-                  Mentions
-                </button>
-                <label className={`filter-chip filter-from${filters.from.trim() ? ' on' : ''}`}>
-                  <User size={12} aria-hidden />
-                  <input
-                    type="text"
-                    value={fromDraft}
-                    placeholder="From"
-                    aria-label="Filter by sender"
-                    spellCheck={false}
-                    autoComplete="off"
-                    onChange={(event) => setFromDraft(event.target.value)}
-                    onBlur={() => {
-                      if (fromDraft.trim() !== filters.from.trim()) updateFilters({ from: fromDraft.trim() });
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault();
-                        updateFilters({ from: fromDraft.trim() });
-                      }
-                      if (event.key === 'Escape') {
-                        setFromDraft(filters.from);
-                        (event.target as HTMLInputElement).blur();
-                      }
-                    }}
-                  />
-                </label>
-                {labels.length > 0 ? (
-                  <label className={`filter-chip filter-select${filters.label ? ' on' : ''}`}>
-                    <Tag size={12} aria-hidden />
-                    <select
-                      value={filters.label}
-                      aria-label="Filter by label"
-                      onChange={(event) => updateFilters({ label: event.target.value })}
-                    >
-                      <option value="">Any label</option>
-                      {labels.map((label) => (
-                        <option key={label.id} value={label.id}>
-                          {label.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                ) : null}
-                {filtersActive ? (
-                  <button
-                    type="button"
-                    className="filter-clear"
-                    onClick={() => {
-                      setFromDraft('');
-                      onFiltersChange(EMPTY_LIST_FILTERS);
-                    }}
-                  >
-                    Clear
-                  </button>
-                ) : null}
-              </div>
-            ) : null}
-          </>
-        )}
-      </div>
-
-      {onEmptyFolder && (subtitle === 'trash' || subtitle === 'spam') && displayThreads.length > 0 && !error ? (
-        <div className="list-empty-bar">
-          <span>
-            {subtitle === 'trash'
-              ? 'Items in Trash can be deleted permanently.'
-              : 'Messages in Spam can be deleted permanently.'}
-          </span>
-          <button type="button" className="list-empty-btn" onClick={onEmptyFolder}>
-            <Trash2 size={14} aria-hidden />
-            {subtitle === 'trash' ? 'Empty Trash' : 'Empty Spam'}
-          </button>
         </div>
       ) : null}
 
@@ -1771,6 +1608,177 @@ export default function MailList({
             <span>{pullOffset >= PULL_TRIGGER_PX * 0.72 ? 'Release to sync' : 'Pull to refresh'}</span>
           </div>
         ) : null}
+
+        {selectionCount === 0 ? (
+          <>
+            <div className="list-scroll-intro">
+              <div className="list-title-row">
+                <h1 className="list-title">{title}</h1>
+                <span className="list-count">
+                  {loading ? 'syncing' : `${threads.length} ${threads.length === 1 ? 'thread' : 'threads'}`}
+                </span>
+                <button
+                  type="button"
+                  className="list-refresh"
+                  onClick={onRefresh}
+                  disabled={loading}
+                  aria-label="Refresh"
+                  title="Refresh"
+                >
+                  <RefreshCw size={14} aria-hidden />
+                </button>
+              </div>
+
+              <div className="search">
+                <Search size={15} aria-hidden />
+                <input
+                  id="mail-search"
+                  type="search"
+                  value={query}
+                  onChange={(event) => onQueryChange(event.target.value)}
+                  placeholder={`Search ${subtitle.toLowerCase()} - full text`}
+                  aria-label="Search mail"
+                  spellCheck={false}
+                  autoComplete="off"
+                  onFocus={() => setSearchFocused(true)}
+                  onBlur={() => setSearchFocused(false)}
+                />
+                {query.length > 0 ? (
+                  <button
+                    type="button"
+                    className="search-clear"
+                    aria-label="Clear search"
+                    onClick={() => onQueryChange('')}
+                  >
+                    <X size={13} aria-hidden />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="focus-filter-sticky" ref={filterWrapRef}>
+              <div className="focus-filter-bar">
+                <div className="focus-tabs" role="tablist" aria-label="Inbox focus">
+                  {FOCUS_TABS.map((tab) => {
+                    const count =
+                      tab.value === '' ? focusCounts?.all : tab.value === 'FOCUSED' ? focusCounts?.focused : focusCounts?.other;
+                    return (
+                      <button
+                        key={tab.label}
+                        type="button"
+                        role="tab"
+                        className="focus-tab"
+                        aria-selected={focus === tab.value}
+                        onClick={() => onFocusChange(tab.value)}
+                      >
+                        <span>{tab.label}</span>
+                        {typeof count === 'number' ? (
+                          <span className="focus-tab-count" aria-label={`${count} conversations`}>
+                            {count}
+                          </span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {onFiltersChange ? (
+                  <button
+                    type="button"
+                    className={`focus-filter-btn${filtersActive || filterSheetOpen ? ' active' : ''}`}
+                    aria-expanded={filterSheetOpen}
+                    aria-haspopup="dialog"
+                    aria-label={filtersActive ? `Filter (${activeFilterCount} active)` : 'Filter'}
+                    onClick={() => setFilterSheetOpen((open) => !open)}
+                  >
+                    <ListFilter size={15} aria-hidden />
+                    <span>Filter</span>
+                    {activeFilterCount > 0 ? (
+                      <span className="focus-filter-badge" aria-hidden>{activeFilterCount}</span>
+                    ) : null}
+                  </button>
+                ) : null}
+              </div>
+
+              {onFiltersChange && filtersActive ? (
+                <div className="active-filter-strip" role="group" aria-label="Active filters">
+                  {filters.unread ? (
+                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ unread: false })}>
+                      Unread <X size={11} aria-hidden />
+                    </button>
+                  ) : null}
+                  {filters.hasAttachment ? (
+                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ hasAttachment: false })}>
+                      Has files <X size={11} aria-hidden />
+                    </button>
+                  ) : null}
+                  {filters.flagged ? (
+                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ flagged: false })}>
+                      Flagged <X size={11} aria-hidden />
+                    </button>
+                  ) : null}
+                  {filters.pinned ? (
+                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ pinned: false })}>
+                      Pinned <X size={11} aria-hidden />
+                    </button>
+                  ) : null}
+                  {filters.mentions ? (
+                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ mentions: false })}>
+                      @Mentions <X size={11} aria-hidden />
+                    </button>
+                  ) : null}
+                  {filters.from.trim() ? (
+                    <button
+                      type="button"
+                      className="filter-chip on"
+                      onClick={() => {
+                        setFromDraft('');
+                        updateFilters({ from: '' });
+                      }}
+                    >
+                      From: {filters.from.trim()} <X size={11} aria-hidden />
+                    </button>
+                  ) : null}
+                  {filters.label ? (
+                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ label: '' })}>
+                      {resolveLabel(filters.label)?.name ?? filters.label} <X size={11} aria-hidden />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="filter-clear"
+                    onClick={() => {
+                      setFromDraft('');
+                      onFiltersChange(EMPTY_LIST_FILTERS);
+                    }}
+                  >
+                    Clear all
+                  </button>
+                </div>
+              ) : null}
+
+              {onFiltersChange && filterSheetOpen ? (
+                <div className="filter-sheet-desktop">
+                  {/* Rendered below outside sticky backdrop-filter container on mobile */}
+                </div>
+              ) : null}
+            </div>
+          </>
+        ) : null}
+
+      {onEmptyFolder && (subtitle === 'trash' || subtitle === 'spam') && displayThreads.length > 0 && !error ? (
+        <div className="list-empty-bar">
+          <span>
+            {subtitle === 'trash'
+              ? 'Items in Trash can be deleted permanently.'
+              : 'Messages in Spam can be deleted permanently.'}
+          </span>
+          <button type="button" className="list-empty-btn" onClick={onEmptyFolder}>
+            <Trash2 size={14} aria-hidden />
+            {subtitle === 'trash' ? 'Empty Trash' : 'Empty Spam'}
+          </button>
+        </div>
+      ) : null}
         {error ? (
           <div className="center-state" role="alert">
             <ShieldAlert size={22} aria-hidden />
@@ -2189,6 +2197,158 @@ export default function MailList({
             >
               <ChevronRight size={15} aria-hidden />
             </button>
+          </div>
+        </div>
+      ) : null}
+      {onFiltersChange && filterSheetOpen ? (
+        <div ref={filterSheetRef}>
+          <div
+            className="filter-sheet-scrim"
+            role="presentation"
+            onClick={() => setFilterSheetOpen(false)}
+          />
+          <div className="filter-sheet" role="dialog" aria-modal="false" aria-label="Filters">
+            <span className="filter-sheet-handle" aria-hidden />
+            <div className="filter-sheet-head">
+              <button
+                type="button"
+                className="filter-sheet-icon-btn"
+                aria-label="Close filters"
+                onClick={() => setFilterSheetOpen(false)}
+              >
+                <X size={16} aria-hidden />
+              </button>
+              <h3>Filters</h3>
+              {filtersActive ? (
+                <button
+                  type="button"
+                  className="filter-sheet-action"
+                  onClick={() => {
+                    setFromDraft('');
+                    onFiltersChange(EMPTY_LIST_FILTERS);
+                  }}
+                >
+                  Reset
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="filter-sheet-action primary"
+                  onClick={() => setFilterSheetOpen(false)}
+                >
+                  Done
+                </button>
+              )}
+            </div>
+
+            <div className="filter-sheet-chips" role="group" aria-label="Quick filters">
+              <button
+                type="button"
+                className={`filter-pill${filters.unread ? ' on' : ''}`}
+                aria-pressed={filters.unread}
+                onClick={() => updateFilters({ unread: !filters.unread })}
+              >
+                <Mail size={13} aria-hidden />
+                <span>Unread Emails</span>
+                {filters.unread ? <X size={12} aria-hidden /> : <Plus size={12} aria-hidden />}
+              </button>
+              <button
+                type="button"
+                className={`filter-pill${filters.hasAttachment ? ' on' : ''}`}
+                aria-pressed={filters.hasAttachment}
+                onClick={() => updateFilters({ hasAttachment: !filters.hasAttachment })}
+              >
+                <Paperclip size={13} aria-hidden />
+                <span>Has Attachments</span>
+                {filters.hasAttachment ? <X size={12} aria-hidden /> : <Plus size={12} aria-hidden />}
+              </button>
+              <button
+                type="button"
+                className={`filter-pill${filters.flagged ? ' on' : ''}`}
+                aria-pressed={Boolean(filters.flagged)}
+                onClick={() => updateFilters({ flagged: !filters.flagged })}
+              >
+                <Flag size={13} aria-hidden />
+                <span>Flagged</span>
+                {filters.flagged ? <X size={12} aria-hidden /> : <Plus size={12} aria-hidden />}
+              </button>
+              <button
+                type="button"
+                className={`filter-pill${filters.pinned ? ' on' : ''}`}
+                aria-pressed={Boolean(filters.pinned)}
+                onClick={() => updateFilters({ pinned: !filters.pinned })}
+              >
+                <Pin size={13} aria-hidden />
+                <span>Pinned</span>
+                {filters.pinned ? <X size={12} aria-hidden /> : <Plus size={12} aria-hidden />}
+              </button>
+              <button
+                type="button"
+                className={`filter-pill${filters.mentions ? ' on' : ''}`}
+                aria-pressed={Boolean(filters.mentions)}
+                onClick={() => updateFilters({ mentions: !filters.mentions })}
+              >
+                <AtSign size={13} aria-hidden />
+                <span>@Mentions Me</span>
+                {filters.mentions ? <X size={12} aria-hidden /> : <Plus size={12} aria-hidden />}
+              </button>
+            </div>
+
+            <div className="filter-sheet-fields">
+              <label className="filter-sheet-field">
+                <span><User size={13} aria-hidden /> From sender</span>
+                <input
+                  type="text"
+                  value={fromDraft}
+                  placeholder="name or email@example.com"
+                  aria-label="Filter by sender"
+                  spellCheck={false}
+                  autoComplete="off"
+                  onChange={(event) => setFromDraft(event.target.value)}
+                  onBlur={() => {
+                    if (fromDraft.trim() !== filters.from.trim()) updateFilters({ from: fromDraft.trim() });
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      updateFilters({ from: fromDraft.trim() });
+                      setFilterSheetOpen(false);
+                    }
+                  }}
+                />
+              </label>
+
+              {labels.length > 0 ? (
+                <label className="filter-sheet-field">
+                  <span><Tag size={13} aria-hidden /> Label</span>
+                  <select
+                    value={filters.label}
+                    aria-label="Filter by label"
+                    onChange={(event) => updateFilters({ label: event.target.value })}
+                  >
+                    <option value="">Any label</option>
+                    {labels.map((label) => (
+                      <option key={label.id} value={label.id}>
+                        {label.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+            </div>
+
+            <div className="filter-sheet-foot">
+              <button
+                type="button"
+                className="btn primary filter-sheet-apply"
+                onClick={() => {
+                  if (fromDraft.trim() !== filters.from.trim()) updateFilters({ from: fromDraft.trim() });
+                  setFilterSheetOpen(false);
+                }}
+              >
+                Apply Filters
+              </button>
+            </div>
           </div>
         </div>
       ) : null}

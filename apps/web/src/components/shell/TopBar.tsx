@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Clapperboard, GitBranch, Mail, MessageSquare, ShieldCheck, Sparkles } from 'lucide-react';
 import { QUANTRINITY_APPS, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
-import { MODULE_LABEL, ModuleIcon, QuantMailLogo } from './icons';
+import { MODULE_LABEL, ModuleIcon, QuantMailLogo, QuantyMark } from './icons';
 import SuiteSearch from './SuiteSearch';
 
 const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Sparkles> = {
@@ -219,7 +219,7 @@ export default function TopBar({
           ) : null}
         </div>
         <span className="qm-brand">
-          <QuantMailLogo size={24} className="qm-brand-logo" />
+          <QuantMailLogo size={28} className="qm-brand-logo" />
           <span className="qm-wordmark">QuantMail</span>
         </span>
       </div>
@@ -243,19 +243,25 @@ export default function TopBar({
             aria-label="Quanty Assistant"
             title="Quanty Assistant"
           >
-            <Sparkles size={18} aria-hidden />
+            <QuantyMark size={22} />
           </button>
         ) : null}
         <button
           type="button"
-          className="qm-topbar-btn"
+          className="qm-topbar-btn qm-topbar-bell"
           onClick={onOpenNotifications}
           aria-label="Notifications"
           title="Notifications"
         >
           <BellIcon />
         </button>
-        <button type="button" className="qm-topbar-btn" onClick={onOpenSettings} aria-label="Settings" title="Settings">
+        <button
+          type="button"
+          className="qm-topbar-btn qm-topbar-settings"
+          onClick={onOpenSettings}
+          aria-label="Settings"
+          title="Settings"
+        >
           <GearIcon />
         </button>
         {accountSlot ? (
