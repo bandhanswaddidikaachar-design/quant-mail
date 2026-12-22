@@ -174,8 +174,9 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  const [title, setTitle] = useState('');
-  const [allDay, setAllDay] = useState(false);
+  // Prefill from a detected event in an email (ThreadScreen). Existing events load their own values.
+  const [title, setTitle] = useState(!isEdit && typeof params.title === 'string' ? params.title.slice(0, 255) : '');
+  const [allDay, setAllDay] = useState(!isEdit && params.allDay === true);
   const [start, setStart] = useState<Date>(initialStart);
   const [end, setEnd] = useState<Date>(initialEnd);
   const [recurrence, setRecurrence] = useState<Recurrence | null>(null);
@@ -185,7 +186,9 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
   const [reminder, setReminder] = useState<number | null>(15);
   const [showAs, setShowAs] = useState<ShowAs>('busy');
   const [calendarId, setCalendarId] = useState<string | undefined>(undefined);
-  const [description, setDescription] = useState('');
+  const [description, setDescription] = useState(
+    !isEdit && typeof params.description === 'string' ? params.description.slice(0, 20000) : ''
+  );
   const [calendars, setCalendars] = useState<Calendar[]>([]);
 
   const [picker, setPicker] = useState<Picker>(null);

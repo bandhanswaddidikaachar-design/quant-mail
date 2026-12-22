@@ -3,8 +3,11 @@
 import {
   Archive,
   ArrowLeft,
+  CalendarPlus,
   ChevronDown,
   ChevronUp,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock3,
   Download,
   FileText,
@@ -25,7 +28,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   MAIL_CATEGORIES,
   aiReplySuggestions,
@@ -38,6 +41,22 @@ import {
 import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { sanitizeMailHtml } from '@/lib/html-sanitizer';
+import {
+  EMPTY_EXPANSION,
+  attachmentKey,
+  collapseOlder,
+  expandAll,
+  formatAddress,
+  messageActionRoutes,
+  messageSnippet,
+  reconcileExpansion,
+  recipientLine,
+  toggleMessage,
+  type DetectedEventLike,
+  type ExpansionState,
+  type MessageAction,
+} from '@/lib/thread-reader';
+import AddToCalendarDialog, { type AddToCalendarResult } from './AddToCalendarDialog';
 import { useMailScrollChrome } from './MailList';
 import { ThreadSummaryCard } from './AiAssistBar';
 import { QuantMailLogo } from './shell/icons';
@@ -82,6 +101,12 @@ interface ThreadViewProps {
   onReplyAll?: () => void;
   /** Open full compose with the last message quoted and its attachments. */
   onForward?: () => void;
+  /**
+   * Per-message variants: the host opens the composer for the message id it is given.
+   * When omitted, per-message Reply/Reply all/Forward are not offered on older messages,
+   * because the thread-level handlers only ever act on the latest one.
+   */
+  onMessageAction?: (action: MessageAction, messageId: string) => void;
   /** Who the inline reply goes to, already resolved (Sent threads reply to their recipients). */
   replyToLabel?: string;
   notify: (message: string, kind?: NotifyKind) => void;
@@ -108,6 +133,19 @@ function formatBytes(bytes: number): string {
   const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const value = bytes / Math.pow(1024, exponent);
   return `${value >= 10 || exponent === 0 ? Math.round(value) : value.toFixed(1)} ${units[exponent]}`;
+}
+
+function formatFullStamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  return date.toLocaleString(undefined, {
+    weekday: 'short',
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
 }
 
 /**
@@ -303,6 +341,7 @@ export default function ThreadView({
   onDraftDiscard,
   onReplyAll,
   onForward,
+  onMessageAction,
   replyToLabel,
   notify,
   onChromeHiddenChange,
@@ -320,6 +359,14 @@ export default function ThreadView({
   const [auditExpanded, setAuditExpanded] = useState(false);
   const [replyFocused, setReplyFocused] = useState(false);
   const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<string>>(() => new Set());
+  const [expansion, setExpansion] = useState<ExpansionState>(EMPTY_EXPANSION);
+  const [detailsOpen, setDetailsOpen] = useState<Set<string>>(() => new Set());
+  const [downloading, setDownloading] = useState<Set<string>>(() => new Set());
+  const [calendarRequest, setCalendarRequest] = useState<{
+    event: DetectedEventLike;
+    resolve: (saved: boolean) => void;
+  } | null>(null);
+  const readerId = useId();
   const replyRef = useRef<HTMLTextAreaElement | null>(null);
   const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const threadId = thread?.threadId ?? null;
@@ -330,6 +377,16 @@ export default function ThreadView({
   // so other print layouts (calendar) are unaffected.
   const printThread = () => {
     if (typeof window === 'undefined') return;
+    // Collapsed messages render no body, so open them all and give their frames a moment to load.
+    if (messages.some((message) => !expansionView.expanded.has(message.id))) {
+      setExpansion(expandAll(expansionView, messages));
+      window.setTimeout(printNow, 400);
+      return;
+    }
+    printNow();
+  };
+
+  const printNow = () => {
     const body = document.body;
     const cleanup = () => {
       body.classList.remove('qm-print-thread');
@@ -348,6 +405,8 @@ export default function ThreadView({
     setAuditExpanded(false);
     setReplyFocused(false);
     setImagesAllowedFor(new Set());
+    setDetailsOpen(new Set());
+    setDownloading(new Set());
   }, [threadId]);
 
   useMailScrollChrome(
@@ -402,7 +461,54 @@ export default function ThreadView({
 
   const messages = thread?.messages ?? [];
 
-  const primaryMessage = useMemo(() => messages[messages.length - 1] ?? null, [messages]);
+  // Latest and unread messages open by default; the reader's own toggles survive a refresh.
+  const expansionView = useMemo(
+    () => reconcileExpansion(expansion, threadId, messages),
+    [expansion, threadId, messages],
+  );
+  useEffect(() => {
+    if (expansionView !== expansion) setExpansion(expansionView);
+  }, [expansion, expansionView]);
+
+  const focusReply = useCallback(() => {
+    const el = replyRef.current;
+    if (!el) return;
+    el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    el.focus({ preventScroll: true });
+  }, []);
+
+  // The summary card waits on this promise; it resolves true only after Calendar stored the event.
+  const requestAddToCalendar = useCallback(
+    (event: DetectedEventLike) =>
+      new Promise<boolean>((resolve) => {
+        setCalendarRequest((current) => {
+          current?.resolve(false);
+          return { event, resolve };
+        });
+      }),
+    [],
+  );
+
+  const closeCalendarDialog = useCallback(
+    (result: AddToCalendarResult) => {
+      setCalendarRequest((current) => {
+        current?.resolve(result.saved);
+        return null;
+      });
+      if (result.saved) notify(`${result.title ?? 'Event'} saved to Calendar.`, 'ok');
+    },
+    [notify],
+  );
+
+  // Switching threads or unmounting abandons an open review step without saving anything.
+  useEffect(() => {
+    return () => {
+      setCalendarRequest((current) => {
+        current?.resolve(false);
+        return null;
+      });
+    };
+  }, [threadId]);
 
   const submitReply = useCallback(
     async (mode: 'send' | 'draft') => {
@@ -459,7 +565,7 @@ export default function ThreadView({
   }, [draft, draftBusy, onDraftDiscard]);
 
   const downloadAttachment = useCallback(
-    (attachment: MailAttachment) => {
+    (messageId: string, attachment: MailAttachment, key: string) => {
       if (attachment.contentBase64) {
         const anchor = document.createElement('a');
         anchor.href = `data:${safeDownloadType(attachment.contentType)};base64,${attachment.contentBase64}`;
@@ -469,8 +575,11 @@ export default function ThreadView({
         anchor.remove();
         return;
       }
-      if (primaryMessage && attachment.id) {
-        void fetchAttachmentBlob(primaryMessage.id, attachment)
+      if (messageId && attachment.id) {
+        if (downloading.has(key)) return;
+        setDownloading((prev) => new Set(prev).add(key));
+        // Each attachment is fetched with the id of the message that carries it.
+        void fetchAttachmentBlob(messageId, attachment)
           .then((fetched) => {
             // Re-wrap so the object URL never carries the sender's (possibly active) type.
             const blob = new Blob([fetched], { type: safeDownloadType(fetched.type || attachment.contentType) });
@@ -483,12 +592,19 @@ export default function ThreadView({
             anchor.remove();
             window.setTimeout(() => URL.revokeObjectURL(url), 4000);
           })
-          .catch((cause) => notify(filesErrorMessage(cause), 'error'));
+          .catch((cause) => notify(filesErrorMessage(cause), 'error'))
+          .finally(() =>
+            setDownloading((prev) => {
+              const next = new Set(prev);
+              next.delete(key);
+              return next;
+            }),
+          );
         return;
       }
       notify('Attachment payload is not retained in thread metadata.', 'error');
     },
-    [notify, primaryMessage],
+    [downloading, notify],
   );
 
   if (loading) {
@@ -565,7 +681,6 @@ export default function ThreadView({
 
   const safety = auditClass(thread);
   const subject = thread.subject || '(no subject)';
-  const attachments = primaryMessage?.attachments ?? [];
 
   return (
     <section className="pane reader" aria-label="Reading pane">
@@ -619,12 +734,7 @@ export default function ThreadView({
           <button
             type="button"
             className="act"
-            onClick={() => {
-              const el = replyRef.current;
-              if (!el) return;
-              el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-              el.focus({ preventScroll: true });
-            }}
+            onClick={focusReply}
             title="Reply (r)"
           >
             <Reply size={15} aria-hidden />
@@ -865,102 +975,246 @@ export default function ThreadView({
         )}
 
         <div style={{ marginBottom: 14 }}>
-          <ThreadSummaryCard threadId={thread.threadId} onAskQuanty={onAskQuanty} />
+          <ThreadSummaryCard
+            threadId={thread.threadId}
+            onAskQuanty={onAskQuanty}
+            onAddToCalendar={requestAddToCalendar}
+          />
         </div>
 
+        {messages.length > 2 ? (
+          <div className="msg-toolbar" role="group" aria-label="Message list controls">
+            <span className="msg-toolbar-count">{messages.length} messages</span>
+            <span className="act-spacer" />
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => setExpansion(expandAll(expansionView, messages))}
+              disabled={messages.every((message) => expansionView.expanded.has(message.id))}
+            >
+              <ChevronsUpDown size={13} aria-hidden />
+              Expand all
+            </button>
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => setExpansion(collapseOlder(expansionView, messages))}
+              disabled={messages.every(
+                (message, index) => expansionView.expanded.has(message.id) === (index === messages.length - 1),
+              )}
+            >
+              <ChevronsDownUp size={13} aria-hidden />
+              Collapse older
+            </button>
+          </div>
+        ) : null}
+
         <div className="msg-list">
-          {messages.map((message) => {
+          {messages.map((message, index) => {
+            const isLatest = index === messages.length - 1;
+            const open = expansionView.expanded.has(message.id);
+            const detailsShown = detailsOpen.has(message.id);
             const imagesAllowed = imagesAllowedFor.has(message.id);
-            const rendered = bodyFor(message, imagesAllowed);
-            const attachmentCount = message.attachments?.length ?? 0;
+            const rendered = open ? bodyFor(message, imagesAllowed) : null;
+            const messageAttachments = message.attachments ?? [];
+            const attachmentCount = messageAttachments.length;
             const senderName = message.from.name?.trim() || '';
             const senderLabel = senderName || message.from.address;
             const showAddress = Boolean(senderName) && senderName.toLowerCase() !== message.from.address.toLowerCase();
+            const panelId = `${readerId}-msg-${message.id}`;
+            const toLine = recipientLine(message.to);
+            const ccList = message.cc ?? [];
+            const routes = messageActionRoutes(isLatest, {
+              hasMessageAction: Boolean(onMessageAction),
+              hasReplyAll: Boolean(onReplyAll),
+              hasForward: Boolean(onForward),
+            });
             return (
-              <article key={message.id} className="msg">
+              <article
+                key={message.id}
+                className={`msg ${open ? 'is-open' : 'is-collapsed'}${message.unread ? ' is-unread' : ''}`}
+                aria-label={`Message from ${senderLabel}`}
+              >
                 <div className="msg-head">
-                  <span className={`msg-avatar tone-${avatarTone(senderLabel)}`} aria-hidden>
-                    {avatarInitials(senderLabel)}
-                  </span>
-                  <div className="msg-ident">
-                    <div className="msg-from">
-                      {senderLabel}
-                      {message.phishing.verdict !== 'SAFE' ? (
-                        <span className="badge warn">{message.phishing.verdict.toLowerCase()}</span>
-                      ) : null}
-                      {attachmentCount > 0 ? (
-                        <span className="badge neutral">
-                          <Paperclip size={10} aria-hidden />
-                          {attachmentCount}
-                        </span>
-                      ) : null}
-                    </div>
-                    {showAddress ? <div className="msg-addr">{message.from.address}</div> : null}
-                  </div>
-                  <span className="msg-date">{formatStamp(message.date)}</span>
+                  <button
+                    type="button"
+                    className="msg-toggle"
+                    aria-expanded={open}
+                    aria-controls={panelId}
+                    title={open ? 'Collapse message' : 'Expand message'}
+                    onClick={() => setExpansion(toggleMessage(expansionView, message.id))}
+                  >
+                    <span className={`msg-avatar tone-${avatarTone(senderLabel)}`} aria-hidden>
+                      {avatarInitials(senderLabel)}
+                    </span>
+                    <span className="msg-ident">
+                      <span className="msg-from">
+                        {senderLabel}
+                        {message.unread ? <span className="badge">unread</span> : null}
+                        {message.phishing.verdict !== 'SAFE' ? (
+                          <span className="badge warn">{message.phishing.verdict.toLowerCase()}</span>
+                        ) : null}
+                        {attachmentCount > 0 ? (
+                          <span className="badge neutral" aria-label={`${attachmentCount} attachment${attachmentCount === 1 ? '' : 's'}`}>
+                            <Paperclip size={10} aria-hidden />
+                            {attachmentCount}
+                          </span>
+                        ) : null}
+                      </span>
+                      {open ? (
+                        showAddress ? <span className="msg-addr">{message.from.address}</span> : null
+                      ) : (
+                        <span className="msg-snippet">{messageSnippet(message) || '(empty message body)'}</span>
+                      )}
+                    </span>
+                    <span className="msg-date">{formatStamp(message.date)}</span>
+                    <ChevronDown size={14} aria-hidden className={`msg-chevron${open ? ' is-open' : ''}`} />
+                  </button>
                 </div>
-                {rendered.mode === 'html' ? (
-                  <>
-                    {!imagesAllowed && rendered.blockedImages > 0 ? (
-                      <div
-                        className="msg-images-blocked"
-                        role="status"
-                        style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0', fontSize: 12, color: 'var(--text)' }}
+                {open && rendered ? (
+                  <div id={panelId} className="msg-panel">
+                    <div className="msg-meta">
+                      <span className="msg-to">{toLine ? `to ${toLine}` : 'to undisclosed recipients'}</span>
+                      <button
+                        type="button"
+                        className="msg-details-toggle"
+                        aria-expanded={detailsShown}
+                        aria-controls={`${panelId}-details`}
+                        onClick={() =>
+                          setDetailsOpen((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(message.id)) next.delete(message.id);
+                            else next.add(message.id);
+                            return next;
+                          })
+                        }
                       >
-                        <ShieldCheck size={12} aria-hidden />
-                        <span>
-                          QuantMail blocked {rendered.blockedImages} remote{' '}
-                          {rendered.blockedImages === 1 ? 'image' : 'images'} to protect your privacy.
-                        </span>
-                        <button type="button" className="btn ghost sm" onClick={() => allowImages(message.id)}>
-                          Show images
-                        </button>
+                        {detailsShown ? 'Hide details' : 'Details'}
+                      </button>
+                    </div>
+                    {detailsShown ? (
+                      <dl id={`${panelId}-details`} className="msg-details">
+                        <dt>From</dt>
+                        <dd>{formatAddress(message.from)}</dd>
+                        <dt>To</dt>
+                        <dd>{(message.to ?? []).map(formatAddress).join(', ') || 'Undisclosed recipients'}</dd>
+                        {ccList.length > 0 ? (
+                          <>
+                            <dt>Cc</dt>
+                            <dd>{ccList.map(formatAddress).join(', ')}</dd>
+                          </>
+                        ) : null}
+                        <dt>Date</dt>
+                        <dd>{formatFullStamp(message.date)}</dd>
+                      </dl>
+                    ) : null}
+                    {rendered.mode === 'html' ? (
+                      <>
+                        {!imagesAllowed && rendered.blockedImages > 0 ? (
+                          <div
+                            className="msg-images-blocked"
+                            role="status"
+                            style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0', fontSize: 12, color: 'var(--text)' }}
+                          >
+                            <ShieldCheck size={12} aria-hidden />
+                            <span>
+                              QuantMail blocked {rendered.blockedImages} remote{' '}
+                              {rendered.blockedImages === 1 ? 'image' : 'images'} to protect your privacy.
+                            </span>
+                            <button type="button" className="btn ghost sm" onClick={() => allowImages(message.id)}>
+                              Show images
+                            </button>
+                          </div>
+                        ) : null}
+                        <div className="msg-body-html frame-wrap">
+                          <MailFrame title={`Message body from ${message.from.address}`} srcDoc={rendered.content} />
+                        </div>
+                      </>
+                    ) : (
+                      <div className="msg-body">{rendered.content}</div>
+                    )}
+                    {attachmentCount > 0 ? (
+                      <div className="attachments msg-attachments" role="group" aria-label={`Attachments in the message from ${senderLabel}`}>
+                        <div className="attachments-head">
+                          <Paperclip size={12} aria-hidden />
+                          Attachments ({attachmentCount})
+                        </div>
+                        {messageAttachments.map((attachment, attachmentIndex) => {
+                          const key = attachmentKey(message.id, attachment.id, attachmentIndex);
+                          const downloadingNow = downloading.has(key);
+                          return (
+                            <div key={key} className="attachment-row">
+                              <span className="attachment-icon">
+                                <FileText size={14} aria-hidden />
+                              </span>
+                              <div className="attachment-meta">
+                                <div className="attachment-name" title={attachment.filename}>
+                                  {attachment.filename}
+                                </div>
+                                <div className="attachment-size">
+                                  {attachment.contentType} - {formatBytes(attachment.sizeBytes)}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                className="attachment-dl"
+                                onClick={() => downloadAttachment(message.id, attachment, key)}
+                                disabled={downloadingNow}
+                                aria-busy={downloadingNow}
+                                aria-label={`Download ${attachment.filename}`}
+                                title={`Download ${attachment.filename}`}
+                              >
+                                {downloadingNow ? <span className="spinner" aria-hidden /> : <Download size={12} aria-hidden />}
+                                {downloadingNow ? 'Downloading' : 'Download'}
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : null}
-                    <div className="msg-body-html frame-wrap">
-                      <MailFrame title={`Message body from ${message.from.address}`} srcDoc={rendered.content} />
-                    </div>
-                  </>
-                ) : (
-                  <div className="msg-body">{rendered.content}</div>
-                )}
+                    {routes.reply || routes.replyAll || routes.forward ? (
+                      <div className="msg-actions" role="group" aria-label={`Actions for the message from ${senderLabel}`}>
+                        {routes.reply ? (
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            aria-label={`Reply to ${senderLabel}`}
+                            onClick={() => (routes.reply === 'inline' ? focusReply() : onMessageAction?.('reply', message.id))}
+                          >
+                            <Reply size={13} aria-hidden />
+                            Reply
+                          </button>
+                        ) : null}
+                        {routes.replyAll ? (
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            aria-label={`Reply all to the message from ${senderLabel}`}
+                            onClick={() => (routes.replyAll === 'message' ? onMessageAction?.('replyAll', message.id) : onReplyAll?.())}
+                          >
+                            <ReplyAll size={13} aria-hidden />
+                            Reply all
+                          </button>
+                        ) : null}
+                        {routes.forward ? (
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            aria-label={`Forward the message from ${senderLabel}`}
+                            onClick={() => (routes.forward === 'message' ? onMessageAction?.('forward', message.id) : onForward?.())}
+                          >
+                            <Forward size={13} aria-hidden />
+                            Forward
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
               </article>
             );
           })}
         </div>
-
-        {attachments.length > 0 ? (
-          <div className="attachments">
-            <div className="attachments-head">
-              <Paperclip size={12} aria-hidden />
-              Attachments
-            </div>
-            {attachments.map((attachment) => (
-              <div key={attachment.id} className="attachment-row">
-                <span className="attachment-icon">
-                  <FileText size={14} aria-hidden />
-                </span>
-                <div className="attachment-meta">
-                  <div className="attachment-name" title={attachment.filename}>
-                    {attachment.filename}
-                  </div>
-                  <div className="attachment-size">
-                    {attachment.contentType} - {formatBytes(attachment.sizeBytes)}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="attachment-dl"
-                  onClick={() => downloadAttachment(attachment)}
-                  title="Download attachment"
-                >
-                  <Download size={12} aria-hidden />
-                  Download
-                </button>
-              </div>
-            ))}
-          </div>
-        ) : null}
 
         {draft ? (
           <div className="reply inline-draft" aria-label="Draft reply">
@@ -1155,10 +1409,7 @@ export default function ThreadView({
                 className="reader-more-item"
                 onClick={() => {
                   setMoreOpen(false);
-                  const el = replyRef.current;
-                  if (!el) return;
-                  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-                  el.focus({ preventScroll: true });
+                  focusReply();
                 }}
               >
                 <Reply size={17} aria-hidden />
@@ -1273,6 +1524,15 @@ export default function ThreadView({
             </button>
           </div>
         </>
+      ) : null}
+
+      {calendarRequest ? (
+        <AddToCalendarDialog
+          key={`${calendarRequest.event.title}|${calendarRequest.event.startDate ?? ''}`}
+          event={calendarRequest.event}
+          threadSubject={subject}
+          onClose={closeCalendarDialog}
+        />
       ) : null}
     </section>
   );

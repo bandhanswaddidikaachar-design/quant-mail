@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   KeyboardAvoidingView,
   Modal,
@@ -12,12 +13,15 @@ import {
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
+import * as Haptics from 'expo-haptics';
 import {
   Calendar,
   Check,
+  ChevronDown,
   ChevronRight,
   Copy,
   FileText,
+  RefreshCw,
   Search,
   Send,
   Settings,
@@ -38,6 +42,19 @@ import {
   type QuantyChatMessage,
   type QuantyChatSource,
 } from '../lib/api-ai';
+import { QuantyMarkdown } from './QuantyMarkdown';
+import {
+  canRetryQuantyChat,
+  isSourcesExpanded,
+  prepareQuantySend,
+  quantyChatReducer,
+  quantySheetPadding,
+  turnCopyKey,
+  createQuantyChatState,
+  type QuantyChatAction,
+  type QuantyChatState,
+} from '../lib/quanty-chat-state';
+import { quantyMarkdownToPlainText } from '../lib/quanty-markdown';
 import type { ComposeParams } from '../screens/ComposeScreen';
 
 export interface QuantyChatModalProps {
@@ -58,6 +75,8 @@ export interface QuantyChatModalProps {
 interface ChatTurn extends QuantyChatMessage, Partial<Omit<QuantyChatSuccess, 'ok' | 'reply'>> {
   id: string;
   headers?: ReplyHeaders | null;
+  intent?: QuantyIntent;
+  failed?: boolean;
 }
 
 const SHORTCUTS: { intent: QuantyIntent; label: string }[] = [
@@ -109,21 +128,24 @@ function QuantySession({
   const { colors } = useTheme();
   const styles = useStyles();
 
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
-  const [input, setInput] = useState('');
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [copiedOtp, setCopiedOtp] = useState<string | null>(null);
+  // shims.d.ts types React without useReducer; a functional useState update is equivalent.
+  const [state, setState] = useState<QuantyChatState<ChatTurn>>(() => createQuantyChatState<ChatTurn>());
+  const dispatch = (action: QuantyChatAction<ChatTurn>) => setState((prev) => quantyChatReducer(prev, action));
+  const { turns, input, sending, error, stopped, copiedKey, expandedSources, lastPrompt } = state;
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
   const scrollRef = useRef<any>(null);
   const counterRef = useRef(0);
 
   const active = useRef(true);
   const requesting = useRef(false);
+  const requestId = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const scrollTarget = useRef('');
-  const otpTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const copyTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const threadSubject = activeThread?.subject ?? '';
   const search = onOpenSearch ?? onApplySearch;
+  const retryAvailable = canRetryQuantyChat(state);
+  const pad = quantySheetPadding(insets, Platform.OS, keyboardVisible, { sm: spacing.sm, base: spacing.base });
 
   useEffect(() => {
     active.current = true;
@@ -131,9 +153,11 @@ function QuantySession({
     const hide = rn.Keyboard.addListener('keyboardDidHide', () => setKeyboardVisible(false));
     return () => {
       active.current = false;
+      requestId.current += 1;
+      abortRef.current?.abort();
       show.remove();
       hide.remove();
-      if (otpTimer.current) clearTimeout(otpTimer.current);
+      Object.values(copyTimers.current).forEach(clearTimeout);
     };
   }, []);
 
@@ -142,32 +166,80 @@ function QuantySession({
     return `${prefix}-${counterRef.current}`;
   };
 
-  const sendPrompt = async (rawText: string, intent?: QuantyIntent) => {
-    const text = rawText.trim();
-    if (!text || requesting.current || !active.current) return;
-    requesting.current = true;
+  const cancelRequest = () => {
+    // Abort the HTTP call and invalidate the request id so a late answer is dropped either way.
+    abortRef.current?.abort();
+    abortRef.current = null;
+    requestId.current += 1;
+    requesting.current = false;
+    dispatch({ type: 'request-settled' });
+  };
+
+  // accessibilityLiveRegion is an Android-only React Native prop. VoiceOver needs an explicit
+  // announcement, so iOS gets one here; Android keeps the live regions and is not announced twice.
+  const announce = (message: string) => {
+    if (Platform.OS !== 'ios') return;
+    const info = AccessibilityInfo as { announceForAccessibility?: (text: string) => void };
+    info.announceForAccessibility?.(message);
+  };
+
+  // Stop aborts the HTTP call. Chat is read-only on the server, so nothing is left half-done, and a
+  // response that still arrives is dropped by the request id. The prompt stays retryable.
+  const stopRequest = () => {
+    if (!requesting.current) return;
+    cancelRequest();
+    dispatch({ type: 'request-stopped' });
+    announce('Stopped.');
+  };
+
+  const newChat = () => {
+    cancelRequest();
+    Object.values(copyTimers.current).forEach(clearTimeout);
+    copyTimers.current = {};
+    scrollTarget.current = '';
+    dispatch({ type: 'new-chat' });
+  };
+
+  const sendPrompt = async (rawText: string, intent?: QuantyIntent, retry = false) => {
+    if (requesting.current || !active.current) return;
+    const prepared = prepareQuantySend(turns, rawText, {
+      intent: retry ? lastPrompt?.intent ?? intent : intent,
+      retry,
+      id: nextId('u'),
+      previousPrompt: lastPrompt,
+    });
+    if (!prepared) return;
+    const prompt = prepared.prompt;
     const target = activeThread?.threadId ? { threadId: activeThread.threadId, accountId } : undefined;
     // Capture the reply context before waiting for Quanty, never from a selected file or a citation.
-    const snapshot = target && (intent === 'reply-file' || (!intent && /\b(reply|respond|attach\w*|jawab|javaab)\b/i.test(text)))
+    const snapshot = target && (prompt.intent === 'reply-file' || (!prompt.intent && /\b(reply|respond|attach\w*|jawab|javaab)\b/i.test(prompt.text)))
       ? loadReplyHeaders(target) : undefined;
-    const userTurn: ChatTurn = { id: nextId('u'), role: 'user', content: text };
-    scrollTarget.current = userTurn.id;
-    setTurns((prev) => [...prev, userTurn]);
-    setInput('');
-    setError(null);
-    setSending(true);
+    const sentAsTyped = !retry && input.trim() === prompt.text;
+
+    const id = ++requestId.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    requesting.current = true;
+    scrollTarget.current = prepared.userTurn?.id ?? turns[turns.length - 1]?.id ?? '';
+    dispatch({ type: 'request-start', retry, userTurn: prepared.userTurn, prompt });
+    const isCurrent = () => active.current && requestId.current === id;
     try {
       const res = await chatWithQuanty({
-        messages: [...turns.slice(-19), userTurn], activeThreadId: target?.threadId, accountId, intent, module: 'mail',
-      });
-      if (!active.current) return;
+        messages: prepared.history.slice(-20),
+        activeThreadId: target?.threadId,
+        accountId,
+        intent: prompt.intent,
+        module: 'mail',
+      }, { signal: controller.signal });
+      if (!isCurrent()) return;
       if (!res.ok) {
-        setError(res.message);
+        dispatch({ type: 'request-failure', message: res.message });
+        announce(res.message);
         return;
       }
       const headers = target && (res.intent === 'reply-file' || (!res.intent && res.draft))
         ? await (snapshot ?? loadReplyHeaders(target)) : undefined;
-      if (!active.current) return;
+      if (!isCurrent()) return;
       const assistantTurn: ChatTurn = {
         id: nextId('a'), role: 'assistant', content: res.reply, headers,
         intent: res.intent, brief: res.brief, candidates: res.candidates, approvalId: res.approvalId,
@@ -175,25 +247,37 @@ function QuantySession({
         detectedOtp: res.detectedOtp, searchQuery: res.searchQuery, followUps: res.followUps,
       };
       scrollTarget.current = assistantTurn.id;
-      setTurns((prev) => [...prev, assistantTurn]);
+      dispatch({ type: 'request-success', assistantTurn });
+      announce(`Quanty replied. ${quantyMarkdownToPlainText(res.reply).slice(0, 240)}`);
     } catch (cause) {
-      if (active.current) setError(isApiError(cause) && cause.status === 429
-        ? 'Quanty limit reached. Try again later.' : 'Could not reach Quanty. Check your connection and try again.');
+      if (!isCurrent()) return;
+      dispatch({
+        type: 'request-failure',
+        message: isApiError(cause) && cause.status === 429
+          ? 'Quanty limit reached. Try again later.' : 'Could not reach Quanty. Check your connection and try again.',
+      });
     } finally {
-      requesting.current = false;
-      if (active.current) setSending(false);
+      if (requestId.current === id) {
+        abortRef.current = null;
+        requesting.current = false;
+        if (isCurrent()) dispatch({ type: 'request-settled' });
+      }
     }
   };
 
-  const copyOtp = async (code: string) => {
+  const copyText = async (key: string, value: string, failureMessage: string) => {
     try {
-      await Clipboard.setStringAsync(code);
+      await Clipboard.setStringAsync(value);
       if (!active.current) return;
-      setCopiedOtp(code);
-      if (otpTimer.current) clearTimeout(otpTimer.current);
-      otpTimer.current = setTimeout(() => setCopiedOtp(null), 2200);
+      dispatch({ type: 'copied', key });
+      const previous = copyTimers.current[key];
+      if (previous) clearTimeout(previous);
+      copyTimers.current[key] = setTimeout(() => {
+        delete copyTimers.current[key];
+        if (active.current) dispatch({ type: 'copied', key: null });
+      }, 2200);
     } catch {
-      // ignore clipboard error
+      if (active.current) dispatch({ type: 'local-error', message: failureMessage });
     }
   };
 
@@ -221,74 +305,95 @@ function QuantySession({
   const prompts = activeThread ? THREAD_PROMPTS : STARTER_PROMPTS;
 
   return (
-      <KeyboardAvoidingView
-        style={styles.container}
-        enabled={Platform.OS === 'ios'}
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      >
-        <View style={[styles.header, { paddingTop: Platform.OS === 'android' ? insets.top + spacing.sm : spacing.sm }]}>
-          <View style={styles.headerTitleRow}>
-            <View style={styles.headerIcon}>
-              <Sparkles size={18} color={colors.brand} />
-            </View>
-            <View style={styles.headerText}>
-              <Text style={styles.title} numberOfLines={1}>
-                Quanty
-              </Text>
-              <Text style={styles.subtitle} numberOfLines={1}>
-                {activeThread && threadSubject ? `Thread: ${threadSubject}` : 'AI mail assistant'}
-              </Text>
-            </View>
+    <KeyboardAvoidingView
+      style={styles.container}
+      enabled={Platform.OS === 'ios'}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    >
+      <View style={[
+        styles.header,
+        { paddingTop: pad.headerTop, paddingLeft: pad.side.left, paddingRight: pad.side.right },
+      ]}>
+        <View style={styles.headerTitleRow}>
+          <View style={styles.headerIcon}>
+            <Sparkles size={18} color={colors.brand} />
           </View>
-          {onOpenSettings ? (
-            <TouchableOpacity style={styles.closeBtn} onPress={() => { onClose(); onOpenSettings(); }}
-              accessibilityRole="button" accessibilityLabel="Open settings">
-              <Settings size={19} color={colors.textSecondary} />
-            </TouchableOpacity>
-          ) : null}
+          <View style={styles.headerText}>
+            <Text style={styles.title} numberOfLines={1} accessibilityRole="header">Quanty</Text>
+            <Text style={styles.subtitle} numberOfLines={1}>
+              {activeThread && threadSubject ? `Thread: ${threadSubject}` : 'AI mail assistant'}
+            </Text>
+          </View>
+        </View>
+        <TouchableOpacity
+          style={[styles.closeBtn, !hasTurns && !sending && !input && !error && styles.disabled]}
+          onPress={newChat}
+          disabled={!hasTurns && !sending && !input && !error}
+          accessibilityRole="button"
+          accessibilityLabel="New chat"
+          accessibilityHint="Clears this conversation and starts a new one"
+        >
+          <RefreshCw size={18} color={colors.textSecondary} />
+        </TouchableOpacity>
+        {onOpenSettings ? (
           <TouchableOpacity
             style={styles.closeBtn}
-            onPress={onClose}
+            onPress={() => { onClose(); onOpenSettings(); }}
             accessibilityRole="button"
-            accessibilityLabel="Close Quanty"
+            accessibilityLabel="Open settings"
           >
-            <X size={20} color={colors.textSecondary} />
+            <Settings size={19} color={colors.textSecondary} />
           </TouchableOpacity>
-        </View>
-
-        <ScrollView
-          ref={scrollRef}
-          style={styles.body}
-          contentContainerStyle={[styles.bodyContent, { paddingBottom: spacing.lg }]}
-          keyboardShouldPersistTaps="handled"
+        ) : null}
+        <TouchableOpacity
+          style={styles.closeBtn}
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Close Quanty"
         >
-          {!hasTurns ? (
-            <View style={styles.welcome}>
-              <View style={styles.welcomeBadge}>
-                <Sparkles size={24} color={colors.brand} />
-              </View>
-              <Text style={styles.welcomeTitle}>Ask Quanty anything about your mail</Text>
-              <Text style={styles.welcomeHint}>
-                {activeThread
-                  ? `Ask for a summary, action items, OTPs, or a reply draft for "${threadSubject || 'this thread'}".`
-                  : 'Summarize threads, find unread items, copy OTPs, or draft emails in seconds.'}
-              </Text>
-              <View style={styles.promptGrid}>
-                {prompts.map((prompt) => (
-                  <TouchableOpacity
-                    key={prompt}
-                    style={styles.promptChip}
-                    onPress={() => void sendPrompt(prompt)}
-                    accessibilityRole="button"
-                    accessibilityLabel={prompt}
-                  >
-                    <Text style={styles.promptChipText}>{prompt}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
+          <X size={20} color={colors.textSecondary} />
+        </TouchableOpacity>
+      </View>
+
+      <ScrollView
+        ref={scrollRef}
+        style={styles.body}
+        contentContainerStyle={[
+          styles.bodyContent,
+          { paddingBottom: spacing.lg, paddingLeft: pad.side.left, paddingRight: pad.side.right },
+        ]}
+        keyboardShouldPersistTaps="handled"
+      >
+        {!hasTurns ? (
+          <View style={styles.welcome}>
+            <View style={styles.welcomeBadge}>
+              <Sparkles size={24} color={colors.brand} />
             </View>
-          ) : (
-            turns.map((turn) => (
+            <Text style={styles.welcomeTitle}>Ask Quanty anything about your mail</Text>
+            <Text style={styles.welcomeHint}>
+              {activeThread
+                ? `Ask for a summary, action items, OTPs, or a reply draft for "${threadSubject || 'this thread'}".`
+                : 'Summarize threads, find unread items, copy OTPs, or draft emails in seconds.'}
+            </Text>
+            <View style={styles.promptGrid}>
+              {prompts.map((prompt) => (
+                <TouchableOpacity
+                  key={prompt}
+                  style={styles.promptChip}
+                  onPress={() => void sendPrompt(prompt)}
+                  accessibilityRole="button"
+                  accessibilityLabel={prompt}
+                >
+                  <Text style={styles.promptChipText}>{prompt}</Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          </View>
+        ) : (
+          turns.map((turn) => {
+            const sourcesOpen = isSourcesExpanded(state, turn.id);
+            const replyKey = turnCopyKey(turn.id, 'reply');
+            return (
               <View
                 key={turn.id}
                 onLayout={(event: { nativeEvent: { layout: { y: number } } }) => {
@@ -305,10 +410,29 @@ function QuantySession({
                       <Text style={styles.assistantLabel}>Quanty</Text>
                     </View>
                   ) : null}
-                  <Text style={[styles.bubbleText, turn.role === 'user' && styles.userBubbleText]}>
-                    {turn.content}
-                  </Text>
+                  {turn.role === 'user' ? (
+                    <Text style={[styles.bubbleText, styles.userBubbleText]}>{turn.content}</Text>
+                  ) : (
+                    <QuantyMarkdown text={turn.content} textStyle={styles.bubbleText} live />
+
+                  )}
                 </View>
+
+                {turn.role === 'assistant' && turn.content ? (
+                  <View style={styles.turnActions}>
+                    <TouchableOpacity
+                      style={styles.actionPill}
+                      onPress={() => void copyText(replyKey, quantyMarkdownToPlainText(turn.content), 'Could not copy the reply.')}
+                      accessibilityRole="button"
+                      accessibilityLabel={copiedKey === replyKey ? 'Reply copied' : 'Copy reply'}
+                    >
+                      {copiedKey === replyKey
+                        ? <Check size={14} color={colors.success} />
+                        : <Copy size={14} color={colors.textSecondary} />}
+                      <Text style={styles.actionPillText}>{copiedKey === replyKey ? 'Copied' : 'Copy'}</Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : null}
 
                 {turn.brief ? (
                   <View style={styles.draftCard}>
@@ -340,13 +464,13 @@ function QuantySession({
                 {turn.detectedOtp ? (
                   <TouchableOpacity
                     style={styles.otpPill}
-                    onPress={() => void copyOtp(turn.detectedOtp as string)}
+                    onPress={() => void copyText(turnCopyKey(turn.id, 'otp'), turn.detectedOtp as string, 'Could not copy the code.')}
                     accessibilityRole="button"
                     accessibilityLabel={`Copy OTP ${turn.detectedOtp}`}
                   >
                     <Text style={styles.otpLabel}>One-time code</Text>
                     <Text style={styles.otpCode}>{turn.detectedOtp}</Text>
-                    {copiedOtp === turn.detectedOtp ? (
+                    {copiedKey === turnCopyKey(turn.id, 'otp') ? (
                       <View style={styles.otpCopyRow}>
                         <Check size={14} color={colors.success} />
                         <Text style={styles.otpCopyText}>Copied</Text>
@@ -384,8 +508,12 @@ function QuantySession({
                     {activeThread && !turn.headers ? (
                       <Text style={styles.errorText}>Could not verify reply details. Reopen this thread and try again.</Text>
                     ) : compose ? (
-                      <TouchableOpacity style={styles.primaryAction} onPress={() => openDraft(turn)}
-                        accessibilityRole="button" accessibilityLabel="Open draft in Compose">
+                      <TouchableOpacity
+                        style={styles.primaryAction}
+                        onPress={() => openDraft(turn)}
+                        accessibilityRole="button"
+                        accessibilityLabel="Open draft in Compose"
+                      >
                         <SquarePen size={15} color={colors.onBrand} />
                         <Text style={styles.primaryActionText}>Open in Compose</Text>
                       </TouchableOpacity>
@@ -434,20 +562,44 @@ function QuantySession({
 
                 {turn.sources && turn.sources.length > 0 ? (
                   <View style={styles.sourcesWrap}>
-                    <Text style={styles.sourcesLabel}>SOURCES</Text>
-                    <View style={styles.sourceChipsRow}>
-                      {turn.sources.map((src) => {
-                        const open = sourceAction(src);
-                        const key = `${src.kind}-${src.id}`;
-                        const label = <Text style={styles.sourceChipText} numberOfLines={1}>{src.title}</Text>;
-                        return open ? (
-                          <TouchableOpacity key={key} style={styles.sourceChip} onPress={() => { onClose(); open(); }}
-                            accessibilityRole="button" accessibilityLabel={`Open ${src.kind}: ${src.title}`}>
-                            {label}
-                          </TouchableOpacity>
-                        ) : <View key={key} style={styles.sourceChip}>{label}</View>;
-                      })}
-                    </View>
+                    <TouchableOpacity
+                      style={styles.sourcesToggle}
+                      onPress={() => dispatch({ type: 'toggle-sources', turnId: turn.id })}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Sources, ${turn.sources.length}`}
+                      accessibilityState={{ expanded: sourcesOpen }}
+                    >
+                      <ChevronDown
+                        size={15}
+                        color={colors.muted}
+                        style={{ transform: [{ rotate: sourcesOpen ? '180deg' : '0deg' }] }}
+                      />
+                      <Text style={styles.sourcesLabel}>SOURCES ({turn.sources.length})</Text>
+                    </TouchableOpacity>
+                    {sourcesOpen ? (
+                      <View style={styles.sourceChipsRow}>
+                        {turn.sources.map((src) => {
+                          const open = sourceAction(src);
+                          const key = `${src.kind}-${src.id}`;
+                          const label = <Text style={styles.sourceChipText} numberOfLines={1}>{src.title}</Text>;
+                          return open ? (
+                            <TouchableOpacity
+                              key={key}
+                              style={styles.sourceChip}
+                              onPress={() => { onClose(); open(); }}
+                              accessibilityRole="button"
+                              accessibilityLabel={`Open ${src.kind}: ${src.title}`}
+                            >
+                              {label}
+                            </TouchableOpacity>
+                          ) : (
+                            <View key={key} style={styles.sourceChip} accessibilityLabel={`Source: ${src.title}`}>
+                              {label}
+                            </View>
+                          );
+                        })}
+                      </View>
+                    ) : null}
                   </View>
                 ) : null}
 
@@ -461,6 +613,7 @@ function QuantySession({
                         disabled={sending}
                         accessibilityRole="button"
                         accessibilityLabel={q}
+                        accessibilityState={{ disabled: sending }}
                       >
                         <Text style={styles.followUpText}>{q}</Text>
                       </TouchableOpacity>
@@ -468,58 +621,115 @@ function QuantySession({
                   </View>
                 ) : null}
               </View>
-            ))
-          )}
+            );
+          })
+        )}
 
-          {sending ? (
-            <View style={styles.thinkingRow}>
-              <ActivityIndicator size="small" color={colors.brand} />
-              <Text style={styles.thinkingText}>Quanty is thinking...</Text>
-            </View>
-          ) : null}
+        {sending ? (
+          <View style={styles.thinkingRow}>
+            <ActivityIndicator size="small" color={colors.brand} />
+            <Text style={styles.thinkingText} accessibilityLiveRegion="polite">Quanty is thinking...</Text>
+          </View>
+        ) : null}
 
-          {error ? (
-            <View style={styles.errorBox} accessibilityLiveRegion="polite">
-              <Text style={styles.errorText}>{error}</Text>
-            </View>
-          ) : null}
-        </ScrollView>
-
-        <View style={[styles.composerWrap, { paddingBottom: keyboardVisible ? spacing.sm : Math.max(insets.bottom, spacing.sm) }]}>
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
-            style={styles.shortcuts} contentContainerStyle={styles.shortcutRow}>
-            {SHORTCUTS.map(({ intent, label }) => (
-              <TouchableOpacity key={intent} style={styles.shortcut} accessibilityRole="button" disabled={sending}
-                onPress={() => void sendPrompt(input.trim() || label, intent)}>
-                <Text style={styles.followUpText}>{label}</Text>
-              </TouchableOpacity>
-            ))}
-          </ScrollView>
-          <View style={styles.inputRow}>
-            <TextInput
-              style={styles.input}
-              value={input}
-              onChangeText={setInput}
-              placeholder={activeThread ? 'Ask about this thread...' : 'Ask Quanty about your mail...'}
-              placeholderTextColor={colors.muted}
-              multiline
-              maxLength={4000}
-              editable={!sending}
-              onSubmitEditing={() => void sendPrompt(input)}
-              accessibilityLabel="Message Quanty"
-            />
+        {stopped && retryAvailable ? (
+          <View style={styles.stoppedBox}>
+            <Text style={styles.stoppedText} accessibilityLiveRegion="polite">Stopped.</Text>
             <TouchableOpacity
-              style={[styles.sendBtn, (!input.trim() || sending) && styles.sendBtnDisabled]}
-              onPress={() => void sendPrompt(input)}
-              disabled={!input.trim() || sending}
+              style={styles.stoppedRetryBtn}
+              onPress={() => { if (lastPrompt) void sendPrompt(lastPrompt.text, lastPrompt.intent, true); }}
+              accessibilityRole="button"
+              accessibilityLabel="Retry"
+            >
+              <RefreshCw size={14} color={colors.accent} />
+              <Text style={styles.followUpText}>Retry</Text>
+            </TouchableOpacity>
+          </View>
+        ) : null}
+
+        {error ? (
+          <View style={styles.errorBox}>
+            <Text style={styles.errorText} accessibilityRole="alert" accessibilityLiveRegion="assertive">{error}</Text>
+            {retryAvailable ? (
+              <TouchableOpacity
+                style={styles.retryBtn}
+                onPress={() => { if (lastPrompt) void sendPrompt(lastPrompt.text, lastPrompt.intent, true); }}
+                disabled={sending}
+                accessibilityRole="button"
+                accessibilityLabel="Retry"
+                accessibilityState={{ disabled: sending }}
+              >
+                <RefreshCw size={14} color={colors.danger} />
+                <Text style={styles.retryText}>Retry</Text>
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        ) : null}
+      </ScrollView>
+
+      <View style={[
+        styles.composerWrap,
+        { paddingBottom: pad.composerBottom, paddingLeft: pad.side.left, paddingRight: pad.side.right },
+      ]}>
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
+          style={styles.shortcuts} contentContainerStyle={styles.shortcutRow}>
+          {SHORTCUTS.map(({ intent, label }) => (
+            <TouchableOpacity
+              key={intent}
+              style={styles.shortcut}
+              accessibilityRole="button"
+              accessibilityLabel={label}
+              accessibilityState={{ disabled: sending }}
+              disabled={sending}
+              onPress={() => void sendPrompt(input.trim() || label, intent)}
+            >
+              <Text style={styles.followUpText}>{label}</Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
+        <View style={styles.inputRow}>
+          <TextInput
+            style={styles.input}
+            value={input}
+            onChangeText={(value: string) => dispatch({ type: 'set-input', value })}
+            placeholder={activeThread ? 'Ask about this thread...' : 'Ask Quanty about your mail...'}
+            placeholderTextColor={colors.muted}
+            multiline
+            maxLength={4000}
+            editable={!sending}
+            accessibilityLabel="Message Quanty"
+          />
+          {sending ? (
+            <TouchableOpacity
+              style={styles.sendBtn}
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+                stopRequest();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Stop"
+              accessibilityHint="Stops waiting for Quanty's answer"
+            >
+              <View style={styles.stopGlyph} />
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              style={[styles.sendBtn, !input.trim() && styles.sendBtnDisabled]}
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
+                void sendPrompt(input);
+              }}
+              disabled={!input.trim()}
               accessibilityRole="button"
               accessibilityLabel="Send message to Quanty"
+              accessibilityState={{ disabled: !input.trim() }}
             >
               <Send size={18} color={colors.onBrand} />
             </TouchableOpacity>
-          </View>
+          )}
         </View>
-      </KeyboardAvoidingView>
+      </View>
+    </KeyboardAvoidingView>
   );
 }
 
@@ -571,6 +781,9 @@ const useStyles = makeStyles((colors) => ({
     justifyContent: 'center',
     borderRadius: radii.full,
   },
+  disabled: {
+    opacity: 0.4,
+  },
   body: {
     flex: 1,
   },
@@ -609,6 +822,8 @@ const useStyles = makeStyles((colors) => ({
     marginTop: spacing.md,
   },
   promptChip: {
+    minHeight: 44,
+    justifyContent: 'center',
     paddingHorizontal: spacing.base,
     paddingVertical: spacing.md,
     borderRadius: radii.lg,
@@ -664,7 +879,24 @@ const useStyles = makeStyles((colors) => ({
   userBubbleText: {
     color: colors.onBrand,
   },
+  turnActions: {
+    flexDirection: 'row',
+  },
+  actionPill: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.sm,
+    borderRadius: radii.full,
+  },
+  actionPillText: {
+    color: colors.textSecondary,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.semibold,
+  },
   otpPill: {
+    minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
@@ -735,7 +967,7 @@ const useStyles = makeStyles((colors) => ({
     justifyContent: 'center',
     gap: spacing.xs,
     marginTop: spacing.xs,
-    minHeight: 40,
+    minHeight: 44,
     borderRadius: radii.md,
     backgroundColor: colors.brand,
   },
@@ -745,6 +977,7 @@ const useStyles = makeStyles((colors) => ({
     fontWeight: typography.fontWeights.semibold,
   },
   searchChip: {
+    minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
@@ -791,6 +1024,12 @@ const useStyles = makeStyles((colors) => ({
   sourcesWrap: {
     gap: spacing.xs,
   },
+  sourcesToggle: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
   sourcesLabel: {
     color: colors.muted,
     fontSize: typography.fontSizes.tiny,
@@ -803,6 +1042,8 @@ const useStyles = makeStyles((colors) => ({
     gap: spacing.xs,
   },
   sourceChip: {
+    minHeight: 44,
+    justifyContent: 'center',
     paddingHorizontal: spacing.sm,
     paddingVertical: spacing.xs,
     borderRadius: radii.full,
@@ -821,6 +1062,8 @@ const useStyles = makeStyles((colors) => ({
     gap: spacing.xs,
   },
   followUpChip: {
+    minHeight: 44,
+    justifyContent: 'center',
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs,
     borderRadius: radii.full,
@@ -843,16 +1086,56 @@ const useStyles = makeStyles((colors) => ({
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
   },
+  stoppedBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    paddingLeft: spacing.md,
+    borderRadius: radii.md,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  stoppedText: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.sm,
+  },
+  stoppedRetryBtn: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.md,
+  },
   errorBox: {
     padding: spacing.md,
     borderRadius: radii.md,
     backgroundColor: colors.dangerSubtle,
     borderWidth: 1,
     borderColor: colors.danger,
+    gap: spacing.sm,
   },
   errorText: {
     color: colors.danger,
     fontSize: typography.fontSizes.sm,
+  },
+  retryBtn: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    alignSelf: 'flex-start',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.danger,
+  },
+  retryText: {
+    color: colors.danger,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
   },
   composerWrap: {
     paddingHorizontal: spacing.base,
@@ -864,8 +1147,11 @@ const useStyles = makeStyles((colors) => ({
   shortcuts: { flexGrow: 0, marginBottom: spacing.sm },
   shortcutRow: { gap: spacing.sm },
   shortcut: {
-    justifyContent: 'center', minHeight: 40, paddingHorizontal: spacing.md,
-    borderRadius: radii.full, backgroundColor: colors.accentSubtle,
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.full,
+    backgroundColor: colors.accentSubtle,
   },
   inputRow: {
     flexDirection: 'row',
@@ -895,5 +1181,11 @@ const useStyles = makeStyles((colors) => ({
   },
   sendBtnDisabled: {
     opacity: 0.45,
+  },
+  stopGlyph: {
+    width: 14,
+    height: 14,
+    borderRadius: radii.xs,
+    backgroundColor: colors.onBrand,
   },
 }));

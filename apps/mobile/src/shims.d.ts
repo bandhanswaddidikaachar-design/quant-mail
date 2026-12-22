@@ -156,6 +156,17 @@ declare module 'react-native-safe-area-context' {
   export const useSafeAreaInsets: () => { top: number; bottom: number; left: number; right: number };
 }
 
+declare module 'react-native-svg' {
+  const Svg: any;
+  export default Svg;
+  export const Circle: any;
+  export const Defs: any;
+  export const LinearGradient: any;
+  export const Path: any;
+  export const Rect: any;
+  export const Stop: any;
+}
+
 declare module 'react-native-screens' {
   export const enableScreens: (shouldEnableScreens?: boolean) => void;
 }

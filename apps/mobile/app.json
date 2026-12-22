@@ -7,6 +7,7 @@
     "scheme": "quantmail",
     "userInterfaceStyle": "dark",
     "backgroundColor": "#000000",
+    "icon": "./assets/icon.png",
     "newArchEnabled": true,
     "splash": {
       "backgroundColor": "#000000",
@@ -22,7 +23,8 @@
       "package": "in.quantrinity.quantmail",
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
-        "backgroundColor": "#000000"
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#2563EB"
       },
       "userInterfaceStyle": "dark",
       "backgroundColor": "#000000"
@@ -30,6 +32,6 @@
     "web": {
       "bundler": "metro"
     },
-    "plugins": ["expo-notifications"]
+    "plugins": ["expo-notifications", "./plugins/with-ios-deployment-target"]
   }
 }

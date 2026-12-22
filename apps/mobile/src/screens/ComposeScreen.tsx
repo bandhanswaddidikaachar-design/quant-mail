@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
-  KeyboardAvoidingView,
   Platform,
   ScrollView,
   StyleSheet,
@@ -13,6 +12,8 @@ import {
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
+import * as Haptics from 'expo-haptics';
+import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   AlertTriangle,
   Calendar,
@@ -20,7 +21,6 @@ import {
   ChevronDown,
   Clock,
   FileText,
-  Paperclip,
   SquarePen,
   Send,
   Sparkles,
@@ -33,28 +33,33 @@ import { Account, AiAssistRequest, EmailTemplateSnippet } from '../types';
 import { apiClient } from '../lib/api-client';
 import {
   AvailabilitySlot,
-  cancelScheduledSend,
   createDraft,
   deleteDraft,
   describeComposeError,
   fetchFreeSlots,
   getDraft,
   isNotFoundError,
-  isUndoTooLateError,
   listTemplates,
   readUndoSendSeconds,
   searchContacts,
-  sendJobFailureMessage,
   sendMail,
-  undoPendingSend,
   undoSendParam,
   updateDraft,
-  waitForSendJob,
 } from '../lib/api-compose';
+import { captureSendSession, isCurrentSendSession, undoSend } from '../lib/undo-send';
 import { readCachedPrefs } from '../lib/api-settings';
 import { fileContentSource, getFile } from '../lib/api-files';
 import { AttachmentError, attachmentPayload, saveComposeDraft, stageAttachment, stageReplyFiles } from '../lib/compose-drafts';
 import { storage } from '../lib/storage';
+import {
+  KeyboardFrame,
+  MIN_TOUCH_TARGET,
+  composeHeaderTopPadding,
+  composeKeyboardStrategy,
+  composeSideInsets,
+  dockedKeyboardTop,
+  keyboardOverlap,
+} from '../lib/compose-layout';
 import { countOutbox, enqueueOutboxItem, isOfflineError } from '../lib/offline-cache';
 import type { SendMailRequest } from '../lib/api-compose';
 import {
@@ -138,28 +143,35 @@ interface ComposeSnapshot {
 
 interface ToastState {
   message: string;
-  jobId?: string;
-  /** Pending send inside the undo window: compose stays open until this ends. */
-  pending?: boolean;
-  /** Epoch ms when the pending send goes out. */
-  sendAtMs?: number;
 }
 
 type DraftStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 const AUTOSAVE_DELAY_MS = 1500;
 
+function tick(): void {
+  // Haptics are best effort: simulators and some Android devices reject.
+  Haptics.selectionAsync().catch(() => undefined);
+}
+
 export function ComposeScreen(props: ComposeScreenProps): React.ReactNode {
   const params = props.route?.params;
   // A reused navigation screen must not carry an old draft id, editor contents or downloads across targets.
   const key = JSON.stringify([params?.draftId, params?.accountId, params?.threadId, params?.inReplyTo, params?.fileIds]);
-  return <ComposeEditor key={key} {...props} />;
+  // Measure the presented surface, not the window behind an iOS sheet. Compact/full-screen
+  // presentations can have a nonzero top inset even on the same device.
+  return (
+    <SafeAreaProvider>
+      <ComposeEditor key={key} {...props} />
+    </SafeAreaProvider>
+  );
 }
 
 function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNode {
   const params = useRef(route?.params ?? {}).current;
   const styles = useStyles();
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
   const [accountId, setAccountId] = useState<string>(params.accountId ?? '');
@@ -205,8 +217,11 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
   const [slotsError, setSlotsError] = useState<string | null>(null);
   const [pickedSlots, setPickedSlots] = useState<string[]>([]);
   const bodyInputRef = useRef<any>(null);
+  const rootRef = useRef<any>(null);
+  const keyboardFrame = useRef<KeyboardFrame | null>(null);
+  const keyboardPadValue = useRef(0);
+  const keyboardPad = useRef(new rn.Animated.Value(0)).current;
   const draftIdRef = useRef<string | null>(params.draftId ?? null);
-  const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const offlineCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirty = useRef(false);
   const closed = useRef(false);
@@ -241,6 +256,55 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
 
   const formats = useMemo(() => activeFormats(body, selection), [body, selection]);
 
+  // Keyboard avoidance. Android resizes the window (app.json softwareKeyboardLayoutMode), and
+  // ComposeRoute already reserves the gesture-bar inset. iOS does not resize, and React Native's
+  // KeyboardAvoidingView mis-measures inside the modal sheet, so the overlap is computed here from
+  // the container's real window position and the docked keyboard frame.
+  const syncKeyboardPad = useCallback((durationMs: number): void => {
+    if (composeKeyboardStrategy(Platform.OS) !== 'overlap') return;
+    const node = rootRef.current;
+    if (!node || typeof node.measureInWindow !== 'function') return;
+    node.measureInWindow((_x: number, y: number, _width: number, height: number) => {
+      if (!mounted.current) return;
+      const window = rn.Dimensions.get('window');
+      const next = keyboardOverlap(y + height, dockedKeyboardTop(keyboardFrame.current, window.width, window.height));
+      if (next === keyboardPadValue.current) return;
+      keyboardPadValue.current = next;
+      if (durationMs > 0) {
+        rn.Animated.timing(keyboardPad, {
+          toValue: next,
+          duration: durationMs,
+          easing: rn.Easing.out(rn.Easing.quad),
+          useNativeDriver: false,
+        }).start();
+      } else {
+        keyboardPad.setValue(next);
+      }
+    });
+  }, [keyboardPad]);
+
+  useEffect(() => {
+    if (composeKeyboardStrategy(Platform.OS) !== 'overlap') return undefined;
+    const change = rn.Keyboard.addListener('keyboardWillChangeFrame', (event: any) => {
+      keyboardFrame.current = event?.endCoordinates ?? null;
+      syncKeyboardPad(typeof event?.duration === 'number' ? event.duration : 250);
+    });
+    const shown = rn.Keyboard.addListener('keyboardDidShow', (event: any) => {
+      keyboardFrame.current = event?.endCoordinates ?? null;
+      syncKeyboardPad(0);
+    });
+    const hidden = rn.Keyboard.addListener('keyboardDidHide', () => {
+      keyboardFrame.current = null;
+      syncKeyboardPad(0);
+    });
+    return () => {
+      change.remove();
+      shown.remove();
+      hidden.remove();
+      keyboardPad.stopAnimation();
+    };
+  }, [keyboardPad, syncKeyboardPad]);
+
   useEffect(() => {
     mounted.current = true;
     void countOutbox()
@@ -251,7 +315,6 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
     return () => {
       mounted.current = false;
       if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
-      if (undoTimer.current) clearTimeout(undoTimer.current);
       if (offlineCloseTimer.current) clearTimeout(offlineCloseTimer.current);
     };
   }, []);
@@ -618,6 +681,13 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
 
   const send = async (override?: { skipSubjectCheck?: boolean }): Promise<void> => {
     if (sending || attaching || draftLoading || loadError || closed.current) return;
+    // Navigation can unmount this editor while the request is in flight. Only a change of
+    // session invalidates the handoff; closing the editor itself must not lose Undo.
+    const sendSession = captureSendSession();
+    if (!isCurrentSendSession(sendSession)) {
+      setSendError('Your session is unavailable. Reopen the mailbox before sending.');
+      return;
+    }
     const finalTo = uniqueAddresses([...to, ...splitAddresses(toInput)]);
     const finalCc = uniqueAddresses([...cc, ...splitAddresses(ccInput)]);
     const finalBcc = uniqueAddresses([...bcc, ...splitAddresses(bccInput)]);
@@ -641,7 +711,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         {
           text: 'Send anyway',
           onPress: () => {
-            void send({ skipSubjectCheck: true });
+            if (mounted.current && isCurrentSendSession(sendSession)) void send({ skipSubjectCheck: true });
           },
         },
       ]);
@@ -662,6 +732,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
 
     try {
       await saveChain.current;
+      if (!isCurrentSendSession(sendSession)) return;
       // Server accepts an integer 1..60 and rejects it together with scheduledAt, so the field is
       // omitted for scheduled sends and when the undo window is off (0).
       const undoSeconds = undoSendParam(scheduledAt ? 0 : await readUndoSendSeconds(), scheduledAt);
@@ -682,88 +753,88 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         undoSendSeconds: undoSeconds,
         importance: importanceHigh ? 'high' : undefined,
       };
+      if (!isCurrentSendSession(sendSession)) return;
       outboxPayload = payload;
       const result = await sendMail(payload);
+      if (!isCurrentSendSession(sendSession)) return;
+      // A local UI/queue failure after server acceptance must never enqueue a second send.
+      outboxPayload = null;
+
+      // Transfer both the countdown and ownership of the autosaved draft before unmount.
+      if (result.jobId && (result.status === 'pending' || result.status === 'scheduled')) {
+        undoSend.begin({
+          jobId: result.jobId,
+          kind: result.status === 'pending' ? 'send' : 'scheduled',
+          sendAt: result.sendAt ?? scheduledAt,
+          undoSeconds,
+          draftId: draftIdRef.current,
+          draft: {
+            accountId: activeAccount.accountId,
+            to: finalTo,
+            cc: finalCc,
+            bcc: finalBcc,
+            subject,
+            body,
+            htmlBody: markdownToHtml(body),
+            inReplyTo: replyMeta.current.inReplyTo,
+            references: replyMeta.current.references,
+            threadId: draftThreadId.current,
+            attachments: attachments.length ? attachments : undefined,
+          },
+        });
+        draftIdRef.current = null;
+        closed.current = true;
+        dirty.current = false;
+        if (mounted.current) {
+          setSending(false);
+          navigation.goBack();
+        }
+        return;
+      }
 
       closed.current = true;
+      // Only a confirmed immediate delivery can delete its draft here. A response without
+      // a job id cannot offer Undo; never claim a pending or scheduled email was sent.
+      if (result.status === 'sent') void deleteServerDraft();
       if (!mounted.current) return;
       setSending(false);
-
-      const leave = (): void => {
-        if (!mounted.current || !closed.current) return;
-        // The send contract carries no draftId, so the draft is removed once the send is final.
-        void deleteServerDraft();
-        navigation.goBack();
-      };
-
-      const finalize = (delayMs: number, heldJobId?: string): void => {
-        if (undoTimer.current) clearTimeout(undoTimer.current);
-        undoTimer.current = setTimeout(() => {
-          undoTimer.current = null;
-          if (!mounted.current || !closed.current) return;
-          if (!heldJobId) {
-            leave();
-            return;
-          }
-          // The held message is dispatched in the background; a failure there (e.g. too large for
-          // external delivery) would otherwise be silent and the content lost. Keep the screen open.
-          setToast({ message: 'Sending' });
-          void waitForSendJob(heldJobId).then((state) => {
-            if (!mounted.current || !closed.current) return;
-            if (state?.status === 'FAILED') {
-              closed.current = false;
-              dirty.current = true;
-              attachmentVersion.current += 1;
-              setToast(null);
-              setSendError(sendJobFailureMessage(state.error));
-              return;
-            }
-            leave();
-          });
-        }, Math.max(0, delayMs));
-      };
-
-      if (result.status === 'pending' && result.jobId) {
-        const parsed = result.sendAt ? Date.parse(result.sendAt) : NaN;
-        const sendAtMs = Number.isFinite(parsed) ? parsed : Date.now() + (undoSeconds ?? 0) * 1000;
-        setToast({ message: 'Sending', jobId: result.jobId, pending: true, sendAtMs });
-        finalize(sendAtMs - Date.now() + 1200, result.jobId);
-      } else if (result.status === 'scheduled' || scheduledAt) {
-        setToast({
-          message: `Email scheduled for ${formatScheduledAt(result.sendAt ?? scheduledAt ?? '')}`,
-          jobId: result.jobId,
-        });
-        finalize(3500);
-      } else {
-        setToast({ message: 'Email sent' });
-        finalize(900);
-      }
+      const scheduled = result.status === 'scheduled';
+      setToast({ message: scheduled
+        ? `Email scheduled for ${formatScheduledAt(result.sendAt ?? scheduledAt ?? '')}`
+        : result.status === 'pending' ? 'Email queued' : 'Email sent' });
+      offlineCloseTimer.current = setTimeout(() => {
+        offlineCloseTimer.current = null;
+        if (mounted.current && closed.current && isCurrentSendSession(sendSession)) navigation.goBack();
+      }, scheduled ? 3500 : 900);
     } catch (cause) {
-      if (!mounted.current) return;
+      if (!mounted.current || !isCurrentSendSession(sendSession)) return;
       setSending(false);
       if (outboxPayload && isOfflineError(cause)) {
         try {
           await enqueueOutboxItem(outboxPayload);
-          if (!mounted.current) return;
+          if (!mounted.current || !isCurrentSendSession(sendSession)) return;
           closed.current = true;
           dirty.current = false;
           setSendError(null);
           setQueuedOffline(true);
           void countOutbox()
             .then((count) => {
-              if (mounted.current) setOutboxPending(count);
+              if (mounted.current && isCurrentSendSession(sendSession)) setOutboxPending(count);
             })
-            .catch(() => setOutboxPending((current) => current + 1));
+            .catch(() => {
+              if (mounted.current && isCurrentSendSession(sendSession)) setOutboxPending((current) => current + 1);
+            });
           setToast({ message: 'Saved to outbox — will send when back online' });
           // The full message is safe in the outbox; a lingering autosaved draft is not needed.
           void deleteServerDraft();
           if (offlineCloseTimer.current) clearTimeout(offlineCloseTimer.current);
           offlineCloseTimer.current = setTimeout(() => {
             offlineCloseTimer.current = null;
-            if (mounted.current) navigation.goBack();
+            if (mounted.current && isCurrentSendSession(sendSession)) navigation.goBack();
           }, 1800);
           return;
         } catch (queueError) {
+          if (!mounted.current || !isCurrentSendSession(sendSession)) return;
           setSendError(describeComposeError(queueError, 'Could not save this message to the outbox.'));
           return;
         }
@@ -771,53 +842,6 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
       setSendError(describeComposeError(cause, 'Could not send this email.'));
     }
   };
-
-  const undoScheduled = async (): Promise<void> => {
-    const jobId = toast?.jobId;
-    if (!jobId) return;
-    // Hold the screen open while the cancel is in flight.
-    if (undoTimer.current) clearTimeout(undoTimer.current);
-    undoTimer.current = null;
-    const wasPending = Boolean(toast?.pending);
-    setToast({ message: 'Undoing' });
-    try {
-      if (wasPending) await undoPendingSend(jobId);
-      else await cancelScheduledSend(jobId);
-      if (!mounted.current) return;
-      closed.current = false;
-      dirty.current = true;
-      attachmentVersion.current += 1;
-      setToast(null);
-      setScheduledAt(null);
-      setSendError(null);
-    } catch (cause) {
-      if (!mounted.current) return;
-      const message = isUndoTooLateError(cause)
-        ? wasPending
-          ? 'Too late to undo. The email was already sent.'
-          : 'This scheduled send no longer exists.'
-        : `Could not undo: ${describeComposeError(cause, 'Please try again.')}`;
-      setToast({ message });
-      undoTimer.current = setTimeout(() => {
-        undoTimer.current = null;
-        if (mounted.current && closed.current) {
-          void deleteServerDraft();
-          navigation.goBack();
-        }
-      }, 2500);
-    }
-  };
-
-  // Countdown tick for the undo-send snackbar.
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!toast?.pending) return;
-    const interval = setInterval(() => setNowMs(Date.now()), 250);
-    return () => clearInterval(interval);
-  }, [toast?.pending]);
-  const undoSecondsLeft = toast?.pending && toast.sendAtMs
-    ? Math.max(0, Math.ceil((toast.sendAtMs - nowMs) / 1000))
-    : 0;
 
   // ---------------------------------------------------------------------------
   // Templates (GET /v1/templates)
@@ -854,10 +878,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
     if (sending || attaching) return;
     Keyboard_dismiss();
     if (closed.current) {
-      // A send is already accepted (pending or scheduled); leaving lets it go out.
-      if (undoTimer.current) clearTimeout(undoTimer.current);
-      undoTimer.current = null;
-      void deleteServerDraft();
+      // An accepted job's draft now belongs to the host, not this screen.
       finish();
       return;
     }
@@ -1012,7 +1033,13 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
 
   if (draftLoading || loadError) {
     return (
-      <View style={[styles.screen, styles.loadingPanel]}>
+      <View
+        style={[
+          styles.screen,
+          styles.loadingPanel,
+          { paddingTop: composeHeaderTopPadding(insets.top) + spacing.base },
+        ]}
+      >
         {draftLoading ? <ActivityIndicator color={colors.accent} /> : null}
         <Text style={loadError ? styles.statusError : styles.statusText} accessibilityLiveRegion="polite">
           {loadError ?? (params.fileIds?.length ? 'Loading attachments…' : 'Opening draft…')}
@@ -1031,6 +1058,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
 
   const canSend = !sending && !attaching && !toast && !!activeAccount && (to.length > 0 || toInput.trim().length > 0);
   const multipleAccounts = accounts.length > 1;
+  const sideInsets = composeSideInsets(insets);
   const statusLabel = queuedOffline
     ? 'Saved to outbox'
     : draftStatus === 'saving'
@@ -1044,12 +1072,15 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
             : '';
 
   return (
-    <KeyboardAvoidingView
-      style={styles.screen}
-      enabled={Platform.OS === 'ios'}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+    <rn.Animated.View
+      ref={rootRef}
+      style={[
+        styles.screen,
+        { paddingLeft: sideInsets.left, paddingRight: sideInsets.right, paddingBottom: keyboardPad },
+      ]}
+      onLayout={() => syncKeyboardPad(0)}
     >
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: composeHeaderTopPadding(insets.top) }]}>
         <TouchableOpacity
           style={styles.iconButton}
           onPress={requestClose}
@@ -1067,19 +1098,6 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
             {statusLabel}
           </Text>
         </View>
-        <TouchableOpacity
-          style={styles.iconButton}
-          onPress={() => setAttachMenuOpen(true)}
-          disabled={sending || attaching}
-          accessibilityRole="button"
-          accessibilityLabel="Attach"
-        >
-          {attaching ? (
-            <ActivityIndicator size="small" color={colors.textSecondary} />
-          ) : (
-            <Paperclip size={20} color={staged.length > 0 ? colors.accent : colors.textSecondary} />
-          )}
-        </TouchableOpacity>
         <TouchableOpacity
           style={[styles.sendButton, !canSend && styles.sendPillDisabled]}
           onPress={() => {
@@ -1104,7 +1122,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         style={styles.scrollView}
         contentContainerStyle={styles.scroll}
         keyboardShouldPersistTaps="handled"
-        keyboardDismissMode="interactive"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
       >
         <TouchableOpacity
           style={styles.fromRow}
@@ -1222,8 +1240,8 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
             <Calendar size={14} color={colors.secondaryAccent} />
             <Text style={styles.scheduledText}>Scheduled for {formatScheduledAt(scheduledAt)}</Text>
             <TouchableOpacity
+              style={styles.iconButton}
               onPress={() => setScheduledAt(null)}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               accessibilityRole="button"
               accessibilityLabel="Clear scheduled send"
             >
@@ -1262,8 +1280,8 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
           <XCircle size={15} color={colors.danger} />
           <Text style={styles.errorText}>{sendError}</Text>
           <TouchableOpacity
+            style={styles.iconButton}
             onPress={() => setSendError(null)}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
             accessibilityRole="button"
             accessibilityLabel="Dismiss error"
           >
@@ -1271,51 +1289,6 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
           </TouchableOpacity>
         </View>
       ) : null}
-
-      <View style={styles.extrasBar}>
-        <TouchableOpacity
-          style={[styles.extrasButton, scheduledAt ? styles.extrasButtonActive : null]}
-          onPress={() => setScheduleOpen(true)}
-          disabled={sending}
-          accessibilityRole="button"
-          accessibilityLabel={scheduledAt ? `Scheduled for ${formatScheduledAt(scheduledAt)}` : 'Schedule send'}
-        >
-          <Calendar size={20} color={scheduledAt ? colors.accent : colors.textSecondary} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={styles.extrasButton}
-          onPress={openAvailability}
-          disabled={sending}
-          accessibilityRole="button"
-          accessibilityLabel="Available times"
-        >
-          <Clock size={20} color={colors.textSecondary} />
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.extrasButton, importanceHigh ? styles.extrasButtonActive : null]}
-          onPress={() => {
-            touch();
-            setImportanceHigh((current) => !current);
-          }}
-          disabled={sending}
-          accessibilityRole="button"
-          accessibilityState={{ selected: importanceHigh }}
-          accessibilityLabel={importanceHigh ? 'High importance on' : 'Mark as high importance'}
-        >
-          <AlertTriangle size={20} color={importanceHigh ? colors.danger : colors.textSecondary} />
-        </TouchableOpacity>
-        {signature ? (
-          <TouchableOpacity
-            style={styles.extrasButton}
-            onPress={insertSignature}
-            disabled={sending}
-            accessibilityRole="button"
-            accessibilityLabel="Insert signature"
-          >
-            <SquarePen size={20} color={colors.textSecondary} />
-          </TouchableOpacity>
-        ) : null}
-      </View>
 
       <FormattingToolbar
         formats={formats}
@@ -1329,31 +1302,72 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         onSubmitLink={handleLinkSubmit}
         onAttach={() => setAttachMenuOpen(true)}
         onDone={() => Keyboard_dismiss()}
+        attaching={attaching}
+        hasAttachments={staged.length > 0}
+        disabled={sending}
+        extras={
+          <>
+            <TouchableOpacity
+              style={[styles.extrasButton, scheduledAt ? styles.extrasButtonActive : null]}
+              onPress={() => {
+                tick();
+                setScheduleOpen(true);
+              }}
+              disabled={sending}
+              accessibilityRole="button"
+              accessibilityLabel={scheduledAt ? `Scheduled for ${formatScheduledAt(scheduledAt)}` : 'Schedule send'}
+            >
+              <Calendar size={20} color={scheduledAt ? colors.accent : colors.textSecondary} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.extrasButton}
+              onPress={() => {
+                tick();
+                openAvailability();
+              }}
+              disabled={sending}
+              accessibilityRole="button"
+              accessibilityLabel="Available times"
+            >
+              <Clock size={20} color={colors.textSecondary} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.extrasButton, importanceHigh ? styles.extrasButtonActive : null]}
+              onPress={() => {
+                tick();
+                touch();
+                setImportanceHigh((current) => !current);
+              }}
+              disabled={sending}
+              accessibilityRole="button"
+              accessibilityState={{ selected: importanceHigh }}
+              accessibilityLabel={importanceHigh ? 'High importance on' : 'Mark as high importance'}
+            >
+              <AlertTriangle size={20} color={importanceHigh ? colors.danger : colors.textSecondary} />
+            </TouchableOpacity>
+            {signature ? (
+              <TouchableOpacity
+                style={styles.extrasButton}
+                onPress={() => {
+                  tick();
+                  insertSignature();
+                }}
+                disabled={sending}
+                accessibilityRole="button"
+                accessibilityLabel="Insert signature"
+              >
+                <SquarePen size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
+            ) : null}
+          </>
+        }
       />
 
       {sending || toast ? (
         <View style={styles.toast} pointerEvents="box-none" accessibilityLiveRegion="polite">
           <Text style={styles.toastText}>
-            {toast
-              ? toast.pending
-                ? `Sending in ${undoSecondsLeft}s`
-                : toast.message
-              : scheduledAt
-                ? 'Scheduling email'
-                : 'Email sending'}
+            {toast ? toast.message : scheduledAt ? 'Scheduling email' : 'Email sending'}
           </Text>
-          {toast?.jobId ? (
-            <TouchableOpacity
-              onPress={() => {
-                void undoScheduled();
-              }}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              accessibilityRole="button"
-              accessibilityLabel={toast.pending ? 'Undo send' : 'Undo scheduled send'}
-            >
-              <Text style={styles.toastAction}>Undo</Text>
-            </TouchableOpacity>
-          ) : null}
         </View>
       ) : null}
 
@@ -1616,7 +1630,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
           ) : null}
         </ScrollView>
       </ComposeSheet>
-    </KeyboardAvoidingView>
+    </rn.Animated.View>
   );
 }
 
@@ -1645,12 +1659,11 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     alignItems: 'center',
     gap: spacing.xs,
     paddingHorizontal: spacing.sm,
-    paddingTop: spacing.quad,
     paddingBottom: spacing.sm,
   },
   iconButton: {
-    width: 44,
-    height: 44,
+    width: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1667,8 +1680,8 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     color: colors.danger,
   },
   sendButton: {
-    width: 44,
-    height: 44,
+    width: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
     marginLeft: spacing.xs,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1678,19 +1691,9 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   sendPillDisabled: {
     opacity: 0.45,
   },
-  extrasBar: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-    paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.xs,
-    borderTopWidth: 1,
-    borderTopColor: colors.borderSubtle,
-    backgroundColor: colors.surface,
-  },
   extrasButton: {
-    width: 44,
-    height: 44,
+    width: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: radii.full,
@@ -1812,6 +1815,7 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     backgroundColor: colors.secondaryAccentSubtle,
   },
   scheduledText: {
+    flexShrink: 1,
     color: colors.secondaryAccent,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.medium,
@@ -1820,7 +1824,7 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'flex-start',
-    minHeight: 40,
+    minHeight: MIN_TOUCH_TARGET,
     gap: spacing.xs,
     marginTop: spacing.md,
     paddingHorizontal: spacing.md,
@@ -1883,13 +1887,9 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.medium,
   },
-  toastAction: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.base,
-    fontWeight: typography.fontWeights.semibold,
-    paddingLeft: spacing.base,
-  },
   menuRow: {
+    minHeight: MIN_TOUCH_TARGET,
+    justifyContent: 'center',
     paddingVertical: spacing.md,
     paddingHorizontal: spacing.xs,
   },
@@ -1937,6 +1937,8 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     marginBottom: spacing.md,
   },
   aiAction: {
+    minHeight: MIN_TOUCH_TARGET,
+    justifyContent: 'center',
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs,
     borderRadius: radii.full,

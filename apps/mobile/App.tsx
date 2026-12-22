@@ -14,6 +14,7 @@ import { ThemeProvider, useTheme } from './src/theme/ThemeProvider';
 import { configurePushNotifications } from './src/lib/push';
 import { flushOutbox } from './src/lib/offline-cache';
 import { sendMail } from './src/lib/api-compose';
+import { UndoSendHost } from './src/components/UndoSendHost';
 
 function ThemedApp() {
   const { colors, scheme } = useTheme();
@@ -40,6 +41,7 @@ function ThemedApp() {
       <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} backgroundColor={colors.background} />
       <NavigationContainer theme={navigationTheme}>
         <RootNavigator />
+        <UndoSendHost />
       </NavigationContainer>
     </View>
   );

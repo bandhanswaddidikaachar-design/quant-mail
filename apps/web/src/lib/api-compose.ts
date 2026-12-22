@@ -283,10 +283,14 @@ export async function sendComposedMail(payload: ComposeSendPayload): Promise<Com
     return { kind: 'pending', jobId, sendAt };
   }
   if (status === 'scheduled') {
+    // A scheduled send replies 202 { status: 'SCHEDULED', job: { jobId, scheduledAt } } with no top-level jobId.
+    const job = res.job && typeof res.job === 'object' ? (res.job as Record<string, unknown>) : undefined;
+    const nestedId = typeof job?.jobId === 'string' && job.jobId ? job.jobId : undefined;
+    const nestedAt = typeof job?.scheduledAt === 'string' ? job.scheduledAt : undefined;
     return {
       kind: 'scheduled',
-      jobId: jobId ?? (typeof res.messageId === 'string' ? res.messageId : undefined),
-      scheduledAt: typeof res.scheduledAt === 'string' ? res.scheduledAt : payload.scheduledAt,
+      jobId: jobId ?? nestedId ?? (typeof res.messageId === 'string' ? res.messageId : undefined),
+      scheduledAt: typeof res.scheduledAt === 'string' ? res.scheduledAt : nestedAt ?? payload.scheduledAt,
     };
   }
   if (status === 'failed') {

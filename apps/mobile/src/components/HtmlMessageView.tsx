@@ -1,10 +1,11 @@
-﻿import React, { useEffect, useMemo, useRef } from 'react';
-import { Alert, StyleSheet, Text, View } from 'react-native';
+﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Text, View } from 'react-native';
 // Deep import: the package entry also exports Node-only modules (node:sqlite).
 import { sanitizeMailHtml } from '@quant-os/quant-mail/src/html-sanitizer';
-import { colors } from '../theme/colors';
+import { makeStyles } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { openExternalUrl, rn } from '../lib/mail-utils';
+import { FALLBACK_IMAGE_RATIO, MAX_IMAGE_HEIGHT, imageRatio, isTrackingPixel } from '../lib/html-image';
 
 export interface HtmlMessageViewProps {
   html?: string | null;
@@ -334,6 +335,52 @@ function headingStyle(level: number): { fontSize: number; lineHeight: number } {
   return { fontSize: 16, lineHeight: 22 };
 }
 
+/**
+ * Remote image at its natural aspect ratio (bounded), never taller than MAX_IMAGE_HEIGHT.
+ * Only mounted when remote images are allowed, so nothing is fetched while they are blocked.
+ */
+function MessageImage({
+  uri,
+  alt,
+  styles,
+}: {
+  uri: string;
+  alt: string;
+  styles: ReturnType<typeof useStyles>;
+}): React.ReactNode {
+  const [ratio, setRatio] = useState<number>(FALLBACK_IMAGE_RATIO);
+  const [hidden, setHidden] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  if (hidden) return null;
+  return (
+    <View style={styles.imageWrap}>
+      {failed ? (
+        <Text style={styles.imageCaption}>{alt ? `Image could not be loaded: ${alt}` : 'Image could not be loaded'}</Text>
+      ) : (
+        <rn.Image
+          source={{ uri }}
+          style={[styles.image, { aspectRatio: ratio }]}
+          resizeMode="contain"
+          accessibilityLabel={alt || 'Remote image'}
+          onLoad={(event: { nativeEvent?: { source?: { width?: number; height?: number } } }) => {
+            const width = event?.nativeEvent?.source?.width;
+            const height = event?.nativeEvent?.source?.height;
+            if (isTrackingPixel(width, height)) {
+              setHidden(true);
+              return;
+            }
+            const next = imageRatio(width, height);
+            if (next !== null) setRatio(next);
+          }}
+          onError={() => setFailed(true)}
+        />
+      )}
+      {alt && !failed ? <Text style={styles.imageCaption}>{alt}</Text> : null}
+    </View>
+  );
+}
+
 export function HtmlMessageView({
   html,
   text,
@@ -341,6 +388,7 @@ export function HtmlMessageView({
   onBlockedImagesChange,
   onOpenLink,
 }: HtmlMessageViewProps): React.ReactNode {
+  const styles = useStyles();
   const prepared = useMemo(() => {
     const source = (html ?? '').trim();
     if (!source) {
@@ -462,17 +510,7 @@ export function HtmlMessageView({
         }
         if (block.kind === 'image') {
           if (!allowRemoteImages) return null;
-          return (
-            <View key={index} style={styles.imageWrap}>
-              <rn.Image
-                source={{ uri: block.uri }}
-                style={styles.image}
-                resizeMode="contain"
-                accessibilityLabel={block.alt || 'Remote image'}
-              />
-              {block.alt ? <Text style={styles.imageCaption}>{block.alt}</Text> : null}
-            </View>
-          );
+          return <MessageImage key={`${index}-${block.uri}`} uri={block.uri} alt={block.alt} styles={styles} />;
         }
         return <View key={index} style={styles.divider} />;
       })}
@@ -483,7 +521,7 @@ export function HtmlMessageView({
   );
 }
 
-const styles = StyleSheet.create({
+const useStyles = makeStyles((colors) => ({
   container: {
     gap: spacing.sm,
   },
@@ -561,7 +599,7 @@ const styles = StyleSheet.create({
   },
   image: {
     width: '100%',
-    height: 180,
+    maxHeight: MAX_IMAGE_HEIGHT,
     borderRadius: radii.sm,
   },
   imageCaption: {
@@ -585,6 +623,6 @@ const styles = StyleSheet.create({
     fontStyle: 'italic',
     marginTop: spacing.sm,
   },
-});
+}));
 
 

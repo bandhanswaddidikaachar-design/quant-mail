@@ -52,10 +52,13 @@ export async function summarizeThreadWithQuanty(threadId: string): Promise<Threa
   });
 }
 
-export async function chatWithQuanty(params: QuantyChatInput): Promise<QuantyChatResult> {
+export async function chatWithQuanty(
+  params: QuantyChatInput,
+  options: { signal?: AbortSignal } = {},
+): Promise<QuantyChatResult> {
   const body = quantyRequest(params);
   if (!body) return { ok: false, code: 'INVALID_MESSAGES', message: 'Enter a message for Quanty.', retryAfter: null };
-  const response = await apiClient.call<unknown>('/v1/ai/chat', { method: 'POST', body });
+  const response = await apiClient.call<unknown>('/v1/ai/chat', { method: 'POST', body, signal: options.signal });
   return normalizeQuantyChat(response, body.intent);
 }
 

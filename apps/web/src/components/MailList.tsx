@@ -35,7 +35,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   reassignCategory,
   type InboxFocus,
@@ -60,6 +60,7 @@ import {
 } from '@/lib/api-mail';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { dateGroupHeaders } from '@/lib/date-groups';
+import { nextRowIndex, rovingTabIndex, tabKeyTarget } from '@/lib/list-focus';
 import { undoGroupsFor } from '@/lib/mail-undo';
 import {
   finishMailGesture,
@@ -467,11 +468,16 @@ export default function MailList({
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
+  const [filterPlacement, setFilterPlacement] = useState<{ top: number; maxHeight: number }>();
 
   const toolbarRef = useRef<HTMLDivElement | null>(null);
   const rowMenuRef = useRef<HTMLDivElement | null>(null);
   const filterWrapRef = useRef<HTMLDivElement | null>(null);
   const filterSheetRef = useRef<HTMLDivElement | null>(null);
+  const filterButtonRef = useRef<HTMLButtonElement | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const hadSelection = useRef(false);
+  const filterSheetWasOpenRef = useRef(false);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
@@ -608,13 +614,17 @@ export default function MailList({
     });
   }, [threads]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (displayThreads.length === 0) {
       setHighlightIndex(-1);
       prevSelectedIdRef.current = selectedId;
       return;
     }
-    if (selectedId && selectedId !== prevSelectedIdRef.current) {
+    // Keep keyboard focus attached to its thread even if a refresh inserts mail above it.
+    const focusedRow = document.activeElement?.closest<HTMLElement>('.thread-row');
+    if (focusedRow && listScrollRef.current?.contains(focusedRow)) {
+      setHighlightIndex(displayThreads.findIndex((item) => item.threadId === focusedRow.dataset.threadId));
+    } else if (selectedId && selectedId !== prevSelectedIdRef.current) {
       const index = displayThreads.findIndex((thread) => thread.threadId === selectedId);
       if (index >= 0) {
         setHighlightIndex(index);
@@ -655,6 +665,27 @@ export default function MailList({
   useEffect(() => {
     if (selectionCount === 0) setOpenMenu(null);
   }, [selectionCount]);
+
+  const focusRow = useCallback((index: number) => {
+    const item = displayThreads[index];
+    if (!item) return;
+    const row = rowRefs.current.get(item.threadId);
+    row?.querySelector<HTMLButtonElement>('.thread-trigger')?.focus({ preventScroll: true });
+    row?.scrollIntoView({ block: 'nearest' });
+  }, [displayThreads]);
+
+  useEffect(() => {
+    // A removed batch bar must not leave keyboard users stranded on the document body.
+    if (hadSelection.current && !selectionCount && document.activeElement === document.body) {
+      focusRow(Math.max(0, Math.min(highlightIndex, displayThreads.length - 1)));
+    }
+    hadSelection.current = selectionCount > 0;
+  }, [displayThreads.length, focusRow, highlightIndex, selectionCount]);
+
+  useEffect(() => {
+    if (openMenu) toolbarRef.current?.querySelector<HTMLElement>('[role="menu"] button')?.focus();
+    if (rowMenu && !rowMenu.viaSwipe) rowMenuRef.current?.querySelector<HTMLElement>('[role="menu"] button')?.focus();
+  }, [openMenu, rowMenu]);
 
   const toggleSelected = useCallback((threadId: string) => {
     setSelectedIds((current) => {
@@ -902,13 +933,11 @@ export default function MailList({
 
   const moveHighlight = useCallback(
     (delta: number) => {
-      if (displayThreads.length === 0) return;
-      setHighlightIndex((current) => {
-        const base = current < 0 ? (delta > 0 ? -1 : 0) : current;
-        return Math.max(0, Math.min(displayThreads.length - 1, base + delta));
-      });
+      const next = nextRowIndex(highlightIndex, delta, displayThreads.length);
+      if (next < 0) return;
+      focusRow(next);
     },
-    [displayThreads.length],
+    [displayThreads.length, focusRow, highlightIndex],
   );
 
   useEffect(() => {
@@ -922,19 +951,15 @@ export default function MailList({
       if (target && (target.isContentEditable || tag === 'input' || tag === 'textarea' || tag === 'select')) {
         return;
       }
-      if (target?.closest('.overlay, .palette-overlay')) return;
+      if (filterSheetOpen || event.isComposing || event.defaultPrevented ||
+          target?.closest('.overlay, .palette-overlay, .qm-dock, .qm-quanty-drawer, [role="separator"], [role="dialog"]')) return;
 
       const rawKey = event.key;
       const key = rawKey.length === 1 ? rawKey.toLowerCase() : rawKey;
       const interactive = target?.closest('button, a, [role="button"], [role="checkbox"]');
 
       if (key === 'Escape') {
-        if (openMenu !== null) {
-          event.preventDefault();
-          event.stopPropagation();
-          setOpenMenu(null);
-          return;
-        }
+        if (rowMenu || openMenu) return; // Local menu handler restores its own opener.
         if (selectionCount === 0) return;
         event.preventDefault();
         event.stopPropagation();
@@ -944,7 +969,9 @@ export default function MailList({
 
       const handled = ['j', 'k', 'x', 'e', 's', 'o', 'u', '#', 'Enter', 'ArrowDown', 'ArrowUp'];
       if (!handled.includes(key)) return;
-      if (key === 'Enter' && interactive) return;
+      if (interactive && (!interactive.matches('.thread-trigger') || key === 'Enter')) return;
+      // The trigger owns native arrow navigation even with single-key shortcuts switched off.
+      if ((key === 'ArrowUp' || key === 'ArrowDown') && target !== document.body) return;
 
       const activeThread = highlightIndex >= 0 ? displayThreads[highlightIndex] : undefined;
       const keyboardIds = selectionCount > 0
@@ -1054,7 +1081,9 @@ export default function MailList({
     return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [
     displayThreads,
+    filterSheetOpen,
     highlightIndex,
+    rowMenu,
     keyboardEnabled,
     moveHighlight,
     moveIds,
@@ -1250,6 +1279,9 @@ export default function MailList({
       if (next.intent === 'pending') return;
       // Only consume an intentional swipe or pull at the top. Leave native scrolling and pinch zoom alone.
       event.preventDefault();
+      if (next.intent === 'horizontal' && next.ready && !gesture.ready) {
+        try { navigator.vibrate?.(8); } catch { /* Optional feedback must never interfere with release. */ }
+      }
       gestureRef.current = next;
       setPreview(next);
     };
@@ -1325,6 +1357,16 @@ export default function MailList({
 
   useEffect(() => {
     if (!rowMenu) return;
+    const onEscape = (event: KeyboardEvent) => {
+      // A click on blank space can move focus to body, outside the section's key handler.
+      if (event.key !== 'Escape' || event.target !== document.body) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const opener = rowMenuRef.current?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]');
+      if (opener && !rowMenu.viaSwipe) opener.focus();
+      else rowRefs.current.get(rowMenu.threadId)?.querySelector<HTMLButtonElement>('.thread-trigger')?.focus();
+      setRowMenu(null);
+    };
     if (rowMenu.viaSwipe) {
       // The last row may be flush with the bottom of the scrollport.
       rowMenuRef.current?.querySelector('.row-menu')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1334,14 +1376,11 @@ export default function MailList({
       if (target && rowMenuRef.current?.contains(target)) return;
       setRowMenu(null);
     };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setRowMenu(null);
-    };
     window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onEscape, true);
     return () => {
       window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onEscape, true);
     };
   }, [rowMenu]);
 
@@ -1353,14 +1392,59 @@ export default function MailList({
       setFilterSheetOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setFilterSheetOpen(false);
+      if (event.key !== 'Escape' || !(event.target instanceof Node) || !(event.target === document.body || sectionRef.current?.contains(event.target))) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setFilterSheetOpen(false);
     };
     window.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       window.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
+  }, [filterSheetOpen]);
+
+  // Desktop: anchor the popover under the Filter bar instead of a fixed offset. Phones use the bottom sheet.
+  useLayoutEffect(() => {
+    if (!filterSheetOpen) return;
+    const place = () => {
+      const section = sectionRef.current;
+      const anchor = filterWrapRef.current;
+      if (!section || !anchor || !window.matchMedia('(min-width: 768px)').matches) {
+        setFilterPlacement(undefined);
+        return;
+      }
+      const viewportTop = Math.ceil(anchor.getBoundingClientRect().bottom + 6);
+      const top = viewportTop - section.getBoundingClientRect().top;
+      const maxHeight = Math.max(0, window.innerHeight - viewportTop - 12);
+      setFilterPlacement((prev) => prev?.top === top && prev.maxHeight === maxHeight ? prev : { top, maxHeight });
+    };
+    place();
+    const scroll = listScrollRef.current;
+    const resize = new ResizeObserver(place);
+    if (filterWrapRef.current) resize.observe(filterWrapRef.current);
+    if (sectionRef.current) resize.observe(sectionRef.current);
+    window.addEventListener('resize', place);
+    scroll?.addEventListener('scroll', place);
+    return () => {
+      resize.disconnect();
+      window.removeEventListener('resize', place);
+      scroll?.removeEventListener('scroll', place);
+    };
+  }, [filterSheetOpen, selectionCount, filters]);
+
+  // Move focus into the popover on open and back to the Filter button when it closes.
+  useEffect(() => {
+    if (filterSheetOpen) {
+      filterSheetWasOpenRef.current = true;
+      filterSheetRef.current?.querySelector<HTMLElement>('.filter-pill')?.focus();
+      return;
+    }
+    if (!filterSheetWasOpenRef.current) return;
+    filterSheetWasOpenRef.current = false;
+    const active = document.activeElement;
+    if (!active || active === document.body) filterButtonRef.current?.focus();
   }, [filterSheetOpen]);
 
   const activeFilterCount =
@@ -1438,8 +1522,25 @@ export default function MailList({
 
   return (
     <section
+      ref={sectionRef}
       className="pane list"
       aria-label="Thread list"
+      onKeyDown={(event) => {
+        // MailApp also has a bubbling window listener. A key on a secondary control must
+        // never fall through to a destructive shortcut for the open reader thread.
+        if (['e', '#', 'j', 'k'].includes(event.key) && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.stopPropagation();
+        }
+        if (event.key !== 'Escape' || (!openMenu && !rowMenu)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        const owner = rowMenu ? rowMenuRef.current : toolbarRef.current;
+        const opener = owner?.querySelector<HTMLButtonElement>('button[aria-expanded="true"]');
+        if (opener) opener.focus();
+        else if (rowMenu) focusRow(displayThreads.findIndex((item) => item.threadId === rowMenu.threadId));
+        setOpenMenu(null);
+        setRowMenu(null);
+      }}
       data-chrome-hidden={isChromeHidden ? 'true' : undefined}
     >
       {selectionCount > 0 ? (
@@ -1731,7 +1832,21 @@ export default function MailList({
 
             <div className="focus-filter-sticky" ref={filterWrapRef}>
               <div className="focus-filter-bar">
-                <div className="focus-tabs" role="tablist" aria-label="Inbox focus">
+                <div
+                  className="focus-tabs"
+                  role="tablist"
+                  aria-label="Inbox focus"
+                  onKeyDown={(event) => {
+                    const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+                    const from = tabs.findIndex((node) => node === document.activeElement);
+                    const to = from < 0 ? null : tabKeyTarget(event.key, from, tabs.length);
+                    if (to === null) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    tabs[to]?.focus();
+                    onFocusChange(FOCUS_TABS[to].value);
+                  }}
+                >
                   {FOCUS_TABS.map((tab) => {
                     const count =
                       tab.value === '' ? focusCounts?.all : tab.value === 'FOCUSED' ? focusCounts?.focused : focusCounts?.other;
@@ -1741,6 +1856,7 @@ export default function MailList({
                         type="button"
                         role="tab"
                         className="focus-tab"
+                        tabIndex={focus === tab.value ? 0 : -1}
                         aria-selected={focus === tab.value}
                         onClick={() => onFocusChange(tab.value)}
                       >
@@ -1757,6 +1873,7 @@ export default function MailList({
 
                 {onFiltersChange ? (
                   <button
+                    ref={filterButtonRef}
                     type="button"
                     className={`focus-filter-btn${filtersActive || filterSheetOpen ? ' active' : ''}`}
                     aria-expanded={filterSheetOpen}
@@ -1827,12 +1944,6 @@ export default function MailList({
                   >
                     Clear all
                   </button>
-                </div>
-              ) : null}
-
-              {onFiltersChange && filterSheetOpen ? (
-                <div className="filter-sheet-desktop">
-                  {/* Rendered below outside sticky backdrop-filter container on mobile */}
                 </div>
               ) : null}
             </div>
@@ -1922,6 +2033,7 @@ export default function MailList({
               const unread = thread.unread;
               const selected = selectedIds.has(thread.threadId);
               const active = highlightIndex === index;
+              const tabIndex = rovingTabIndex(index, highlightIndex, displayThreads.length);
               const outgoing = subtitle === 'sent' || subtitle === 'drafts' || thread.folder === 'SENT' || thread.folder === 'DRAFTS';
               const recipients = outgoing ? recipientLabel(thread) : null;
               const sender = recipients ?? senderLabel(thread);
@@ -1957,6 +2069,7 @@ export default function MailList({
                   style={rowOffsetX !== 0 ? { transform: `translate3d(${rowOffsetX}px, 0, 0)` } : undefined}
                   aria-current={active ? 'true' : undefined}
                   data-thread-id={thread.threadId}
+                  onFocus={() => setHighlightIndex(index)}
                   onClick={() => {
                     if (selectionCount > 0) {
                       setHighlightIndex(index);
@@ -1967,9 +2080,28 @@ export default function MailList({
                   }}
                   title={thread.subject || '(no subject)'}
                 >
+                  {/* A sibling button keeps selection and quick actions out of the trigger's accessible name.
+                      Its click bubbles to the existing row delegate, including in batch mode. */}
+                  <button
+                    type="button"
+                    className="thread-trigger"
+                    tabIndex={tabIndex}
+                    aria-label={`${selectionCount ? (selected ? 'Deselect' : 'Select') : 'Open'} ${unread ? 'unread ' : ''}${senderDisplay}: ${thread.subject || '(no subject)'}`}
+                    aria-pressed={selectionCount ? selected : undefined}
+                    onKeyDown={(event) => {
+                      if (event.metaKey || event.altKey || event.ctrlKey || event.nativeEvent.isComposing) return;
+                      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+                      event.preventDefault();
+                      event.stopPropagation();
+                      if (event.key === 'Home') focusRow(0);
+                      else if (event.key === 'End') focusRow(displayThreads.length - 1);
+                      else moveHighlight(event.key === 'ArrowDown' ? 1 : -1);
+                    }}
+                  />
                   {unread ? <span className="unread-dot" role="img" aria-label="Unread" /> : null}
                   <button
                     type="button"
+                    tabIndex={tabIndex}
                     role="checkbox"
                     aria-checked={selected}
                     aria-label={selected ? `Deselect ${sender}` : `Select ${sender}`}
@@ -1985,6 +2117,7 @@ export default function MailList({
 
                   <button
                     type="button"
+                    tabIndex={tabIndex}
                     className={`thread-avatar tone-${avatarTone(sender)}${selected ? ' is-checked' : ''}`}
                     aria-label={selected ? `Deselect ${sender}` : `Select ${sender}`}
                     aria-pressed={selected}
@@ -2012,7 +2145,7 @@ export default function MailList({
                         <SecurityIcon size={12} aria-hidden />
                       </span>
                       {thread.hasAttachments ? (
-                        <span className="attach-icon-inline" title="Has attachments" aria-label="Has attachments">
+                        <span className="attach-icon" title="Has attachments" role="img" aria-label="Has attachments">
                           <Paperclip size={12} aria-hidden />
                         </span>
                       ) : null}
@@ -2044,11 +2177,6 @@ export default function MailList({
                       </span>
                       {thread.folder !== 'INBOX' ? (
                         <span className="cat-chip ghost">{thread.folder.toLowerCase()}</span>
-                      ) : null}
-                      {thread.hasAttachments ? (
-                        <span className="attach-icon" title="Has attachments" aria-label="Has attachments">
-                          <Paperclip size={11} aria-hidden />
-                        </span>
                       ) : null}
                       {threadLabelIds(thread).map((value) => {
                         const label = resolveLabel(value);
@@ -2107,6 +2235,7 @@ export default function MailList({
                           <button
                             key={action}
                             type="button"
+                            tabIndex={tabIndex}
                             className={`row-act${action === 'trash' ? ' danger' : ''}`}
                             title={labelText}
                             aria-label={labelText}
@@ -2125,6 +2254,7 @@ export default function MailList({
                       {hoverActions.length > 0 && !hoverActions.includes('label') ? (
                         <button
                           type="button"
+                          tabIndex={tabIndex}
                           className="row-act"
                           title="Save"
                           aria-label="Save"
@@ -2212,6 +2342,7 @@ export default function MailList({
 
                   <button
                     type="button"
+                    tabIndex={tabIndex}
                     className={`thread-star${thread.flagged ? ' active' : ''}`}
                     aria-label={thread.flagged ? 'Remove star' : 'Add star'}
                     aria-pressed={thread.flagged}
@@ -2267,7 +2398,14 @@ export default function MailList({
             role="presentation"
             onClick={() => setFilterSheetOpen(false)}
           />
-          <div className="filter-sheet" role="dialog" aria-modal="false" aria-label="Filters">
+          <div
+            className="filter-sheet"
+            role="dialog"
+            aria-modal="false"
+            aria-label="Filters"
+            style={filterPlacement}
+            onKeyDown={(event) => event.stopPropagation()}
+          >
             <span className="filter-sheet-handle" aria-hidden />
             <div className="filter-sheet-head">
               <button

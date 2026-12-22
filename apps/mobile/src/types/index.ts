@@ -370,6 +370,10 @@ export type RootStackParamList = {
         end?: string;
         scope?: 'this' | 'all';
         occurrenceStart?: string;
+        /** Initial values for a new event (detected event in an email). Ignored when `eventId` is set. */
+        title?: string;
+        description?: string;
+        allDay?: boolean;
       }
     | undefined;
   ContactDetail: { contactId: string };

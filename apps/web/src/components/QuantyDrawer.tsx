@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   ArrowUp,
   Calendar,
@@ -16,13 +16,14 @@ import {
   RotateCcw,
   Search,
   SlidersHorizontal,
+  Square,
   Users,
   X,
 } from 'lucide-react';
+import { getSessionToken } from '@/lib/api';
 import {
   chatWithQuanty,
   type QuantyChatDraft,
-  type QuantyChatSuccess,
   type QuantyIntent,
 } from '@/lib/api-ai';
 import { callMcpTool } from '@/lib/api-mcp';
@@ -33,20 +34,33 @@ import { CleanupCard } from './quanty/CleanupCard';
 import { MeetingCard } from './quanty/MeetingCard';
 import { ReplyFileCard } from './quanty/ReplyFileCard';
 import { useQuantyActions } from './quanty/useQuantyActions';
+import {
+  contextChanged,
+  focusToRestore,
+  liveApprovalId,
+  nextQuantyTurnId,
+  panelMode,
+  quantySessionKey,
+  quantySessions,
+  releaseQuantySession,
+  requestMessages,
+  retryBase,
+  staleReviewCards,
+  type QuantyChatTurn,
+} from './quanty/session';
 import { draftIdOf, SETTINGS, SHORTCUTS, sourceDestination } from './quanty/workspace';
 import { QuantyMark } from './shell/icons';
 import type { NotifyKind } from './ThreadView';
 
-interface ChatTurn extends Partial<Omit<QuantyChatSuccess, 'ok' | 'reply'>> {
-  id: string;
-  role: 'user' | 'assistant';
-  content: string;
-  thread?: QuantyDrawerProps['activeThread'];
-  error?: boolean;
-}
+type ChatTurn = QuantyChatTurn;
 
 export interface QuantyDrawerProps {
   isOpen: boolean;
+  /**
+   * `overlay` (default): modal dialog with scrim and focus trap.
+   * `dock`: non-modal panel inside a shell-owned rail; no scrim, no focus trap, no outside-click close.
+   */
+  placement?: 'overlay' | 'dock';
   onClose: () => void;
   module?: SuiteModule;
   activeThread?: { threadId: string; subject: string } | null;
@@ -121,13 +135,27 @@ function ReplyBody({ text }: { text: string }) {
 }
 
 export default function QuantyDrawer(props: QuantyDrawerProps) {
+  // The conversation is scoped to the account and sign-in, never to the thread or module, so it
+  // survives thread changes and closing the panel. It is held in memory only.
+  const sessionKey = quantySessionKey(props.accountId, getSessionToken());
+  // Idempotent, so safe during render: the child reads its snapshot on its first render.
+  if (getSessionToken()) quantySessions.activate(sessionKey);
+  // Also on commit, because the unmount cleanup below resets the store and React Strict Mode re-runs effects.
+  // Runs while the panel is closed too: switching account or signing out wipes the conversation.
+  useLayoutEffect(() => {
+    if (getSessionToken()) quantySessions.activate(sessionKey);
+    else quantySessions.reset();
+  }, [sessionKey]);
+  // Only sign-out wipes the store on unmount. A Strict Mode replay or a remount keeps the session.
+  useEffect(() => () => releaseQuantySession(quantySessions, Boolean(getSessionToken())), []);
   if (!props.isOpen) return null;
-  // Remount before displaying another scope: previous turns, picks and approvals stay private.
-  const scope = JSON.stringify([props.accountId, props.module, props.activeThread?.threadId]);
-  return <QuantyConversation key={scope} {...props} />;
+  // Remount for another account or sign-in: turns, picks and approvals never cross that boundary.
+  return <QuantyConversation key={sessionKey} sessionKey={sessionKey} {...props} />;
 }
 
 function QuantyConversation({
+  sessionKey,
+  placement = 'overlay',
   onClose: closeDrawer,
   module,
   activeThread,
@@ -141,28 +169,98 @@ function QuantyConversation({
   onWorkspaceChanged,
   onOpenMcpSettings,
   notify,
-}: QuantyDrawerProps) {
+}: QuantyDrawerProps & { sessionKey: string }) {
+  const docked = placement === 'dock';
+  const mode = panelMode(docked);
+  // Only the first-open focus depends on where the panel opened. The trap, Escape owner and landmark
+  // follow the CURRENT placement, so a resize across the dock breakpoint swaps them immediately.
+  const [openedDocked] = useState(docked);
+  const pendingRestoreRef = useRef<HTMLElement | null>(null);
+  const shownDockedRef = useRef(docked);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const turnSeqRef = useRef(0);
+  /** Turns created while this panel instance was open. Cards on older turns have lost their local state. */
+  const liveRef = useRef<Set<string>>(new Set());
 
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const session = useSyncExternalStore(
+    quantySessions.subscribe,
+    () => quantySessions.snapshot(sessionKey),
+    () => quantySessions.snapshot(sessionKey),
+  );
+  const { turns, savedDrafts } = session;
+  const setTurns = useCallback(
+    (next: ChatTurn[] | ((cur: ChatTurn[]) => ChatTurn[])) => {
+      quantySessions.update(sessionKey, (cur) => ({
+        ...cur,
+        turns: typeof next === 'function' ? next(cur.turns) : next,
+      }));
+    },
+    [sessionKey],
+  );
   const [input, setInput] = useState('');
+  const [announcement, setAnnouncement] = useState('');
   const actions = useQuantyActions();
+  // Read once per render; only used to stop offering expired cleanup approvals.
+  const now = Date.now();
   const { pending, cancel, run } = actions;
   const sending = pending === 'chat';
   const busy = pending !== null;
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [savedDrafts, setSavedDrafts] = useState<Record<string, string>>({});
   const [draftErrors, setDraftErrors] = useState<Record<string, string>>({});
+  const addStoppedNote = useCallback(
+    () => setTurns((cur) => [
+      ...cur,
+      { id: nextQuantyTurnId(), role: 'assistant', content: 'Stopped. Nothing was changed.', error: true, stopped: true },
+    ]),
+    [setTurns],
+  );
   const onClose = useCallback(() => {
+    // Closing mid-request is a Stop: keep the history honest instead of leaving an unanswered prompt.
+    if (pending === 'chat') addStoppedNote();
     cancel();
     closeDrawer();
-  }, [cancel, closeDrawer]);
+  }, [addStoppedNote, cancel, closeDrawer, pending]);
+  const stopChat = useCallback(() => {
+    if (pending !== 'chat') return;
+    cancel();
+    addStoppedNote();
+    setAnnouncement('Stopped.');
+    inputRef.current?.focus();
+  }, [addStoppedNote, cancel, pending]);
 
-  useDialogFocus(panelRef, onClose, 'button[aria-label="Close Quanty"]');
+  // Layout effects run before the dialog hook's passive effect, so this snapshot is taken before the
+  // hook moves focus (to Close) or restores the opener on a placement change.
+  useLayoutEffect(() => {
+    if (shownDockedRef.current === docked) return;
+    // Only a control that has focus right now is restored; focus the user left elsewhere stays there.
+    const active = document.activeElement as HTMLElement | null;
+    pendingRestoreRef.current = active && panelRef.current?.contains(active) ? active : null;
+  }, [docked]);
+  // Overlay: shared dialog hook (trap, Escape, restore opener). Dock: inactive, non-modal, no trap.
+  useDialogFocus(panelRef, onClose, 'button[aria-label="Close Quanty"]', mode.trapFocus);
+  // First open in dock mode: focus the message box once. Never on a later placement change.
+  useEffect(() => {
+    if (!openedDocked) return;
+    const opener = document.activeElement as HTMLElement | null;
+    inputRef.current?.focus();
+    return () => {
+      const now = document.activeElement;
+      if (opener?.isConnected && (!now || now === document.body)) opener.focus();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  // Declared after useDialogFocus so it runs after the hook's own focus move or opener restore on a
+  // placement change, and puts focus back on the control the user was using inside the panel.
+  useEffect(() => {
+    if (shownDockedRef.current === docked) return;
+    shownDockedRef.current = docked;
+    const panel = panelRef.current;
+    const target = focusToRestore(pendingRestoreRef.current, (el) => !!panel && panel.contains(el));
+    pendingRestoreRef.current = null;
+    target?.focus();
+  }, [docked]);
 
   useEffect(() => {
     endRef.current?.previousElementSibling?.scrollIntoView({ block: 'start' });
@@ -209,24 +307,27 @@ function QuantyConversation({
     ];
   }, [activeThread, module]);
 
-  const nextId = () => {
-    turnSeqRef.current += 1;
-    return `turn-${turnSeqRef.current}`;
-  };
-
+  /**
+   * Sends one prompt as a chat request. With `retry`, the failed or stopped prompt and the note that
+   * followed it are replaced, so the user turn is never duplicated. Chat never performs a write.
+   */
   function sendMessage(rawText: string, intent?: QuantyIntent, retry = false) {
     const prompt = rawText.trim();
     if (!prompt || busy) return;
-    const user: ChatTurn = { id: nextId(), role: 'user', content: prompt, intent };
-    const next = [...(retry ? turns.slice(0, -2) : turns), user];
     const thread = activeThread ? { threadId: activeThread.threadId, subject: activeThread.subject } : null;
-    const id = nextId();
-    const fail = (message: string) => setTurns([...next, { id, role: 'assistant', content: message, error: true }]);
+    const user: ChatTurn = { id: nextQuantyTurnId(), role: 'user', content: prompt, intent, thread, createdAt: Date.now() };
+    const next = [...(retry ? retryBase(turns) : turns), user];
+    const id = nextQuantyTurnId();
+    liveRef.current.add(id);
+    const fail = (message: string) => {
+      setTurns([...next, { id, role: 'assistant', content: message, error: true }]);
+    };
     void run('chat', async (signal) => {
       if (input.trim() === prompt && !retry) setInput('');
+      setAnnouncement('Quanty is working.');
       setTurns(next);
       const res = await chatWithQuanty({
-        messages: next.filter((t) => !t.error).map(({ role, content }) => ({ role, content })),
+        messages: requestMessages(next),
         activeThreadId: thread?.threadId, module, accountId, intent,
       }, signal);
       signal.throwIfAborted();
@@ -235,20 +336,22 @@ function QuantyConversation({
         return;
       }
       const { reply, ...data } = res;
-      setTurns([...next, { ...data, id, role: 'assistant', content: reply, thread }]);
+      setTurns([...next, { ...data, id, role: 'assistant', content: reply, thread, createdAt: Date.now() }]);
+      setAnnouncement(`Quanty replied. ${reply.slice(0, 240)}`);
     }, () => fail('Could not reach Quanty. Check your connection and retry.'));
   }
 
   const resetChat = useCallback(() => {
     cancel();
-    setTurns([]);
+    quantySessions.clear(sessionKey);
+    liveRef.current.clear();
     setInput('');
     setExpandedSources({});
-    setSavedDrafts({});
     setDraftErrors({});
     setCopiedKey(null);
+    setAnnouncement('New conversation.');
     inputRef.current?.focus();
-  }, [cancel]);
+  }, [cancel, sessionKey]);
 
   const copyText = useCallback(
     async (key: string, text: string) => {
@@ -275,7 +378,7 @@ function QuantyConversation({
       signal.throwIfAborted();
       const id = outcome.ok ? draftIdOf(outcome.data?.draft) : undefined;
       if (!id) throw new Error('Unconfirmed draft');
-      setSavedDrafts((cur) => ({ ...cur, [turnId]: id }));
+      quantySessions.update(sessionKey, (cur) => ({ ...cur, savedDrafts: { ...cur.savedDrafts, [turnId]: id } }));
       onWorkspaceChanged?.('mail');
       notify('Saved draft via QuantMail MCP', 'ok');
     }, () => setDraftErrors((cur) => ({ ...cur, [turnId]: 'Could not confirm the save. Check Drafts before retrying.' })));
@@ -290,24 +393,27 @@ function QuantyConversation({
   );
   const cardProps = { actions, accountId, onWorkspaceChanged, onClose, onOpenFolder };
 
-  return (
-    <div
-      className="qm-quanty-overlay"
-      role="presentation"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose();
-      }}
-    >
+  const panel = (
       <div
         ref={panelRef}
         id="qm-quanty-drawer"
         tabIndex={-1}
         className="qm-quanty-drawer"
-        role="dialog"
-        aria-modal="true"
+        {...(mode.modal
+          ? { role: mode.role, 'aria-modal': true }
+          : { role: mode.role })}
         aria-label="Quanty Assistant"
+        aria-busy={sending || undefined}
+        onKeyDown={mode.panelOwnsEscape ? (event) => {
+          // Non-modal: Escape closes only the panel and never reaches the mailbox shortcuts behind it.
+          if (event.key === 'Escape' && !event.defaultPrevented && !event.nativeEvent.isComposing) {
+            event.stopPropagation();
+            onClose();
+          }
+        } : undefined}
       >
         <span className="qm-quanty-handle" aria-hidden />
+        <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
 
         <header className="qm-quanty-head">
           <button
@@ -417,8 +523,15 @@ function QuantyConversation({
               {turns.map((turn, idx) => {
                 const isLast = idx === turns.length - 1;
                 if (turn.role === 'user') {
+                  const switched = contextChanged(turns, idx);
                   return (
                     <div key={turn.id} className="qm-chat-row user">
+                      {switched || (idx === 0 && turn.thread) ? (
+                        <div className="qm-chat-context-note" title={turn.thread?.subject}>
+                          <Mail size={12} aria-hidden />
+                          <span>{turn.thread ? `About: ${turn.thread.subject || '(no subject)'}` : 'No email open'}</span>
+                        </div>
+                      ) : null}
                       <div className="qm-chat-bubble user">{turn.content}</div>
                       {/\b(settings?|preferences?|swipes?|appearance|themes?|dark mode|accounts?|mcp)\b/i.test(turn.content) && settingsLinks}
                     </div>
@@ -437,7 +550,7 @@ function QuantyConversation({
                           <button
                             type="button"
                             className="btn sm"
-                            onClick={() => sendMessage(turns[idx - 1].content, turns[idx - 1].intent, true)}
+                            onClick={() => sendMessage(turns[idx - 1]!.content, turns[idx - 1]!.intent, true)}
                           >
                             Retry
                           </button>
@@ -449,6 +562,12 @@ function QuantyConversation({
 
                 const sourcesCount = turn.sources?.length ?? 0;
                 const srcOpen = Boolean(expandedSources[turn.id]);
+                // Review cards keep their state only while this panel instance is open. After a close and
+                // reopen they would offer the same write again (a second event, an expired approval),
+                // so older turns show the reply as text and ask the user to start the action again.
+                const cardsLive = liveRef.current.has(turn.id);
+                const staleCards = staleReviewCards(turn, liveRef.current);
+                const approvalId = liveApprovalId(turn, now);
 
                 return (
                   <div key={turn.id} className="qm-chat-row assistant">
@@ -456,7 +575,10 @@ function QuantyConversation({
                       <QuantyMark size={20} animated={false} />
                     </div>
                     <div className="qm-chat-assistant-col">
-                      <div aria-live="polite"><ReplyBody text={turn.content} /></div>
+                      <ReplyBody text={turn.content} />
+                      {staleCards ? (
+                        <p className="qm-review-note">This review closed with the panel. Run the shortcut again to review it.</p>
+                      ) : null}
                       {turn.brief && (
                         <section className="qm-chat-card qm-review" aria-label="Today">
                           <div className="qm-chat-card-label">Today · {turn.brief.timeZone}</div>
@@ -467,15 +589,15 @@ function QuantyConversation({
                           </dl>
                         </section>
                       )}
-                      {turn.intent === 'cleanup' && !!turn.candidates?.length && (
+                      {cardsLive && turn.intent === 'cleanup' && !!turn.candidates?.length && (
                         <CleanupCard actions={actions} turnId={turn.id} candidates={turn.candidates}
-                          approvalId={turn.approvalId} onWorkspaceChanged={onWorkspaceChanged} />
+                          approvalId={approvalId} onWorkspaceChanged={onWorkspaceChanged} />
                       )}
-                      {turn.intent === 'reply-file' && (
+                      {cardsLive && turn.intent === 'reply-file' && (
                         <ReplyFileCard {...cardProps} turnId={turn.id} thread={turn.thread} initialBody={turn.draft?.body}
                           sources={turn.sources ?? []} onOpenReply={onOpenReply} />
                       )}
-                      {turn.intent === 'meeting' && (
+                      {cardsLive && turn.intent === 'meeting' && (
                         <MeetingCard {...cardProps} turnId={turn.id} onNavigateModule={onNavigateModule}
                           suggestion={turn.detectedEvents?.[0]} people={turn.sources?.filter((s) => s.kind === 'person') ?? []} />
                       )}
@@ -564,7 +686,7 @@ function QuantyConversation({
                         </div>
                       ) : null}
 
-                      {!turn.intent && turn.detectedEvents?.map((suggestion, index) => (
+                      {cardsLive && !turn.intent && turn.detectedEvents?.map((suggestion, index) => (
                         <MeetingCard {...cardProps} key={index} turnId={`${turn.id}-ev-${index}`}
                           suggestion={suggestion} onNavigateModule={onNavigateModule} />
                       ))}
@@ -647,15 +769,16 @@ function QuantyConversation({
               })}
 
               {sending ? (
-                <div className="qm-chat-row assistant" role="status">
+                <div className="qm-chat-row assistant">
                   <div className="qm-chat-avatar" aria-hidden>
                     <QuantyMark size={20} />
                   </div>
                   <div className="qm-chat-thinking">
-                    <span className="qm-thinking-dot" />
-                    <span className="qm-thinking-dot" />
-                    <span className="qm-thinking-dot" />
+                    <span className="qm-thinking-dot" aria-hidden />
+                    <span className="qm-thinking-dot" aria-hidden />
+                    <span className="qm-thinking-dot" aria-hidden />
                     <span>Checking your workspace…</span>
+                    <button type="button" className="btn sm qm-quanty-stop-inline" onClick={stopChat}>Stop</button>
                   </div>
                 </div>
               ) : null}
@@ -681,6 +804,7 @@ function QuantyConversation({
               aria-label="Message Quanty"
               maxLength={4000}
               readOnly={sending}
+              aria-readonly={sending || undefined}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
@@ -688,14 +812,26 @@ function QuantyConversation({
                 }
               }}
             />
-            <button
-              type="submit"
-              className={`qm-quanty-send${input.trim() ? ' ready' : ''}`}
-              disabled={busy || !input.trim()}
-              aria-label="Send message"
-            >
-              {sending ? <Loader2 size={17} className="qs-spin" aria-hidden /> : <ArrowUp size={18} aria-hidden />}
-            </button>
+            {sending ? (
+              <button
+                type="button"
+                className="qm-quanty-send ready qm-quanty-stop"
+                onClick={stopChat}
+                aria-label="Stop generating"
+                title="Stop generating"
+              >
+                <Square size={14} fill="currentColor" aria-hidden />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                className={`qm-quanty-send${input.trim() ? ' ready' : ''}`}
+                disabled={busy || !input.trim()}
+                aria-label="Send message"
+              >
+                <ArrowUp size={18} aria-hidden />
+              </button>
+            )}
           </div>
           <div className="qm-quanty-disclaimer">
             Quanty uses live QuantMail MCP ·{' '}
@@ -711,6 +847,18 @@ function QuantyConversation({
           </div>
         </form>
       </div>
+  );
+
+  if (docked) return <div className="qm-quanty-dockwrap">{panel}</div>;
+  return (
+    <div
+      className="qm-quanty-overlay"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      {panel}
     </div>
   );
 }

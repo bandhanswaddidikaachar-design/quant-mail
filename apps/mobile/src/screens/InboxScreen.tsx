@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as Haptics from 'expo-haptics';
 import {
   ActivityIndicator,
   Alert,
@@ -52,10 +53,37 @@ import {
   listViews,
   moveThread,
   patchThread,
+  setThreadLabels,
 } from '../lib/api-mail';
 import { withDateHeaders } from '../lib/thread-groups';
 import type { DateGroup } from '../lib/thread-groups';
-import type { MailLabel, MailView, MoveFolder, ThreadListQuery } from '../lib/api-mail';
+import type { LabeledThread, MailLabel, MailView, MoveFolder, ThreadListQuery } from '../lib/api-mail';
+import {
+  applyLabelChange,
+  batchLabel,
+  buildUndoItems,
+  dismissAnnouncement,
+  dismissStatus,
+  hasLabel,
+  forgetStatus,
+  isMoveTarget,
+  isStatusDismissed,
+  labelChange,
+  labelNotice,
+  labelState,
+  loadDismissals,
+  moveNotice,
+  moveTargets,
+  moveTargetTitle,
+  saveDismissals,
+  shouldStarAll,
+  starNotice,
+  labelChangeRemoves,
+  mapBatch,
+  createMutationLock,
+  undoConflicts,
+} from '../lib/inbox-triage';
+import type { InboxDismissals, MoveTarget } from '../lib/inbox-triage';
 import { storage } from '../lib/storage';
 import { useScrollChrome, useTabScrollChrome } from '../lib/scroll-chrome';
 import { canSyncAccount, mapAccount } from '../lib/account-mapping';
@@ -82,7 +110,7 @@ import type { SnoozePreset } from '../lib/mail-utils';
 import { FolderDrawer } from '../components/FolderDrawer';
 import { quantyNavigation, type MailNavigator } from '../lib/quanty-navigation';
 import { QuantyChatModal } from '../components/QuantyChatModal';
-import { ListFilterIcon } from '../components/mail-icons';
+import { FolderInputIcon, ListFilterIcon } from '../components/mail-icons';
 import {
   DEFAULT_SWIPE_PREFS,
   DraftRow,
@@ -168,6 +196,26 @@ const SHOW_OPTIONS: Array<{ id: ViewFilter; label: string }> = [
   { id: 'STARRED', label: 'Starred' },
 ];
 
+function haptic(kind: 'select' | 'success' | 'warning'): void {
+  try {
+    const run = kind === 'select'
+      ? Haptics.selectionAsync()
+      : Haptics.notificationAsync(kind === 'success'
+        ? Haptics.NotificationFeedbackType.Success
+        : Haptics.NotificationFeedbackType.Warning);
+    void run.catch(() => undefined);
+  } catch {
+    // Haptics are optional (web, simulators).
+  }
+}
+
+// React 18 includes memo; the mobile workspace's minimal React declaration omits it.
+const { memo } = React as typeof React & { memo<P>(component: React.FC<P>): React.FC<P> };
+const InboxThread = memo(ThreadCard);
+const InboxDraft = memo(DraftRow);
+const rowKey = (row: ListRow): string => row.key;
+const labelsOf = (thread: Thread): string[] => (thread as LabeledThread).labels ?? [];
+
 function mergeThread(current: Thread, updated: Thread): Thread {
   return { ...current, ...updated, messages: updated.messages ?? current.messages };
 }
@@ -191,6 +239,7 @@ function FilterPill({ label, active, onPress, dotColor }: FilterPillProps): Reac
       onPress={onPress}
       activeOpacity={0.8}
       style={[styles.pill, active && styles.pillActive]}
+      hitSlop={{ top: 5, bottom: 5, left: 0, right: 0 }}
       accessibilityRole="button"
       accessibilityState={{ selected: active }}
       accessibilityLabel={label}
@@ -236,8 +285,17 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const [snoozeTargets, setSnoozeTargets] = useState<Thread[]>([]);
   const [snoozing, setSnoozing] = useState(false);
   const [swipePrefs, setSwipePrefs] = useState<SwipePrefs>(DEFAULT_SWIPE_PREFS);
-  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
-  const [dismissedStatus, setDismissedStatus] = useState<string | null>(null);
+  // null until storage has been read, so a dismissed notice never flashes on a cold start.
+  const [dismissals, setDismissals] = useState<InboxDismissals | null>(null);
+  const [labelOpen, setLabelOpen] = useState(false);
+  const [moveOpen, setMoveOpen] = useState(false);
+  const busy = useMemo(() => createMutationLock(), []);
+  // A large Select all spans multiple request windows; stop dispatching after logout/unmount.
+  const signedOut = useRef(false);
+  useEffect(() => storage.onAuthChange((token) => {
+    if (!token) signedOut.current = true;
+  }), []);
+  const [labelBusy, setLabelBusy] = useState<string | null>(null);
   const [labels, setLabels] = useState<MailLabel[]>([]);
   const [views, setViews] = useState<MailView[]>([]);
   const [activeLabelId, setActiveLabelId] = useState<string | null>(null);
@@ -248,17 +306,25 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const [outboxNotice, setOutboxNotice] = useState<string | null>(null);
   const [undoBar, setUndoBar] = useState<{
     message: string;
-    items: Array<{ threadId: string; previousFolder: Folder }>;
+    items: Array<{ threadId: string; previousFolder: Folder; snoozedUntil?: string }>;
   } | null>(null);
+  // Read by timers and async completions, which would otherwise see a stale render's bar.
+  const undoBarRef = useRef<typeof undoBar>(null);
+  const setUndoBarNow = (next: typeof undoBar) => {
+    undoBarRef.current = next;
+    setUndoBar(next);
+  };
 
   const requestSeq = useRef(0);
   const rawCountRef = useRef(0);
   const threadsRef = useRef<Thread[]>([]);
   threadsRef.current = threads;
+  const dismissalsRef = useRef<InboxDismissals | null>(null);
   const lift = useRef(new rn.Animated.Value(0)).current;
   const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const outboxNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const outboxFlushing = useRef(false);
+  const fetchingMore = useRef(false);
   const refreshGate = useMemo(() => createInboxRefresh(), []);
   const refreshRef = useRef<(reason: RefreshReason) => Promise<void>>(async () => {});
   const unreadSeq = useRef(0);
@@ -277,7 +343,37 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     };
   }, []);
 
+  // Discard stale selections after a pull removes a thread or the active search changes.
+  useEffect(() => {
+    if (!selectedIds.size) {
+      setLabelOpen(false);
+      setMoveOpen(false);
+      return;
+    }
+    const remaining = threads.filter((thread) => selectedIds.has(thread.threadId));
+    if (remaining.length < selectedIds.size) setSelectedIds(new Set(remaining.map((thread) => thread.threadId)));
+  }, [threads, selectedIds]);
+
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
+
+  /** Dismissals are per device: the tip is global; status keys include the mailbox and status. */
+  const commitDismissals = (change: (current: InboxDismissals) => InboxDismissals): void => {
+    const base = dismissalsRef.current;
+    if (!base) return;
+    const next = change(base);
+    if (next === base) return;
+    dismissalsRef.current = next;
+    setDismissals(next);
+    void saveDismissals(storage, next);
+  };
+
+  useEffect(() => {
+    void loadDismissals(storage).then((loaded) => {
+      if (!mounted.current || dismissalsRef.current) return;
+      dismissalsRef.current = loaded;
+      setDismissals(loaded);
+    });
+  }, []);
 
   const isDrafts = folder === 'DRAFTS';
   const filtersApply = folder === 'INBOX' && activeViewId === null && activeLabelId === null;
@@ -403,6 +499,9 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     setError(null);
     setOfflineMode(false);
     setSelectedIds(new Set());
+    setLabelOpen(false);
+    setMoveOpen(false);
+    dismissUndoBar();
     setLoading(true);
     rawCountRef.current = 0;
   };
@@ -516,7 +615,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   };
 
   const loadMore = async (): Promise<void> => {
-    if (isDrafts || loading || loadingMore || refreshing || refreshGate.pending || !hasMore) return;
+    if (busy.held || isDrafts || loading || loadingMore || refreshing || refreshGate.pending || fetchingMore.current || !hasMore) return;
+    fetchingMore.current = true;
     const seq = requestSeq.current;
     setLoadingMore(true);
     try {
@@ -532,6 +632,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     } catch (cause) {
       if (requestSeq.current === seq) setError(errorMessage(cause));
     } finally {
+      fetchingMore.current = false;
       setLoadingMore(false);
     }
   };
@@ -604,7 +705,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
         if (!current()) return false;
         if (needsReconnect(cause)) {
           updated = available.map((row) => row !== selected ? row : { ...row, needsReauth: true, status: 'NEEDS_REAUTH' });
-          setDismissedStatus(null);
+          commitDismissals((current) => forgetStatus(current, `${selected.accountId}:NEEDS_REAUTH`));
         } else {
           problem = 'Mailbox sync failed. New mail may be missing.';
         }
@@ -623,6 +724,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     setAccountsReady(true);
     // A query typed during bootstrap belongs to the scope effect, not this closure.
     if (before !== scopeRef.current) return false;
+    if (!changed && busy.held) return false;
     const [loaded] = await Promise.all([loadRows(accountsReady && !changed, id), loadInboxUnread(id)]);
     if (loaded && problem && loadedScope.current === scopeFor(id)) setError(problem);
     return loaded && !problem;
@@ -711,7 +813,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
    * Optimistic update. Folder changes go through POST /move; read and flag state through PATCH.
    * Returns the number of threads the server rejected.
    */
-  const updateThreads = async (ids: string[], patch: ThreadPatch): Promise<number> => {
+  const updateThreads = async (ids: string[], patch: ThreadPatch, rejected?: Set<string>): Promise<number> => {
     applyLocal(ids, patch);
     const target = patch.folder;
     const isMove = target === 'INBOX' || target === 'ARCHIVE' || target === 'TRASH' || target === 'SPAM';
@@ -719,30 +821,36 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     if (patch.unread !== undefined) flags.unread = patch.unread;
     if (patch.flagged !== undefined) flags.flagged = patch.flagged;
     if (patch.pinned !== undefined) flags.pinned = patch.pinned;
-    const results = await Promise.all(
-      ids.map(async (id): Promise<Thread | 'ok' | null> => {
-        try {
-          let latest: Thread | undefined;
-          if (target !== undefined && !isMove) return await apiClient.updateThread(id, patch);
-          if (isMove) latest = await moveThread(id, target as MoveFolder);
-          if (Object.keys(flags).length > 0) latest = await patchThread(id, flags);
-          return latest ?? 'ok';
-        } catch {
-          return null;
-        }
-      }),
-    );
-    const confirmed = results.filter((row): row is Thread => row !== null && row !== 'ok');
+    const results = await mapBatch(ids, async (id): Promise<Thread | 'ok' | null> => {
+      if (!mounted.current || signedOut.current) {
+        rejected?.add(id);
+        return null;
+      }
+      try {
+        let latest: Thread | undefined;
+        if (target !== undefined && !isMove) return await apiClient.updateThread(id, patch);
+        if (isMove) latest = await moveThread(id, target as MoveFolder);
+        if (Object.keys(flags).length > 0) latest = await patchThread(id, flags);
+        return latest ?? 'ok';
+      } catch {
+        rejected?.add(id);
+        return null;
+      }
+    });
+    const confirmed = new Map(results.filter((row): row is Thread => row !== null && row !== 'ok')
+      .map((row) => [row.threadId, row] as const));
     const failed = results.filter((row) => row === null).length;
+    if (!mounted.current || signedOut.current || scopeRef.current !== scope) return failed;
     if (failed > 0) {
+      await loadRows(true);
+      if (!mounted.current || signedOut.current || scopeRef.current !== scope) return failed;
       setError(
         failed === 1 ? 'One conversation could not be updated.' : `${failed} conversations could not be updated.`,
       );
-      void loadRows(true);
-    } else if (confirmed.length > 0) {
+    } else if (confirmed.size > 0) {
       setThreads((current) =>
         current.map((thread) => {
-          const match = confirmed.find((row) => row.threadId === thread.threadId);
+          const match = confirmed.get(thread.threadId);
           return match ? mergeThread(thread, match) : thread;
         }),
       );
@@ -753,53 +861,72 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const dismissUndoBar = () => {
     if (undoTimer.current) clearTimeout(undoTimer.current);
     undoTimer.current = null;
-    setUndoBar(null);
+    setUndoBarNow(null);
   };
 
-  const showUndoBar = (message: string, ids: string[]) => {
-    const items = ids
-      .map((threadId) => {
-        const current = threadsRef.current.find((thread) => thread.threadId === threadId);
-        if (!current) return null;
-        return { threadId, previousFolder: current.folder };
-      })
-      .filter((item): item is { threadId: string; previousFolder: Folder } => item !== null);
+  const showUndoBar = (message: string, ids: string[], snapshot = threadsRef.current) => {
+    const items = buildUndoItems(snapshot, ids);
     if (items.length === 0) return;
     if (undoTimer.current) clearTimeout(undoTimer.current);
-    setUndoBar({ message, items });
+    setUndoBarNow({ message, items });
     undoTimer.current = setTimeout(() => {
       undoTimer.current = null;
-      setUndoBar(null);
+      setUndoBarNow(null);
     }, 5000);
   };
 
+  /** Same bar without an Undo button, announced through its live region. */
+  const showNotice = (message: string) => {
+    if (undoBarRef.current?.items.length) return;
+    if (undoTimer.current) clearTimeout(undoTimer.current);
+    setUndoBarNow({ message, items: [] });
+    undoTimer.current = setTimeout(() => {
+      undoTimer.current = null;
+      setUndoBarNow(null);
+    }, 3500);
+  };
+
   const undoLastAction = async (): Promise<void> => {
-    const bar = undoBar;
-    if (!bar) return;
+    const bar = undoBarRef.current;
+    if (!bar || bar.items.length === 0 || !busy.acquire()) return;
     dismissUndoBar();
-    const outcomes = await Promise.all(
-      bar.items.map(async (entry) => {
-        try {
-          const target: MoveFolder =
-            entry.previousFolder === 'ARCHIVE' ||
-            entry.previousFolder === 'TRASH' ||
-            entry.previousFolder === 'SPAM'
-              ? entry.previousFolder
-              : 'INBOX';
-          await moveThread(entry.threadId, target);
-          return true;
-        } catch {
-          return false;
-        }
-      }),
-    );
-    if (outcomes.some((ok) => !ok)) {
+    // A list read started before the restore must not paint the pre-Undo folders over it.
+    requestSeq.current++;
+    setLoading(false);
+    setBatchActing(true);
+    try {
+      await restoreFolders(bar);
+    } finally {
+      busy.release();
+      if (mounted.current) setBatchActing(false);
+    }
+  };
+
+  const restoreFolders = async (bar: NonNullable<typeof undoBar>): Promise<void> => {
+    const outcomes = await mapBatch(bar.items, async (entry) => {
+      if (!mounted.current || signedOut.current) return false;
+      try {
+        const previous = entry.previousFolder;
+        if (previous === 'SNOOZED') {
+          if (entry.snoozedUntil && Date.parse(entry.snoozedUntil) > Date.now()) {
+            await apiClient.snoozeThread(entry.threadId, entry.snoozedUntil);
+          } else await moveThread(entry.threadId, 'INBOX');
+        } else if (isMoveTarget(previous)) await moveThread(entry.threadId, previous);
+        else await apiClient.updateThread(entry.threadId, { folder: previous });
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!mounted.current || signedOut.current || scopeRef.current !== scope) return;
+    await Promise.all([loadRows(true), loadInboxUnread()]);
+    if (mounted.current && scopeRef.current === scope && outcomes.some((ok) => !ok)) {
       setError('Could not undo that action for every conversation.');
     }
-    await Promise.all([loadRows(true), loadInboxUnread()]);
   };
 
   const handleAction = (action: ThreadAction, thread: Thread): void => {
+    if (busy.held || isSelectionMode) return;
     const ids = [thread.threadId];
     switch (action) {
       case 'snooze':
@@ -835,29 +962,99 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     }
   };
 
-  const runBatch = async (patch: ThreadPatch): Promise<void> => {
-    if (batchActing || selectedIds.size === 0) return;
+  const selectedThreads = useMemo(() => selectedIds.size
+    ? threads.filter((thread) => selectedIds.has(thread.threadId)) : [], [threads, selectedIds]);
+  const allSelectedRead = selectedThreads.length > 0 && selectedThreads.every((thread) => !thread.unread);
+  const starAll = shouldStarAll(selectedThreads);
+  const destinations = useMemo(() => moveTargets(selectedThreads.map((thread) => thread.folder)), [selectedThreads]);
+  const labelSets = useMemo(() => selectedThreads.map(labelsOf), [selectedThreads]);
+
+  const runBatch = async (patch: ThreadPatch, announce?: string): Promise<void> => {
+    if (busy.held || !selectedThreads.length) return;
+    const target = isMoveTarget(patch.folder) ? patch.folder : null;
+    const ids = selectedThreads.filter((thread) => thread.folder !== target).map((thread) => thread.threadId);
+    if (!ids.length) return;
+    if (!busy.acquire()) return;
+    // The old Undo would move these threads back over the new write.
+    if (undoConflicts(undoBarRef.current, ids)) dismissUndoBar();
     setBatchActing(true);
-    const ids = Array.from(selectedIds);
-    if (patch.folder === 'ARCHIVE' || patch.folder === 'TRASH') {
-      showUndoBar(
-        patch.folder === 'ARCHIVE'
-          ? `Archived ${ids.length} ${ids.length === 1 ? 'conversation' : 'conversations'}`
-          : `Moved ${ids.length} ${ids.length === 1 ? 'conversation' : 'conversations'} to Trash`,
-        ids,
-      );
-    }
+    setSelectedIds(new Set());
     try {
-      const failed = await updateThreads(ids, patch);
-      if (failed > 0) dismissUndoBar();
+      const rejected = new Set<string>();
+      // A pre-mutation page/refresh must not replace the optimistic result when it finishes.
+      requestSeq.current++;
+      setLoading(false);
+      const failed = await updateThreads(ids, patch, rejected);
+      if (!mounted.current || signedOut.current || scopeRef.current !== scope) return;
+      // Start the Undo window after server confirmation so a slow batch cannot race its reversal.
+      const moved = ids.filter((id) => !rejected.has(id));
+      if (target && moved.length) showUndoBar(moveNotice(moved.length, target), moved, selectedThreads);
+      else if (!failed && announce) showNotice(announce);
+      haptic(failed ? 'warning' : 'success');
+      if (target || patch.unread !== undefined) void loadInboxUnread();
     } finally {
-      setBatchActing(false);
+      busy.release();
+      if (mounted.current) setBatchActing(false);
     }
-    void loadInboxUnread();
   };
 
-  const selectedThreads = threads.filter((thread) => selectedIds.has(thread.threadId));
-  const allSelectedRead = selectedThreads.length > 0 && selectedThreads.every((thread) => !thread.unread);
+  const runMove = (target: MoveTarget): void => {
+    setMoveOpen(false);
+    void runBatch({ folder: target });
+  };
+
+  /** Commit only confirmed changes. Never replace unrelated labels or double-add a rule's name alias. */
+  const toggleBatchLabel = async (label: MailLabel): Promise<void> => {
+    if (busy.held || !selectedThreads.length) return;
+    requestSeq.current++;
+    setLoading(false);
+    const state = labelState(labelSets, label);
+    const change = labelChange(state, label);
+    const targets = selectedThreads.filter((thread) => state === 'all' || !hasLabel(labelsOf(thread), label));
+    if (!busy.acquire()) return;
+    setBatchActing(true);
+    setLabelBusy(label.id);
+    try {
+      const confirmed = new Map<string, string[]>();
+      const failed = new Set<string>();
+      await mapBatch(targets, async (thread) => {
+        if (!mounted.current || signedOut.current) return;
+        try {
+          const updated = await setThreadLabels(thread.threadId, change);
+          confirmed.set(thread.threadId, updated.labels ?? applyLabelChange(labelsOf(thread), change));
+        } catch {
+          failed.add(thread.threadId);
+        }
+      });
+      if (!mounted.current || signedOut.current || scopeRef.current !== scope) return;
+      const filter = activeLabelId ?? activeView?.filters?.label;
+      const removeRows = !!filter && labelChangeRemoves(change, filter);
+      if (removeRows) {
+        const removed = threadsRef.current.filter((thread) => confirmed.has(thread.threadId)).length;
+        rawCountRef.current = Math.max(0, rawCountRef.current - removed);
+      }
+      setThreads((current) => current.flatMap((thread) => {
+        const applied = confirmed.get(thread.threadId);
+        if (!applied) return [thread];
+        return removeRows ? [] : [{ ...thread, labels: applied }];
+      }));
+      setLabelOpen(false);
+      setSelectedIds(failed);
+      if (failed.size) {
+        setError(`${failed.size} of ${targets.length} label updates failed. Failed conversations remain selected.`);
+        haptic('warning');
+      } else {
+        haptic('success');
+        showNotice(labelNotice(state, label.name, confirmed.size));
+      }
+    } finally {
+      busy.release();
+      if (mounted.current) {
+        setLabelBusy(null);
+        setBatchActing(false);
+      }
+    }
+  };
 
   const confirmSnooze = async (preset: SnoozePreset): Promise<void> => {
     if (snoozeTargets.length === 0 || snoozing) return;
@@ -1021,6 +1218,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   };
 
   const toggleSelect = (threadId: string) => {
+    if (busy.held) return;
     setSelectedIds((current) => {
       const next = new Set(current);
       if (next.has(threadId)) next.delete(threadId);
@@ -1030,12 +1228,14 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   };
 
   const handleThreadPress = (thread: Thread) => {
+    if (busy.held) return;
     if (isSelectionMode) toggleSelect(thread.threadId);
     else openThread(thread);
   };
 
   const handleThreadLongPress = (thread: Thread) => {
     if (isDrafts) return;
+    if (!isSelectionMode) haptic('select');
     toggleSelect(thread.threadId);
   };
 
@@ -1125,14 +1325,19 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
 
   const renderHeader = () => {
     if (isSelectionMode) {
-      const canArchive = folder !== 'ARCHIVE';
-      const canTrash = folder !== 'TRASH';
+      const canArchive = destinations.includes('ARCHIVE');
+      const canTrash = destinations.includes('TRASH');
       return (
-        <View style={[styles.selectionBar, { paddingTop: insets.top + spacing.sm }]}>
+        <View style={[styles.selectionBar, {
+          paddingTop: insets.top + spacing.sm,
+          paddingLeft: insets.left + spacing.base,
+          paddingRight: insets.right + spacing.base,
+        }]}>
           <View style={styles.selectionTopRow}>
             <TouchableOpacity
               onPress={() => setSelectedIds(new Set())}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              disabled={batchActing}
+              style={styles.selectionCancel}
               accessibilityRole="button"
               accessibilityLabel="Cancel selection"
             >
@@ -1142,6 +1347,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             <View style={styles.flexFill} />
             <TouchableOpacity
               onPress={handleSelectAll}
+              disabled={batchActing}
+              style={styles.selectAllButton}
               accessibilityRole="button"
               accessibilityLabel={selectedIds.size === threads.length ? 'Deselect all' : 'Select all'}
             >
@@ -1150,14 +1357,21 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
               </Text>
             </TouchableOpacity>
           </View>
-          <View style={styles.selectionActions}>
+          <ScrollView
+            horizontal
+            style={styles.chipScroll}
+            showsHorizontalScrollIndicator
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={styles.selectionActions}
+          >
             {canArchive ? (
               <TouchableOpacity
                 style={styles.batchButton}
                 onPress={() => void runBatch({ folder: 'ARCHIVE' })}
                 disabled={batchActing}
                 accessibilityRole="button"
-                accessibilityLabel="Archive selected"
+                accessibilityState={{ disabled: batchActing }}
+                accessibilityLabel={batchLabel('Archive', selectedIds.size)}
               >
                 <Archive size={16} color={colors.success} />
                 <Text style={[styles.batchText, { color: colors.success }]}>Archive</Text>
@@ -1169,7 +1383,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
                 onPress={() => void runBatch({ folder: 'TRASH' })}
                 disabled={batchActing}
                 accessibilityRole="button"
-                accessibilityLabel="Move selected to trash"
+                accessibilityState={{ disabled: batchActing }}
+                accessibilityLabel={batchLabel('Move to Trash', selectedIds.size)}
               >
                 <Trash2 size={16} color={colors.danger} />
                 <Text style={[styles.batchText, { color: colors.danger }]}>Trash</Text>
@@ -1180,7 +1395,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
               onPress={() => void runBatch({ unread: allSelectedRead })}
               disabled={batchActing}
               accessibilityRole="button"
-              accessibilityLabel={allSelectedRead ? 'Mark selected unread' : 'Mark selected read'}
+              accessibilityState={{ disabled: batchActing }}
+              accessibilityLabel={batchLabel(allSelectedRead ? 'Mark unread' : 'Mark read', selectedIds.size)}
             >
               {allSelectedRead ? (
                 <Mail size={16} color={colors.accent} />
@@ -1193,16 +1409,50 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             </TouchableOpacity>
             <TouchableOpacity
               style={styles.batchButton}
+              onPress={() => void runBatch({ flagged: starAll }, starNotice(starAll, selectedIds.size))}
+              disabled={batchActing}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: batchActing }}
+              accessibilityLabel={batchLabel(starAll ? 'Star' : 'Remove star from', selectedIds.size)}
+            >
+              <Star size={16} color={colors.flag} fill={starAll ? 'transparent' : colors.flag} />
+              <Text style={[styles.batchText, { color: colors.flag }]}>{starAll ? 'Star' : 'Unstar'}</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.batchButton}
+              onPress={() => setLabelOpen(true)}
+              disabled={batchActing}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: batchActing }}
+              accessibilityLabel={batchLabel('Label', selectedIds.size)}
+            >
+              <Tag size={16} color={colors.accent} />
+              <Text style={[styles.batchText, { color: colors.accent }]}>Label</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.batchButton}
+              onPress={() => setMoveOpen(true)}
+              disabled={batchActing || !destinations.length}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: batchActing }}
+              accessibilityLabel={batchLabel('Move', selectedIds.size)}
+            >
+              <FolderInputIcon size={16} color={colors.accent} />
+              <Text style={[styles.batchText, { color: colors.accent }]}>Move</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.batchButton}
               onPress={() => setSnoozeTargets(selectedThreads)}
               disabled={batchActing || selectedThreads.length === 0}
               accessibilityRole="button"
-              accessibilityLabel="Snooze selected"
+              accessibilityState={{ disabled: batchActing }}
+              accessibilityLabel={batchLabel('Snooze', selectedIds.size)}
             >
               <Clock size={16} color={colors.secondaryAccent} />
               <Text style={[styles.batchText, { color: colors.secondaryAccent }]}>Snooze</Text>
             </TouchableOpacity>
             {batchActing ? <ActivityIndicator size="small" color={colors.accent} /> : null}
-          </View>
+          </ScrollView>
         </View>
       );
     }
@@ -1284,6 +1534,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
                     key={option.id}
                     onPress={() => setFocus(option.id)}
                     style={[styles.focusTab, active && styles.focusTabActive]}
+                    hitSlop={{ top: 8, bottom: 8, left: 0, right: 0 }}
                     accessibilityRole="tab"
                     accessibilityState={{ selected: active }}
                     accessibilityLabel={option.label}
@@ -1301,6 +1552,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
           <View style={styles.flexFill} />
           <TouchableOpacity
             style={[styles.headerFilter, activeFilterCount > 0 && styles.headerFilterActive]}
+            hitSlop={{ top: 8, bottom: 8, left: 0, right: 0 }}
             onPress={() => setFilterOpen(true)}
             disabled={isDrafts}
             accessibilityRole="button"
@@ -1332,6 +1584,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             onPress={() => selectChip(chip.id)}
             activeOpacity={0.8}
             style={[styles.viewChip, active && styles.viewChipActive]}
+            hitSlop={{ top: 6, bottom: 6, left: 0, right: 0 }}
             accessibilityRole="button"
             accessibilityState={{ selected: active }}
             accessibilityLabel={chip.label}
@@ -1380,11 +1633,12 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     </ScrollView>
   );
 
-  const statusKey = activeAccount ? `${activeAccount.accountId}:${activeAccount.status}` : null;
+  const statusKey = activeAccount ? `${activeAccount.accountId}:${activeAccount.needsReauth ? 'NEEDS_REAUTH' : activeAccount.status}` : null;
   const showStatusBanner =
+    dismissals !== null &&
     activeAccount !== null &&
     (activeAccount.needsReauth || activeAccount.status === 'ERROR' || activeAccount.status === 'PAUSED') &&
-    statusKey !== dismissedStatus;
+    !(statusKey !== null && isStatusDismissed(dismissals, statusKey, Date.now()));
 
   const leftVerb = swipeActionVerb(swipePrefs.left[0] ?? null);
   const rightVerb = swipeActionVerb(swipePrefs.right[0] ?? null);
@@ -1397,7 +1651,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     return `${lead}Press and hold a message to select several, and pull down to refresh.`;
   })();
   const showAnnouncement =
-    !announcementDismissed && folder === 'INBOX' && viewFilter === 'ALL' && !debouncedQuery && rows.length > 0;
+    dismissals !== null && !dismissals.announcement && folder === 'INBOX' && viewFilter === 'ALL' && !debouncedQuery && rows.length > 0;
 
   const renderListHeader = () => (
     <View>
@@ -1429,7 +1683,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
       ) : null}
 
       {error && rows.length > 0 ? (
-        <View style={styles.errorBanner}>
+        <View style={styles.errorBanner} accessibilityLiveRegion="polite">
           <AlertTriangle size={16} color={colors.warning} />
           <Text style={styles.errorBannerText} numberOfLines={2}>
             {error}
@@ -1485,8 +1739,10 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             )}
           </View>
           <TouchableOpacity
-            onPress={() => setDismissedStatus(statusKey)}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            onPress={() => {
+              if (statusKey) commitDismissals((current) => dismissStatus(current, statusKey, Date.now()));
+            }}
+            style={styles.headerButton}
             accessibilityRole="button"
             accessibilityLabel="Dismiss account notice"
           >
@@ -1505,8 +1761,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             <Text style={styles.bannerBody}>{announcementBody}</Text>
           </View>
           <TouchableOpacity
-            onPress={() => setAnnouncementDismissed(true)}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            onPress={() => commitDismissals(dismissAnnouncement)}
+            style={styles.headerButton}
             accessibilityRole="button"
             accessibilityLabel="Dismiss announcement"
           >
@@ -1635,7 +1891,17 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     );
   };
 
-  const renderRow = ({ item }: { item: ListRow }) => {
+  // The row callbacks close over screen state. Routing them through a ref keeps their identity stable, so a
+  // memoized row only re-renders when its own props change, and never calls a stale closure.
+  const rowActions = useRef({ handleAction, handleThreadPress, handleThreadLongPress, openDraft, confirmDeleteDraft });
+  rowActions.current = { handleAction, handleThreadPress, handleThreadLongPress, openDraft, confirmDeleteDraft };
+  const onRowAction = useCallback((action: ThreadAction, thread: Thread) => rowActions.current.handleAction(action, thread), []);
+  const onRowPress = useCallback((thread: Thread) => rowActions.current.handleThreadPress(thread), []);
+  const onRowLongPress = useCallback((thread: Thread) => rowActions.current.handleThreadLongPress(thread), []);
+  const onDraftPress = useCallback((draft: Draft) => rowActions.current.openDraft(draft), []);
+  const onDraftDelete = useCallback((draft: Draft) => rowActions.current.confirmDeleteDraft(draft), []);
+
+  const renderRow = useCallback(({ item }: { item: ListRow }) => {
     if (item.kind === 'header') {
       return (
         <View style={styles.groupHeader} accessibilityRole="header">
@@ -1644,20 +1910,14 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
       );
     }
     if (item.kind === 'draft') {
-      return (
-        <DraftRow
-          draft={item.draft}
-          onPress={openDraft}
-          onDelete={confirmDeleteDraft}
-        />
-      );
+      return <InboxDraft draft={item.draft} onPress={onDraftPress} onDelete={onDraftDelete} />;
     }
     return (
-      <ThreadCard
+      <InboxThread
         thread={item.thread}
-        onPress={handleThreadPress}
-        onAction={handleAction}
-        onLongPress={handleThreadLongPress}
+        onPress={onRowPress}
+        onAction={onRowAction}
+        onLongPress={onRowLongPress}
         selected={selectedIds.has(item.thread.threadId)}
         selectionMode={isSelectionMode}
         swipeLeft={swipePrefs.left}
@@ -1666,7 +1926,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
         labels={labels}
       />
     );
-  };
+  }, [styles, selectedIds, isSelectionMode, swipePrefs, folder, labels,
+    onRowAction, onRowPress, onRowLongPress, onDraftPress, onDraftDelete]);
 
   const topChromeTranslateY = chromeAnim.interpolate({
     inputRange: [0, 1],
@@ -1685,7 +1946,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     <View style={styles.screen}>
       <FlatList
         data={rows}
-        keyExtractor={(row: ListRow) => row.key}
+        extraData={selectedIds}
+        keyExtractor={rowKey}
         renderItem={renderRow}
         ListHeaderComponent={renderListHeader()}
         ListEmptyComponent={renderEmpty()}
@@ -1699,10 +1961,21 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
         {...scrollHandlers}
         onEndReached={() => void loadMore()}
         onEndReachedThreshold={0.4}
+        // Label chips, dynamic type, dates and drafts vary in height: keep FlatList's measured layout.
+        alwaysBounceVertical
+        removeClippedSubviews={false}
+        initialNumToRender={12}
+        maxToRenderPerBatch={10}
+        updateCellsBatchingPeriod={50}
+        windowSize={9}
         refreshControl={
           <RefreshControl
+            enabled={!batchActing}
             refreshing={refreshing}
-            onRefresh={() => void refresh()}
+            onRefresh={() => {
+              if (!refreshGate.pending) haptic('select');
+              void refreshRef.current('pull');
+            }}
             tintColor={colors.accent}
             colors={[colors.accent]}
             progressBackgroundColor={colors.surfaceElevated}
@@ -1743,15 +2016,19 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
           <Text style={styles.undoText} numberOfLines={1}>
             {undoBar.message}
           </Text>
-          <TouchableOpacity
-            onPress={() => void undoLastAction()}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            style={styles.undoButton}
-            accessibilityRole="button"
-            accessibilityLabel="Undo"
-          >
-            <Text style={styles.undoAction}>Undo</Text>
-          </TouchableOpacity>
+          {undoBar.items.length > 0 ? (
+            <TouchableOpacity
+              onPress={() => void undoLastAction()}
+              disabled={batchActing}
+              accessibilityState={{ disabled: batchActing }}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              style={styles.undoButton}
+              accessibilityRole="button"
+              accessibilityLabel="Undo"
+            >
+              <Text style={styles.undoAction}>Undo</Text>
+            </TouchableOpacity>
+          ) : null}
         </View>
       ) : null}
 
@@ -1965,6 +2242,134 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
         </View>
       </Modal>
 
+      <Modal
+        visible={moveOpen && isSelectionMode}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setMoveOpen(false)}
+      >
+        <View style={styles.sheetOverlay}>
+          <TouchableOpacity
+            accessibilityRole="button"
+            style={styles.sheetBackdrop}
+            activeOpacity={1}
+            onPress={() => setMoveOpen(false)}
+            accessibilityLabel="Dismiss move options"
+          />
+          <View style={[styles.sheet, {
+            paddingBottom: Math.max(insets.bottom, spacing.lg),
+            paddingLeft: insets.left + spacing.lg,
+            paddingRight: insets.right + spacing.lg,
+          }]}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <FolderInputIcon size={18} color={colors.accent} />
+              <Text style={styles.sheetTitleInline}>Move {selectedIds.size} to</Text>
+            </View>
+            <ScrollView>
+              {destinations.map((target) => (
+                <TouchableOpacity
+                  key={target}
+                  style={styles.targetRow}
+                  onPress={() => runMove(target)}
+                  disabled={batchActing}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Move ${selectedIds.size} selected ${selectedIds.size === 1 ? 'conversation' : 'conversations'} to ${moveTargetTitle(target)}`}
+                >
+                  <Text style={styles.presetLabel}>{moveTargetTitle(target)}</Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+            <TouchableOpacity style={styles.sheetDone} onPress={() => setMoveOpen(false)}
+              accessibilityRole="button" accessibilityLabel="Cancel move">
+              <Text style={styles.sheetDoneText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={labelOpen && isSelectionMode}
+        transparent
+        animationType="slide"
+        onRequestClose={() => { if (!busy.held) setLabelOpen(false); }}
+      >
+        <View style={styles.sheetOverlay}>
+          <TouchableOpacity
+            style={styles.sheetBackdrop}
+            activeOpacity={1}
+            disabled={batchActing}
+            onPress={() => setLabelOpen(false)}
+            accessibilityRole="button"
+            accessibilityLabel="Dismiss label options"
+          />
+          <View style={[styles.sheet, {
+            paddingBottom: Math.max(insets.bottom, spacing.lg),
+            paddingLeft: insets.left + spacing.lg,
+            paddingRight: insets.right + spacing.lg,
+          }]}>
+            <View style={styles.sheetHandle} />
+            <View style={styles.sheetHeader}>
+              <Tag size={18} color={colors.accent} />
+              <Text style={styles.sheetTitleInline}>Label {selectedIds.size} selected</Text>
+            </View>
+            {labels.length === 0 ? (
+              <View>
+                <Text style={styles.sheetHint}>{listsError ?? 'You have no labels yet. Create one in Settings.'}</Text>
+                <TouchableOpacity
+                  style={styles.sheetDone}
+                  onPress={() => {
+                    setLabelOpen(false);
+                    if (listsError) void loadLists();
+                    else navigation.navigate('Settings');
+                  }}
+                  accessibilityRole="button"
+                  accessibilityLabel={listsError ? 'Retry loading labels' : 'Open settings to create a label'}
+                >
+                  <Text style={styles.sheetDoneText}>{listsError ? 'Retry' : 'Open Settings'}</Text>
+                </TouchableOpacity>
+              </View>
+            ) : (
+              <ScrollView keyboardShouldPersistTaps="handled">
+                {labelOpen && labels.map((label) => {
+                  const state = labelState(labelSets, label);
+                  return (
+                    <TouchableOpacity
+                      key={label.id}
+                      style={styles.targetRow}
+                      onPress={() => void toggleBatchLabel(label)}
+                      disabled={labelBusy !== null}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: state === 'all' ? true : state === 'some' ? 'mixed' : false, busy: labelBusy === label.id }}
+                      accessibilityLabel={`${label.name}, ${state === 'all' ? 'on all selected' : state === 'some' ? 'on some selected' : 'on none'}`}
+                    >
+                      <View style={[styles.pillDot, { backgroundColor: label.color || colors.accent }]} />
+                      <Text style={[styles.presetLabel, styles.flexFill]} numberOfLines={1}>{label.name}</Text>
+                      {labelBusy === label.id ? (
+                        <ActivityIndicator size="small" color={colors.accent} />
+                      ) : state === 'all' ? (
+                        <Check size={18} color={colors.accent} />
+                      ) : state === 'some' ? (
+                        <Text style={styles.presetTime}>Some</Text>
+                      ) : null}
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            )}
+            <TouchableOpacity
+              style={styles.sheetDone}
+              disabled={batchActing}
+              onPress={() => setLabelOpen(false)}
+              accessibilityRole="button"
+              accessibilityLabel="Close label picker"
+            >
+              <Text style={styles.sheetDoneText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
       <QuantyChatModal
         visible={quantyOpen}
         {...quantyNavigation({
@@ -2130,13 +2535,29 @@ const useStyles = makeStyles((colors) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    paddingRight: spacing.base,
+  },
+  selectionCancel: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: -spacing.sm,
+  },
+  selectAllButton: {
+    minHeight: 44,
+    minWidth: 44,
+    justifyContent: 'center',
+    paddingHorizontal: spacing.sm,
   },
   batchButton: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'center',
     gap: spacing.xs,
+    minHeight: 44,
+    minWidth: 44,
     paddingHorizontal: spacing.md,
-    paddingVertical: 7,
     borderRadius: radii.full,
     backgroundColor: colors.surfaceElevated,
     borderWidth: 1,
@@ -2435,7 +2856,7 @@ const useStyles = makeStyles((colors) => ({
     fontWeight: typography.fontWeights.medium,
   },
   undoButton: {
-    minHeight: 36,
+    minHeight: 44,
     minWidth: 44,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2658,5 +3079,14 @@ const useStyles = makeStyles((colors) => ({
   presetTime: {
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
+  },
+  targetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: 48,
+    paddingVertical: spacing.sm,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
   },
 }));

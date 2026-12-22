@@ -32,7 +32,20 @@ import {
   Trash2,
 } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
+import * as Haptics from 'expo-haptics';
 import { summarizeThreadWithQuanty, type ThreadSummaryResult } from '../lib/api-ai';
+import { createEvent } from '../lib/api-calendar';
+import { failureMessage, failureTitle } from '../lib/attachment-open';
+import { openAttachmentWithFallback, rowActionFor } from '../lib/attachment-runtime';
+import {
+  detectedEventKey,
+  confirmedEventId,
+  draftFromDetectedEvent,
+  draftWhenLabel,
+  editorPrefillFromDetectedEvent,
+  type CalendarDraft,
+  type DetectedEventInput,
+} from '../lib/detected-events';
 import { quantyNavigation, type ThreadNavigator } from '../lib/quanty-navigation';
 import { QuantyChatModal } from '../components/QuantyChatModal';
 import {
@@ -43,7 +56,7 @@ import {
 } from '../components/mail-icons';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Account, Message } from '../types';
+import { Account, Message, RootStackParamList } from '../types';
 import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
 import { isOfflineError, loadCachedThread, saveCachedThread } from '../lib/offline-cache';
@@ -64,7 +77,6 @@ import {
 } from '../lib/api-mail';
 import type { LabeledThread, MailLabel, MoveFolder, ReportReason } from '../lib/api-mail';
 import {
-  attachmentDataUrl,
   attachmentSizeOf,
   authBadgeOf,
   avatarColor,
@@ -76,10 +88,8 @@ import {
   formatScheduledAt,
   initialsFor,
   messageDateOf,
-  openExternalUrl,
   quoteMessage,
   recipientListOf,
-  rn,
   senderAddressOf,
   senderNameOf,
   snoozePresets,
@@ -89,10 +99,12 @@ import {
 import type { SnoozePreset } from '../lib/mail-utils';
 import { HtmlMessageView } from '../components/HtmlMessageView';
 
+type EditorNavigator = (screen: 'EventEditor', params?: RootStackParamList['EventEditor']) => void;
+
 export interface ThreadScreenProps {
   navigation: {
     goBack: () => void;
-    navigate: ThreadNavigator;
+    navigate: ThreadNavigator & EditorNavigator;
   };
   route: { params: { threadId: string; subject?: string } };
 }
@@ -116,6 +128,37 @@ const REPORT_REASONS: Array<{ reason: ReportReason; label: string }> = [
   { reason: 'phishing', label: 'Report phishing' },
   { reason: 'other', label: 'Report other problem' },
 ];
+
+/** Minimum touch target on iOS and Android (points / dp). */
+const MIN_TOUCH = 44;
+const HIT_SLOP = { top: 12, bottom: 12, left: 8, right: 8 } as const;
+
+type EventAddState =
+  | { status: 'saving' }
+  | { status: 'added'; eventId: string }
+  | { status: 'error'; message: string };
+
+function haptic(kind: 'select' | 'success' | 'error'): void {
+  try {
+    const run =
+      kind === 'select'
+        ? Haptics.selectionAsync()
+        : Haptics.notificationAsync(
+            kind === 'success' ? Haptics.NotificationFeedbackType.Success : Haptics.NotificationFeedbackType.Error,
+          );
+    void run.catch(() => undefined);
+  } catch {
+    // Haptics are optional (web, simulators).
+  }
+}
+
+function localTimeZone(): string | undefined {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone;
+  } catch {
+    return undefined;
+  }
+}
 
 function previewOf(message: Message): string {
   const line = (message.body ?? '')
@@ -170,6 +213,8 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [quantyOpen, setQuantyOpen] = useState(false);
   const [copiedOtp, setCopiedOtp] = useState<string | null>(null);
+  const [openingAttachment, setOpeningAttachment] = useState<string | null>(null);
+  const [eventStates, setEventStates] = useState<Record<string, EventAddState>>({});
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -194,6 +239,8 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     setSummaryError(null);
     setSummaryOpen(false);
     setCopiedOtp(null);
+    setEventStates({});
+    setOpeningAttachment(null);
   }, [threadId]);
 
   const runQuantySummary = async () => {
@@ -214,6 +261,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     try {
       await Clipboard.setStringAsync(code);
       setCopiedOtp(code);
+      haptic('success');
       showToast('OTP copied to clipboard');
       if (copyTimer.current) clearTimeout(copyTimer.current);
       copyTimer.current = setTimeout(() => setCopiedOtp((prev) => (prev === code ? null : prev)), 2200);
@@ -531,22 +579,98 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     ]);
   };
 
-  const openAttachment = async (attachment: Message['attachments'][number]) => {
-    const url = attachmentDataUrl(attachment);
-    if (!url) {
-      Alert.alert('Attachment unavailable', `${attachment.filename} has no downloadable content in this session.`);
-      return;
-    }
-    if (url.startsWith('data:')) {
-      try {
-        await rn.Linking.openURL(url);
-      } catch {
-        Alert.alert('Preview unavailable', 'The embedded attachment cannot be opened on this device.');
+  /**
+   * Authenticated download (GET /v1/files/:id/content, Bearer header) -> inline bytes -> http(s) URL.
+   * One attachment at a time; the busy key is always cleared.
+   */
+  const openAttachment = async (
+    message: Message,
+    attachment: Message['attachments'][number],
+    busyKey: string,
+  ): Promise<void> => {
+    if (openingAttachment !== null) return;
+    setOpeningAttachment(busyKey);
+    haptic('select');
+    try {
+      const outcome = await openAttachmentWithFallback({
+        messageId: message.id,
+        folder: message.folder ?? thread?.folder,
+        attachment,
+        openViewer: (fileId) =>
+          navigation.navigate('FileViewer', {
+            fileId,
+            filename: attachment.filename,
+            contentType: attachment.contentType,
+          }),
+      });
+      if (!outcome.ok) {
+        haptic('error');
+        Alert.alert(failureTitle(outcome.error.kind), failureMessage(outcome.error, attachment.filename));
       }
+    } catch (cause) {
+      haptic('error');
+      Alert.alert('Could not open attachment', errorMessage(cause));
+    } finally {
+      setOpeningAttachment(null);
+    }
+  };
+
+  const setEventState = (key: string, state: EventAddState | null) => {
+    setEventStates((current) => {
+      const next = { ...current };
+      if (state) next[key] = state;
+      else delete next[key];
+      return next;
+    });
+  };
+
+  /** Saves through POST /v1/calendar/events. "Added" is shown only after the server returns the event. */
+  const saveDetectedEvent = async (key: string, draft: CalendarDraft): Promise<void> => {
+    setEventState(key, { status: 'saving' });
+    try {
+      const timeZone = localTimeZone();
+      const created = await createEvent({
+        title: draft.title,
+        start: draft.start,
+        end: draft.end,
+        isAllDay: draft.isAllDay,
+        ...(timeZone ? { timeZone } : {}),
+        ...(draft.description ? { description: draft.description } : {}),
+      });
+      // Success only with a server-issued id (createEvent returns res.event unvalidated).
+      const createdId = confirmedEventId(created);
+      if (!createdId) throw new Error('The calendar did not confirm the event');
+      setEventState(key, { status: 'added', eventId: createdId });
+      haptic('success');
+      showToast('Added to your calendar');
+    } catch (cause) {
+      setEventState(key, { status: 'error', message: errorMessage(cause) });
+      haptic('error');
+    }
+  };
+
+  const openEventEditor = (event: DetectedEventInput) => {
+    navigation.navigate('EventEditor', editorPrefillFromDetectedEvent(event, { subject: thread?.subject }));
+  };
+
+  const onDetectedEventPress = (key: string, event: DetectedEventInput) => {
+    const current = eventStates[key];
+    if (current?.status === 'saving') return;
+    if (current?.status === 'added') {
+      navigation.navigate('EventDetail', { eventId: current.eventId });
       return;
     }
-    const opened = await openExternalUrl(url);
-    if (!opened) Alert.alert('Attachment blocked', 'Only http and https attachment links can be opened.');
+    const draft = draftFromDetectedEvent(event, { subject: thread?.subject });
+    if (!draft) {
+      // No reliable date: the editor opens with the title only so the user picks the time.
+      openEventEditor(event);
+      return;
+    }
+    Alert.alert('Add to calendar?', `${draft.title}\n${draftWhenLabel(draft)}`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Edit first', onPress: () => openEventEditor(event) },
+      { text: 'Add', onPress: () => void saveDetectedEvent(key, draft) },
+    ]);
   };
 
   const composeFromThread = (mode: 'reply' | 'replyAll' | 'forward', replyBody?: string) => {
@@ -589,7 +713,12 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
 
 
   const topBar = (
-    <View style={[styles.topBar, { paddingTop: insets.top + spacing.xs }]}>
+    <View
+      style={[
+        styles.topBar,
+        { paddingTop: insets.top + spacing.xs, paddingLeft: spacing.xs + insets.left, paddingRight: spacing.xs + insets.right },
+      ]}
+    >
       <TouchableOpacity
         style={styles.topIcon}
         onPress={() => navigation.goBack()}
@@ -801,6 +930,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           <View style={styles.expandedBody}>
             <TouchableOpacity
               onPress={() => toggleRecipients(key)}
+              hitSlop={HIT_SLOP}
               accessibilityRole="button"
               accessibilityLabel={recipientsOpen ? 'Hide recipients' : 'Show recipients'}
             >
@@ -837,26 +967,45 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
 
             {message.attachments && message.attachments.length > 0 ? (
               <View style={styles.attachmentList}>
-                {message.attachments.map((attachment, attachmentIndex) => (
-                  <View key={`${attachment.filename}-${attachmentIndex}`} style={styles.attachmentPill}>
-                    <View style={styles.attachmentInfo}>
-                      <Text style={styles.attachmentName} numberOfLines={1}>
-                        {attachment.filename}
-                      </Text>
-                      <Text style={styles.attachmentSize}>{formatBytes(attachmentSizeOf(attachment))}</Text>
+                {message.attachments.map((attachment, attachmentIndex) => {
+                  const busyKey = `${key}:${attachmentIndex}`;
+                  const busy = openingAttachment === busyKey;
+                  const sizeLabel = formatBytes(attachmentSizeOf(attachment));
+                  const rowAction = rowActionFor(message.id, attachment, message.folder ?? thread.folder);
+                  const verb = rowAction.label === 'OPEN' ? 'Open' : rowAction.label === 'DETAILS' ? 'Show details for' : 'Cannot open';
+                  return (
+                    <View key={`${attachment.filename}-${attachmentIndex}`} style={styles.attachmentPill}>
+                      <View style={styles.attachmentInfo}>
+                        <Text style={styles.attachmentName} numberOfLines={1}>
+                          {attachment.filename}
+                        </Text>
+                        <Text style={styles.attachmentSize}>{sizeLabel}</Text>
+                        {rowAction.hint ? <Text style={styles.attachmentHint}>{rowAction.hint}</Text> : null}
+                      </View>
+                      <TouchableOpacity
+                        style={[
+                          styles.attachmentAction,
+                          rowAction.disabled && styles.attachmentActionIdle,
+                          openingAttachment !== null && !busy && styles.attachmentActionIdle,
+                        ]}
+                        onPress={() => {
+                          void openAttachment(message, attachment, busyKey);
+                        }}
+                        disabled={openingAttachment !== null || rowAction.disabled === true}
+                        accessibilityRole="button"
+                        accessibilityLabel={`${busy ? 'Opening' : verb} ${attachment.filename}, ${sizeLabel}`}
+                        accessibilityHint={rowAction.hint}
+                        accessibilityState={{ busy, disabled: openingAttachment !== null || rowAction.disabled === true }}
+                      >
+                        {busy ? (
+                          <ActivityIndicator size="small" color={colors.accent} />
+                        ) : (
+                          <Text style={styles.attachmentActionText}>{rowAction.label}</Text>
+                        )}
+                      </TouchableOpacity>
                     </View>
-                    <TouchableOpacity
-                      style={styles.attachmentAction}
-                      onPress={() => {
-                        void openAttachment(attachment);
-                      }}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Open ${attachment.filename}`}
-                    >
-                      <Text style={styles.attachmentActionText}>OPEN</Text>
-                    </TouchableOpacity>
-                  </View>
-                ))}
+                  );
+                })}
               </View>
             ) : null}
           </View>
@@ -870,15 +1019,24 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
       {topBar}
 
       {error ? (
-        <TouchableOpacity onPress={refreshThread} accessibilityRole="button" style={{ padding: spacing.md }}>
-          <Text style={{ color: colors.warning }}>{error} · Retry</Text>
+        <TouchableOpacity
+          onPress={refreshThread}
+          accessibilityRole="button"
+          accessibilityLabel={`${error}. Retry`}
+          style={styles.errorBanner}
+        >
+          <Text style={styles.errorBannerText}>{error} · Retry</Text>
         </TouchableOpacity>
       ) : null}
       <ScrollView
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refreshThread} tintColor={colors.accent} />}
         contentContainerStyle={[
           styles.scroll,
-          { paddingBottom: insets.bottom + (suggestions.length > 0 ? 136 : 88) },
+          {
+            paddingBottom: insets.bottom + (suggestions.length > 0 ? 136 : 88),
+            paddingLeft: spacing.base + insets.left,
+            paddingRight: spacing.base + insets.right,
+          },
         ]}
         keyboardShouldPersistTaps="handled"
       >
@@ -898,6 +1056,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                 key={`label-${label.id}`}
                 style={[styles.chip, { borderColor: label.color || colors.accent }]}
                 onPress={() => setLabelsOpen(true)}
+                hitSlop={HIT_SLOP}
                 accessibilityRole="button"
                 accessibilityLabel={`Label ${label.name}`}
               >
@@ -962,7 +1121,12 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             ) : summaryError ? (
               <View style={styles.summaryErrorBox}>
                 <Text style={styles.summaryErrorText}>{summaryError}</Text>
-                <TouchableOpacity onPress={() => void runQuantySummary()} accessibilityRole="button">
+                <TouchableOpacity
+                  style={styles.summaryRetryButton}
+                  onPress={() => void runQuantySummary()}
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry summary"
+                >
                   <Text style={styles.summaryRetry}>Retry</Text>
                 </TouchableOpacity>
               </View>
@@ -1012,21 +1176,62 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                 {summary.detectedEvents.length > 0 ? (
                   <View style={styles.actionItemsBlock}>
                     <Text style={styles.summarySectionLabel}>DETECTED EVENTS</Text>
-                    {summary.detectedEvents.map((ev, idx) => (
-                      <View key={`ev-${idx}`} style={styles.eventRow}>
-                        <Calendar size={13} color={colors.accent} />
-                        <View style={styles.eventText}>
-                          <Text style={styles.eventTitle} numberOfLines={1}>
-                            {ev.title}
-                          </Text>
-                          {ev.dateHint ? (
-                            <Text style={styles.eventDate} numberOfLines={1}>
-                              {ev.dateHint}
+                    {summary.detectedEvents.map((ev, idx) => {
+                      const eventKey = detectedEventKey(ev, idx);
+                      const state = eventStates[eventKey];
+                      const saving = state?.status === 'saving';
+                      const added = state?.status === 'added';
+                      return (
+                        <View key={`ev-${idx}`} style={styles.eventBlock}>
+                          <View style={styles.eventRow}>
+                            <Calendar size={13} color={colors.accent} />
+                            <View style={styles.eventText}>
+                              <Text style={styles.eventTitle} numberOfLines={2}>
+                                {ev.title}
+                              </Text>
+                              {ev.dateHint ? (
+                                <Text style={styles.eventDate} numberOfLines={2}>
+                                  {ev.dateHint}
+                                </Text>
+                              ) : null}
+                            </View>
+                            <TouchableOpacity
+                              style={[styles.eventAction, added && styles.eventActionDone]}
+                              onPress={() => onDetectedEventPress(eventKey, ev)}
+                              disabled={saving}
+                              accessibilityRole="button"
+                              accessibilityLabel={
+                                added
+                                  ? `Open ${ev.title} in calendar`
+                                  : saving
+                                    ? `Adding ${ev.title} to calendar`
+                                    : `Add ${ev.title} to calendar`
+                              }
+                              accessibilityState={{ busy: saving, disabled: saving }}
+                            >
+                              {saving ? (
+                                <ActivityIndicator size="small" color={colors.accent} />
+                              ) : added ? (
+                                <>
+                                  <Check size={14} color={colors.success} />
+                                  <Text style={[styles.eventActionText, { color: colors.success }]}>Open</Text>
+                                </>
+                              ) : (
+                                <>
+                                  <Plus size={14} color={colors.accent} />
+                                  <Text style={styles.eventActionText}>Add</Text>
+                                </>
+                              )}
+                            </TouchableOpacity>
+                          </View>
+                          {state?.status === 'error' ? (
+                            <Text style={styles.eventError} accessibilityLiveRegion="polite">
+                              Could not add: {state.message}. Tap Add to try again.
                             </Text>
                           ) : null}
                         </View>
-                      </View>
-                    ))}
+                      );
+                    })}
                   </View>
                 ) : null}
               </View>
@@ -1042,7 +1247,9 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                 : `${blockedTotal} remote ${blockedTotal === 1 ? 'image' : 'images'} hidden`}
             </Text>
             <TouchableOpacity
+              style={styles.imageButton}
               onPress={() => setAllowRemoteImages((value) => !value)}
+              hitSlop={HIT_SLOP}
               accessibilityRole="button"
               accessibilityLabel={allowRemoteImages ? 'Hide remote images' : 'Load remote images'}
             >
@@ -1058,7 +1265,17 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         )}
       </ScrollView>
 
-      <View style={[styles.actionDock, { paddingBottom: insets.bottom + spacing.sm }]} pointerEvents="box-none">
+      <View
+        style={[
+          styles.actionDock,
+          {
+            paddingBottom: insets.bottom + spacing.sm,
+            paddingLeft: spacing.base + insets.left,
+            paddingRight: spacing.base + insets.right,
+          },
+        ]}
+        pointerEvents="box-none"
+      >
         {toast ? (
           <View style={styles.toast} accessibilityLiveRegion="polite" accessibilityRole="alert">
             <Check size={16} color={colors.text} />
@@ -1419,8 +1636,8 @@ const useStyles = makeStyles((colors) => ({
     borderBottomColor: colors.borderSubtle,
   },
   topIcon: {
-    width: 40,
-    height: 40,
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
     alignItems: 'center',
     justifyContent: 'center',
     borderRadius: radii.full,
@@ -1471,7 +1688,25 @@ const useStyles = makeStyles((colors) => ({
     borderColor: colors.borderSubtle,
   },
   imageText: {
+    flex: 1,
     color: colors.textSecondary,
+    fontSize: typography.fontSizes.sm,
+  },
+  imageButton: {
+    minHeight: MIN_TOUCH,
+    minWidth: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.sm,
+  },
+  errorBanner: {
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
+  },
+  errorBannerText: {
+    color: colors.warning,
     fontSize: typography.fontSizes.sm,
   },
   imageButtonText: {
@@ -1494,6 +1729,7 @@ const useStyles = makeStyles((colors) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    minHeight: MIN_TOUCH,
   },
   avatar: {
     width: 36,
@@ -1601,9 +1837,20 @@ const useStyles = makeStyles((colors) => ({
     color: colors.muted,
     fontSize: typography.fontSizes.tiny,
   },
+  attachmentHint: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.tiny,
+    marginTop: spacing.xxs,
+  },
+  attachmentActionIdle: {
+    opacity: 0.5,
+  },
   attachmentAction: {
-    paddingHorizontal: spacing.sm,
-    paddingVertical: 4,
+    minHeight: MIN_TOUCH,
+    minWidth: 72,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.md,
     borderRadius: radii.full,
     backgroundColor: colors.accentSubtle,
     borderWidth: 1,
@@ -1646,6 +1893,8 @@ const useStyles = makeStyles((colors) => ({
     gap: spacing.sm,
   },
   suggestionPill: {
+    minHeight: MIN_TOUCH,
+    justifyContent: 'center',
     maxWidth: 240,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
@@ -1675,6 +1924,7 @@ const useStyles = makeStyles((colors) => ({
   },
   actionButton: {
     flex: 1,
+    minHeight: MIN_TOUCH,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
@@ -1828,7 +2078,7 @@ const useStyles = makeStyles((colors) => ({
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.xs,
-    minHeight: 40,
+    minHeight: MIN_TOUCH,
     paddingHorizontal: spacing.md,
     borderRadius: radii.full,
     borderWidth: 1,
@@ -1870,8 +2120,8 @@ const useStyles = makeStyles((colors) => ({
     fontWeight: typography.fontWeights.bold,
   },
   summaryCollapse: {
-    width: 32,
-    height: 32,
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1891,6 +2141,12 @@ const useStyles = makeStyles((colors) => ({
   summaryErrorText: {
     color: colors.danger,
     fontSize: typography.fontSizes.xs,
+  },
+  summaryRetryButton: {
+    minHeight: MIN_TOUCH,
+    alignSelf: 'flex-start',
+    justifyContent: 'center',
+    paddingRight: spacing.md,
   },
   summaryRetry: {
     color: colors.accent,
@@ -1927,6 +2183,7 @@ const useStyles = makeStyles((colors) => ({
     letterSpacing: typography.letterSpacing.wide,
   },
   otpPill: {
+    minHeight: MIN_TOUCH,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
@@ -1958,10 +2215,40 @@ const useStyles = makeStyles((colors) => ({
     fontSize: typography.fontSizes.xs,
     fontWeight: typography.fontWeights.semibold,
   },
+  eventBlock: {
+    gap: spacing.xxs,
+  },
   eventRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
+  },
+  eventAction: {
+    minHeight: MIN_TOUCH,
+    minWidth: 72,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: spacing.xs,
+    paddingHorizontal: spacing.md,
+    borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.accent,
+    backgroundColor: colors.accentSubtle,
+  },
+  eventActionDone: {
+    borderColor: colors.success,
+    backgroundColor: colors.successSubtle,
+  },
+  eventActionText: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.xs,
+    fontWeight: typography.fontWeights.bold,
+  },
+  eventError: {
+    color: colors.danger,
+    fontSize: typography.fontSizes.xs,
+    paddingLeft: spacing.base + spacing.xs,
   },
   eventText: {
     flex: 1,

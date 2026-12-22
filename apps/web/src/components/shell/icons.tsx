@@ -9,131 +9,73 @@ export const MODULE_LABEL: Record<SuiteModule, string> = {
 };
 
 /**
- * Bespoke Hermes-inspired celestial astrolabe emblem for QuantMail.
- * Pure vector geometry with subtle orbital rotation and polar star pulse
- * (disabled automatically under prefers-reduced-motion).
+ * Classic Royal Badge emblem for QuantMail.
+ * Signature sapphire rounded-square seal holding a crisp folded white-and-azure envelope.
  */
 export function QuantMailLogo({
   size = 24,
   className,
-  animated = true,
+  animated: _animated = false,
 }: {
   size?: number;
   className?: string;
   animated?: boolean;
 }) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const metalId = `qm-metal-${uid}`;
-  const wingId = `qm-wing-${uid}`;
-  const starId = `qm-star-${uid}`;
-  const auraId = `qm-aura-${uid}`;
+  const tileId = `qm-tile-${uid}`;
+  const bodyId = `qm-body-${uid}`;
   return (
     <svg
       width={size}
       height={size}
-      viewBox="0 0 512 512"
+      viewBox="0 0 64 64"
       className={className}
       aria-hidden="true"
       focusable="false"
       fill="none"
     >
       <defs>
-        <radialGradient id={auraId} cx="50%" cy="46%" r="50%">
-          <stop offset="0" stopColor="#60A5FA" stopOpacity="0.28" />
-          <stop offset="0.65" stopColor="#A78BFA" stopOpacity="0.1" />
-          <stop offset="1" stopColor="#22D3EE" stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id={metalId} x1="96" y1="64" x2="416" y2="448" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#FDE68A" />
-          <stop offset="0.38" stopColor="#60A5FA" />
-          <stop offset="0.72" stopColor="#38BDF8" />
-          <stop offset="1" stopColor="#C4B5FD" />
+        <linearGradient id={tileId} x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#3B82F6" />
+          <stop offset="0.48" stopColor="#2563EB" />
+          <stop offset="1" stopColor="#1E3A8A" />
         </linearGradient>
-        <linearGradient id={wingId} x1="112" y1="184" x2="400" y2="336" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#93C5FD" />
-          <stop offset="0.5" stopColor="#E0F2FE" />
-          <stop offset="1" stopColor="#FDE68A" />
-        </linearGradient>
-        <linearGradient id={starId} x1="232" y1="54" x2="280" y2="118" gradientUnits="userSpaceOnUse">
-          <stop offset="0" stopColor="#FFFBEB" />
-          <stop offset="1" stopColor="#67E8F9" />
+        <linearGradient id={bodyId} x1="14" y1="22" x2="50" y2="46" gradientUnits="userSpaceOnUse">
+          <stop offset="0" stopColor="#FFFFFF" />
+          <stop offset="1" stopColor="#E0EEFF" />
         </linearGradient>
       </defs>
-
-      {/* Soft ethereal halo (works transparently on dark & light chrome) */}
-      <circle cx="256" cy="256" r="236" fill={`url(#${auraId})`} />
-
-      {/* Outer rotating engraved astrolabe meridian ring & cardinal ticks */}
-      <g className={animated ? 'qm-logo-orbit' : undefined}>
-        <circle
-          cx="256"
-          cy="256"
-          r="214"
-          stroke={`url(#${metalId})`}
-          strokeWidth="12"
-          strokeOpacity="0.88"
-        />
-        <circle
-          cx="256"
-          cy="256"
-          r="190"
-          stroke={`url(#${metalId})`}
-          strokeWidth="5"
-          strokeOpacity="0.46"
-          strokeDasharray="18 22"
-        />
-        <path
-          d="M256 26v30M256 456v30M26 256h30M456 256h30M94 94l22 22M396 396l22 22M418 94l-22 22M116 396l-22 22"
-          stroke={`url(#${metalId})`}
-          strokeWidth="9"
-          strokeLinecap="round"
-          strokeOpacity="0.72"
-        />
-      </g>
-
-      {/* Sacred octagonal / diamond inner seal */}
-      <path
-        d="M256 106L388 184L388 328L256 406L124 328L124 184Z"
-        stroke={`url(#${metalId})`}
-        strokeWidth="10"
-        strokeLinejoin="round"
-        strokeOpacity="0.62"
+      <rect x="4" y="4" width="56" height="56" rx="15" fill={`url(#${tileId})`} />
+      <rect
+        x="4.75"
+        y="4.75"
+        width="54.5"
+        height="54.5"
+        rx="14.25"
+        stroke="#93C5FD"
+        strokeOpacity="0.3"
+        strokeWidth="1.5"
       />
-
-      {/* Hermes twin winged dispatch sigil + architectural envelope */}
+      <rect x="13" y="19" width="38" height="26" rx="5.5" fill={`url(#${bodyId})`} />
       <path
-        d="M96 206C136 204 168 222 190 250L128 242C146 264 168 278 192 284L142 292C162 308 186 314 210 310"
-        stroke={`url(#${wingId})`}
-        strokeWidth="16"
+        d="M13 40L26 30.5L32 35L38 30.5L51 40V40.5C51 43 48.8 45 46 45H18C15.2 45 13 43 13 40.5V40Z"
+        fill="#DBEAFE"
+        fillOpacity="0.85"
+      />
+      <path
+        d="M15.8 22.8L32 34.4L48.2 22.8"
+        stroke="#1D4ED8"
+        strokeWidth="3.6"
         strokeLinecap="round"
         strokeLinejoin="round"
       />
       <path
-        d="M416 206C376 204 344 222 322 250L384 242C366 264 344 278 320 284L370 292C350 308 326 314 302 310"
-        stroke={`url(#${wingId})`}
-        strokeWidth="16"
+        d="M27 30.8L32 34.4L37 30.8"
+        stroke="#38BDF8"
+        strokeWidth="2"
         strokeLinecap="round"
         strokeLinejoin="round"
-      />
-      <path
-        d="M196 218H316C326 218 334 226 334 236V308C334 318 326 326 316 326H196C186 326 178 318 178 308V236C178 226 186 218 196 218Z"
-        stroke={`url(#${metalId})`}
-        strokeWidth="16"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M188 232L256 284L324 232"
-        stroke={`url(#${wingId})`}
-        strokeWidth="16"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-
-      {/* Luminous polar beacon star */}
-      <path
-        className={animated ? 'qm-logo-star' : undefined}
-        d="M256 54Q264 82 292 90Q264 98 256 126Q248 98 220 90Q248 82 256 54Z"
-        fill={`url(#${starId})`}
+        strokeOpacity="0.7"
       />
     </svg>
   );

@@ -1,25 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="QuantMail">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="QuantMail">
   <defs>
-    <radialGradient id="qm-bg" cx="50%" cy="18%" r="82%">
-      <stop offset="0" stop-color="#1A3260"/>
-      <stop offset="0.58" stop-color="#0E1729"/>
-      <stop offset="1" stop-color="#080B12"/>
-    </radialGradient>
-    <linearGradient id="qm-orbit" x1="88" y1="88" x2="424" y2="424" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#60A5FA"/>
-      <stop offset="0.48" stop-color="#3B82F6"/>
-      <stop offset="1" stop-color="#22D3EE"/>
+    <linearGradient id="qm-tile" x1="2" y1="2" x2="62" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="0.48" stop-color="#2563EB"/>
+      <stop offset="1" stop-color="#1E3A8A"/>
     </linearGradient>
-    <linearGradient id="qm-env" x1="160" y1="184" x2="352" y2="316" gradientUnits="userSpaceOnUse">
+    <linearGradient id="qm-body" x1="12" y1="20" x2="52" y2="46" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="1" stop-color="#DBEAFE"/>
+      <stop offset="1" stop-color="#E0EEFF"/>
     </linearGradient>
   </defs>
-  <rect width="512" height="512" rx="116" fill="url(#qm-bg)"/>
-  <rect x="12" y="12" width="488" height="488" rx="104" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="6"/>
-  <circle cx="252" cy="240" r="132" fill="none" stroke="url(#qm-orbit)" stroke-width="38"/>
-  <path d="M332 320L396 388" fill="none" stroke="url(#qm-orbit)" stroke-width="42" stroke-linecap="round"/>
-  <circle cx="360" cy="120" r="18" fill="#22D3EE"/>
-  <rect x="176" y="190" width="152" height="100" rx="20" fill="#0A0F1C" stroke="url(#qm-env)" stroke-width="18"/>
-  <path d="M190 208L252 254L314 208" fill="none" stroke="url(#qm-env)" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#qm-tile)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" stroke="#93C5FD" stroke-opacity="0.3" stroke-width="1.5"/>
+  <rect x="12" y="18.5" width="40" height="27" rx="5.5" fill="url(#qm-body)"/>
+  <path d="M12 40L25.5 30.2L32 35L38.5 30.2L52 40V40.5C52 43.2 49.6 45.5 46.5 45.5H17.5C14.4 45.5 12 43.2 12 40.5V40Z" fill="#DBEAFE" fill-opacity="0.85"/>
+  <path d="M15 22.4L32 34.6L49 22.4" stroke="#1D4ED8" stroke-width="3.7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M26.8 30.8L32 34.6L37.2 30.8" stroke="#38BDF8" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" stroke-opacity="0.7"/>
 </svg>

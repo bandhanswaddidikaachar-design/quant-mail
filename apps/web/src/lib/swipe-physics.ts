@@ -97,8 +97,10 @@ export interface MailGesture {
   threadId?: string;
   sides: SwipeSides;
   intent: SwipeIntent;
-  /** Signed, undamped travel catches reversals even beyond the visual clamp. */
+  /** Signed, undamped travel from the touch start along the locked axis. It may shrink on a reversal. */
   distance: number;
+  /** Retain the first locked direction even as travel crosses zero inside the dead zone. */
+  direction?: -1 | 1;
   offset: number;
   action: SwipeAction | 'refresh';
   ready: boolean;
@@ -128,7 +130,13 @@ export function startMailGesture(
   };
 }
 
-/** Null is terminal until a fresh touchstart. Never switch axes or sides mid-gesture. */
+/**
+ * Null is terminal until a fresh touchstart. Never switch axes or sides mid-gesture.
+ *
+ * Dragging back toward the origin is not a cancel. The gesture stays alive and `ready` follows the finger:
+ * it drops as soon as the preview is back below the trigger, and re-arms when the finger passes the
+ * trigger again. Crossing to the other side or the other axis still ends the gesture.
+ */
 export function stepMailGesture(
   gesture: MailGesture | null,
   touches: ArrayLike<Contact>,
@@ -140,20 +148,26 @@ export function stepMailGesture(
   const dx = touch.clientX - gesture.start.clientX;
   const dy = touch.clientY - gesture.start.clientY;
   if (!Number.isFinite(dx) || !Number.isFinite(dy)) return null;
-  const intent = detectSwipeIntent(dx, dy);
+  const detected = detectSwipeIntent(dx, dy);
+  // A locked gesture dragged back near its origin keeps its axis lock; only the other axis ends it.
+  const retreating = gesture.intent !== 'pending' && detected === 'pending';
+  const intent = retreating ? gesture.intent : detected;
   if (gesture.intent !== 'pending' && gesture.intent !== intent) return null;
   if (intent === 'pending') return gesture;
 
   const horizontal = intent === 'horizontal';
-  if (horizontal ? !gesture.threadId : scrollTop !== 0 || dy <= Math.abs(dx) * 1.3) return null;
+  if (horizontal ? !gesture.threadId : scrollTop !== 0 || (!retreating && dy <= Math.abs(dx) * 1.3)) return null;
   const distance = horizontal ? dx : dy;
-  if (gesture.distance && (Math.sign(distance) !== Math.sign(gesture.distance) ||
-      Math.abs(distance) < Math.abs(gesture.distance))) return null;
-  const action = horizontal ? (dx > 0 ? gesture.sides.right : gesture.sides.left) : 'refresh';
+  // The side is fixed by the first lock. Travel is measured along it, so the other side reads negative.
+  const side = gesture.direction ?? (horizontal && dx < 0 ? -1 : 1);
+  const along = distance * side;
+  if (along < 0 && !retreating) return null;
+  const travel = Math.max(0, along);
+  const action = horizontal ? (side > 0 ? gesture.sides.right : gesture.sides.left) : 'refresh';
   if (action === 'none') return null;
-  const offset = horizontal ? computeSwipeOffset(dx) : computePullOffset(dy);
+  const offset = horizontal ? computeSwipeOffset(side * travel) : computePullOffset(travel);
   const ready = horizontal ? Math.abs(offset) >= SWIPE_TRIGGER_PX : offset >= PULL_TRIGGER_PX;
-  return { ...gesture, intent, distance, action, offset, ready };
+  return { ...gesture, intent, direction: side, distance, action, offset, ready };
 }
 
 /** Release must still match a previously armed preview; touchcancel never calls this. */

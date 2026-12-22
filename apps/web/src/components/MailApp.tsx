@@ -120,6 +120,7 @@ import {
   syncNotice,
 } from '@/lib/mail-refresh';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
+import { pickActionMessage, type MessageAction } from '@/lib/thread-reader';
 import ConfirmDialog from './ConfirmDialog';
 import ComposeModal, { type ComposePrefill, type ComposeUndo } from './ComposeModal';
 import CommandPalette from './CommandPalette';
@@ -136,6 +137,7 @@ import SettingsModal, { type SettingsPage } from './SettingsModal';
 import QuantyDrawer from './QuantyDrawer';
 import ThreadView, { type NotifyKind } from './ThreadView';
 import AppRail from './shell/AppRail';
+import PaneSplitter, { useDockLayout } from './shell/PaneSplitter';
 import MobileTabBar from './shell/MobileTabBar';
 import TopBar from './shell/TopBar';
 import MailRibbon from './shell/MailRibbon';
@@ -371,6 +373,8 @@ export default function MailApp() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialPage, setSettingsInitialPage] = useState<SettingsPage | undefined>(undefined);
   const [quantyOpen, setQuantyOpen] = useState(false);
+  const dockable = useDockLayout();
+  const docked = quantyOpen && dockable;
   const [chromeHidden, setChromeHidden] = useState(false);
 
   const openSettings = useCallback((initial?: SettingsPage) => {
@@ -1429,9 +1433,10 @@ export default function MailApp() {
     }
   }, [setView, toggleSidebar, view]);
 
-  const openComposeReply = useCallback(() => {
+  // `target` is a message id; anything else (such as a click event) means the latest message.
+  const openComposeReply = useCallback((target?: unknown) => {
     if (!thread) return;
-    const last = thread.messages[thread.messages.length - 1];
+    const last = pickActionMessage(thread.messages, typeof target === 'string' ? target : undefined);
     const replyAccountId = thread.accountIds[0];
     openCompose({
       accountId: replyAccountId,
@@ -1468,9 +1473,9 @@ export default function MailApp() {
     [accounts, activeAccountId, notify, openCompose, ownAddresses, thread],
   );
 
-  const openComposeReplyAll = useCallback(() => {
+  const openComposeReplyAll = useCallback((target?: unknown) => {
     if (!thread) return;
-    const last = thread.messages[thread.messages.length - 1];
+    const last = pickActionMessage(thread.messages, typeof target === 'string' ? target : undefined);
     if (!last) return;
     const norm = (value: string) => value.trim().toLowerCase();
     const to = replyRecipients(last, ownAddresses);
@@ -1495,9 +1500,9 @@ export default function MailApp() {
     });
   }, [accounts, openCompose, ownAddresses, thread]);
 
-  const openComposeForward = useCallback(async () => {
+  const openComposeForward = useCallback(async (target?: unknown) => {
     if (!thread) return;
-    const last = thread.messages[thread.messages.length - 1];
+    const last = pickActionMessage(thread.messages, typeof target === 'string' ? target : undefined);
     if (!last) return;
     const person = (entry: { name?: string; address: string }) =>
       entry.name && entry.name.trim() ? `${entry.name.trim()} <${entry.address}>` : entry.address;
@@ -1537,6 +1542,15 @@ export default function MailApp() {
       attachments,
     });
   }, [notify, openCompose, thread]);
+
+  const handleMessageAction = useCallback(
+    (action: MessageAction, messageId: string) => {
+      if (action === 'reply') openComposeReply(messageId);
+      else if (action === 'replyAll') openComposeReplyAll(messageId);
+      else void openComposeForward(messageId);
+    },
+    [openComposeForward, openComposeReply, openComposeReplyAll],
+  );
 
   const replyToLabel = useMemo(() => {
     const last = thread?.messages[thread.messages.length - 1];
@@ -1791,6 +1805,9 @@ export default function MailApp() {
         setPaletteQuery('');
         return;
       }
+
+      // Below Ctrl/Cmd+K, mail commands and Escape belong to a focused splitter or the docked assistant.
+      if (event.target instanceof Element && event.target.closest('[role="separator"], .qm-dock, .qm-quanty-drawer')) return;
 
       if (event.key === 'Escape') {
         if (paletteOpen || accountMenuOpen || dialog || navDrawerOpen) {
@@ -2171,7 +2188,7 @@ export default function MailApp() {
         !switcherOpen &&
         !composeOpen &&
         !settingsOpen &&
-        !quantyOpen &&
+        (!quantyOpen || docked) &&
         !paletteOpen &&
         !connectOpen &&
         !dialog
@@ -2224,7 +2241,7 @@ export default function MailApp() {
           />
         }
       />
-      <div className="qm-suite-body">
+      <div className="qm-suite-body" data-docked={docked || undefined}>
         <AppRail active={view} onSelect={(next) => navigateModule(next)} badges={{ mail: counts.inboxUnread }} />
         <main className="qm-suite-main">
           {view === 'calendar' ? <CalendarApp {...suiteProps} /> : null}
@@ -2519,6 +2536,7 @@ export default function MailApp() {
           </span>
         </div>
       </aside>
+      {view === 'mail' && !sidebarHidden ? <PaneSplitter pane="folders" /> : null}
 
       {view === 'mail' ? (
         <header className="m-bar">
@@ -2594,7 +2612,7 @@ export default function MailApp() {
               !connectOpen &&
               !paletteOpen &&
               !settingsOpen &&
-              !quantyOpen &&
+              (!quantyOpen || docked) &&
               !dialog
             }
             onNotify={notify}
@@ -2620,6 +2638,7 @@ export default function MailApp() {
             onChromeHiddenChange={handleListChromeHidden}
           />
 
+          {readingPane !== 'off' ? <PaneSplitter key={readingPane} pane={readingPane} /> : null}
           {readerOpen ? <div className="reader-scrim" onClick={closeReader} aria-hidden /> : null}
 
           <ThreadView
@@ -2647,6 +2666,7 @@ export default function MailApp() {
             onDraftDiscard={discardThreadDraft}
             onReplyAll={openComposeReplyAll}
             onForward={openComposeForward}
+            onMessageAction={handleMessageAction}
             replyToLabel={replyToLabel}
             notify={notify}
             onChromeHiddenChange={handleReaderChromeHidden}
@@ -2656,6 +2676,32 @@ export default function MailApp() {
       ) : null}
     </div>
         </main>
+        {docked ? <PaneSplitter pane="dock" /> : null}
+        <div className="qm-dock" role={docked ? 'complementary' : undefined} aria-label={docked ? 'Quanty assistant' : undefined}>
+          <QuantyDrawer
+            isOpen={quantyOpen}
+            placement={dockable ? 'dock' : 'overlay'}
+            onClose={() => setQuantyOpen(false)}
+            module={view}
+            activeThread={thread ? { threadId: thread.threadId, subject: thread.subject } : null}
+            accountId={activeAccountId}
+            onOpenReply={handleQuantyReply}
+            onOpenSettings={(page) => {
+              setQuantyOpen(false);
+              openSettings(page);
+            }}
+            onApplySearch={(q) => handleMailQueryChange(q)}
+            onOpenCompose={(prefill) => openCompose(prefill)}
+            onNavigateModule={(mod, target) => navigateModule(mod, { target })}
+            onOpenFolder={(folder) => navigateModule('mail', { folder })}
+            onWorkspaceChanged={(scope) => {
+              if (scope === 'mail') reloadAll();
+              setWorkspaceRefreshNonce((n) => n + 1);
+            }}
+            onOpenMcpSettings={() => openSettings('general-quanty-mcp')}
+            notify={notify}
+          />
+        </div>
       </div>
 
       {labelMenu && labelMenuEntry ? (
@@ -2803,29 +2849,6 @@ export default function MailApp() {
         onOpenMcpSettings={handlePaletteOpenMcpSettings}
         onNavigateModule={(mod) => navigateModule(mod)}
         onFocusSearch={focusSearch}
-      />
-
-      <QuantyDrawer
-        isOpen={quantyOpen}
-        onClose={() => setQuantyOpen(false)}
-        module={view}
-        activeThread={thread ? { threadId: thread.threadId, subject: thread.subject } : null}
-        accountId={activeAccountId}
-        onOpenReply={handleQuantyReply}
-        onOpenSettings={(page) => {
-          setQuantyOpen(false);
-          openSettings(page);
-        }}
-        onApplySearch={(q) => handleMailQueryChange(q)}
-        onOpenCompose={(prefill) => openCompose(prefill)}
-        onNavigateModule={(mod, target) => navigateModule(mod, { target })}
-        onOpenFolder={(folder) => navigateModule('mail', { folder })}
-        onWorkspaceChanged={(scope) => {
-          if (scope === 'mail') reloadAll();
-          setWorkspaceRefreshNonce((n) => n + 1);
-        }}
-        onOpenMcpSettings={() => openSettings('general-quanty-mcp')}
-        notify={notify}
       />
 
       {dialog ? (

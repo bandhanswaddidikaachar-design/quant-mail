@@ -8,7 +8,7 @@
  * root navigator, which switches to the app.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useContext, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -22,47 +22,23 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, Mail } from 'lucide-react-native';
+import { Check, ChevronLeft, CircleHelp, Eye, EyeOff } from 'lucide-react-native';
 import { ApiError, apiClient, AuthSessionResponse } from '../lib/api-client';
 import { errorText } from '../lib/api-settings';
 import { forgotPassword, rateLimitText, resetPassword } from '../lib/api-security';
 import { isValidEmail } from '../lib/mail-utils';
 import { signInWithQuantId } from '../lib/quantid-auth';
 import { registerPushNotifications } from '../lib/push';
+import { QuantMailMark } from '../components/QuantMailMark';
+import { identityLabel, isUsableIdentifier, previousStep, recoveryExit, recoveryRequest } from '../lib/auth-navigation';
+import type { AuthStep as Step, RecoveryOrigin } from '../lib/auth-navigation';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
-
-type Step =
-  | 'welcome'
-  | 'signin-id'
-  | 'signin-password'
-  | 'signin-totp'
-  | 'reset-id'
-  | 'reset-code'
-  | 'su-handle'
-  | 'su-email'
-  | 'su-code'
-  | 'su-name'
-  | 'su-password'
-  | 'su-done';
 
 const QUANT_DOMAIN = 'quantmail.in';
 const MIN_PASSWORD_LENGTH = 8;
 const RESEND_SECONDS = 30;
 const HANDLE_RE = /^[a-z0-9](?:[a-z0-9._-]{1,28}[a-z0-9])$/;
-
-const PREVIOUS: Partial<Record<Step, Step>> = {
-  'signin-id': 'welcome',
-  'signin-password': 'signin-id',
-  'signin-totp': 'signin-password',
-  'reset-id': 'signin-password',
-  'reset-code': 'reset-id',
-  'su-handle': 'welcome',
-  'su-email': 'su-handle',
-  'su-code': 'su-email',
-  'su-name': 'su-code',
-  'su-password': 'su-name',
-};
 
 const HELP: Record<Step, string> = {
   welcome: 'Create a free @quantmail.in address, or sign in if you already have one.',
@@ -117,8 +93,13 @@ export function OnboardingScreen(): React.ReactNode {
   const [totpCode, setTotpCode] = useState('');
 
   const [resetId, setResetId] = useState('');
+  /** The address the emailed code was requested for. The code is checked against this, not the field. */
+  const [requestedId, setRequestedId] = useState('');
+  const [recoveryOrigin, setRecoveryOrigin] = useState<RecoveryOrigin>('direct');
+  const [quantBusy, setQuantBusy] = useState(false);
+  const busyRef = useRef(false);
   const [resetCode, setResetCode] = useState('');
-  /** Ties the emailed code to the request that sent it; only the newest request's code works. */
+  /** Ties the emailed code to the request that sent it. Sent with the reset so the server can match it. */
   const [resetRequestId, setResetRequestId] = useState('');
   const [resetNewPassword, setResetNewPassword] = useState('');
   const [resetConfirm, setResetConfirm] = useState('');
@@ -144,26 +125,70 @@ export function OnboardingScreen(): React.ReactNode {
     setError(null);
     setHelpOpen(false);
     setShowPassword(false);
+    // A password or code never outlives the account it was typed for.
+    if (next === 'welcome' || next === 'signin-id' || next === 'reset-id') {
+      setLoginPassword('');
+      setTotpCode('');
+    }
+    if (next === 'signin-password') setTotpCode('');
     setStep(next);
   };
 
-  const previous = PREVIOUS[step];
-  const back = () => {
-    if (previous && !busy) go(previous);
+  const recoveryContext = { origin: recoveryOrigin, signinIdentifier: identifier, recoveryIdentifier: resetId };
+  const previous = previousStep(step, recoveryContext);
+
+  const clearResetState = () => {
+    setResetCode('');
+    setResetRequestId('');
+    setRequestedId('');
+    setResetNewPassword('');
+    setResetConfirm('');
   };
 
-  // Android hardware back walks the flow instead of closing the app.
+  /** Leaves recovery. `toAddress` forces the address step instead of the step recovery was opened from. */
+  const leaveRecovery = (toAddress: boolean) => {
+    if (busyRef.current) return;
+    const exit = recoveryExit(recoveryContext);
+    clearResetState();
+    setIdentifier(exit.identifier);
+    go(toAddress ? 'signin-id' : exit.step);
+  };
+
+  const back = () => {
+    if (busy || busyRef.current) return;
+    if (step === 'reset-id') {
+      leaveRecovery(false);
+      return;
+    }
+    if (step === 'reset-code') clearResetState();
+    if (previous) go(previous);
+  };
+
+  const changeAccount = () => {
+    if (busy || busyRef.current) return;
+    go('signin-id');
+  };
+
+  // Android hardware back walks the flow instead of closing the app. An open help note closes first.
   useEffect(() => {
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      // While a request or the QuantID browser is pending, Back is consumed so the flow cannot move underneath it.
+      if (busyRef.current) return true;
+      if (helpOpen) {
+        setHelpOpen(false);
+        return true;
+      }
       if (!previous) return false;
-      if (!busy) go(previous);
+      back();
       return true;
     });
     return () => sub.remove();
-  }, [previous, busy]);
+  });
 
   const run = async (task: () => Promise<void>) => {
-    if (busy) return;
+    // The ref closes the gap between a tap and the next render, so a double tap cannot submit twice.
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -171,21 +196,19 @@ export function OnboardingScreen(): React.ReactNode {
     } catch (err) {
       setError(serverMessage(err));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const cleanHandle = normalizeHandle(handle);
   const newAddress = `${cleanHandle}@${QUANT_DOMAIN}`;
-  const signinChip = identifier.includes('@')
-    ? identifier.trim().toLowerCase()
-    : `${normalizeHandle(identifier)}@${QUANT_DOMAIN}`;
-  const resetChip = resetId.includes('@')
-    ? resetId.trim().toLowerCase()
-    : `${normalizeHandle(resetId)}@${QUANT_DOMAIN}`;
+  const signinChip = identityLabel(identifier);
+  const resetChip = identityLabel(requestedId);
 
   const submitSigninId = () => {
-    if (!identifier.trim()) {
+    if (busyRef.current) return;
+    if (!isUsableIdentifier(identifier)) {
       setError('Enter your QuantMail address, username or email.');
       return;
     }
@@ -234,9 +257,14 @@ export function OnboardingScreen(): React.ReactNode {
 
   const submitQuantIdSignIn = () =>
     run(async () => {
-      const result = await signInWithQuantId();
-      if (result.status === 'signed_in') {
-        void registerPushNotifications();
+      setQuantBusy(true);
+      try {
+        const result = await signInWithQuantId();
+        if (result.status === 'signed_in') {
+          void registerPushNotifications();
+        }
+      } finally {
+        setQuantBusy(false);
       }
     });
 
@@ -244,21 +272,24 @@ export function OnboardingScreen(): React.ReactNode {
   // Forgot password (code to the recovery email, then a new password)
   // --------------------------------------------------------------------------
 
-  const startReset = () => {
+  const startReset = (origin: RecoveryOrigin) => {
+    if (busyRef.current) return;
+    setRecoveryOrigin(origin);
     setResetId(identifier.trim());
-    setResetCode('');
-    setResetNewPassword('');
-    setResetConfirm('');
+    clearResetState();
     setResendIn(0);
     go('reset-id');
   };
 
   const sendResetCode = () =>
     run(async () => {
-      const id = resetId.trim();
-      if (!id) throw new FlowError('Enter your QuantMail address, username or email.');
+      const id = (step === 'reset-code' ? requestedId : resetId).trim();
+      if (!isUsableIdentifier(id)) throw new FlowError('Enter your QuantMail address, username or email.');
       const { resetId: requestId } = await forgotPassword(id);
-      setResetRequestId(requestId ?? '');
+      const request = recoveryRequest(id, requestId);
+      if (!request) throw new FlowError('We could not start recovery. Try again in a moment.');
+      setResetRequestId(request.resetId);
+      setRequestedId(request.identifier);
       setResetCode('');
       setResendIn(RESEND_SECONDS);
       if (step !== 'reset-code') go('reset-code');
@@ -266,8 +297,8 @@ export function OnboardingScreen(): React.ReactNode {
 
   const submitReset = () =>
     run(async () => {
-      const id = resetId.trim();
-      if (!id) throw new FlowError('Enter your QuantMail address, username or email.');
+      const request = recoveryRequest(requestedId, resetRequestId);
+      if (!request) throw new FlowError('Request a new code to continue.');
       if (resetCode.length !== 6) throw new FlowError('Enter the 6-digit code.');
       if (resetNewPassword.length < MIN_PASSWORD_LENGTH) {
         throw new FlowError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
@@ -275,7 +306,12 @@ export function OnboardingScreen(): React.ReactNode {
       if (resetNewPassword !== resetConfirm) throw new FlowError('The passwords do not match.');
       try {
         // Stores the returned session, so the app switches to the mailbox on success.
-        await resetPassword({ identifier: id, resetId: resetRequestId, code: resetCode, newPassword: resetNewPassword });
+        await resetPassword({
+          identifier: request.identifier,
+          resetId: request.resetId,
+          code: resetCode,
+          newPassword: resetNewPassword,
+        });
         void registerPushNotifications();
       } catch (err) {
         if (err instanceof ApiError) {
@@ -286,10 +322,7 @@ export function OnboardingScreen(): React.ReactNode {
         }
         throw err;
       }
-      setResetCode('');
-      setResetRequestId('');
-      setResetNewPassword('');
-      setResetConfirm('');
+      clearResetState();
       Alert.alert('Password changed', 'You were signed out of your other devices.');
     });
 
@@ -371,9 +404,9 @@ export function OnboardingScreen(): React.ReactNode {
     });
 
   const chip =
-    step === 'signin-password'
+    step === 'signin-password' || step === 'signin-totp'
       ? signinChip
-      : step === 'reset-id' || step === 'reset-code'
+      : step === 'reset-code'
         ? resetChip
         : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
           ? newAddress
@@ -382,9 +415,10 @@ export function OnboardingScreen(): React.ReactNode {
   const reveal = (
     <TouchableOpacity
       onPress={() => setShowPassword((v) => !v)}
+      disabled={busy}
       accessibilityRole="button"
       accessibilityLabel={showPassword ? 'Hide password' : 'Show password'}
-      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+      hitSlop={{ left: 6, right: 6 }}
       style={styles.trailing}
     >
       {showPassword ? <EyeOff size={20} color={colors.muted} /> : <Eye size={20} color={colors.muted} />}
@@ -392,6 +426,7 @@ export function OnboardingScreen(): React.ReactNode {
   );
 
   return (
+    <PendingContext.Provider value={busy}>
     <KeyboardAvoidingView
       style={styles.root}
       behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
@@ -399,7 +434,7 @@ export function OnboardingScreen(): React.ReactNode {
       <View style={[styles.topbar, { paddingTop: insets.top + spacing.xs }]}>
         <TouchableOpacity
           onPress={back}
-          disabled={!previous}
+          disabled={!previous || busy}
           accessibilityRole="button"
           accessibilityLabel="Back"
           style={[styles.iconBtn, !previous && styles.hidden]}
@@ -421,15 +456,27 @@ export function OnboardingScreen(): React.ReactNode {
         keyboardShouldPersistTaps="handled"
       >
         <View style={styles.brand}>
-          <View style={styles.logo}>
-            <Mail size={16} color={colors.headerText} />
-          </View>
+          <QuantMailMark size={32} />
           <Text style={styles.wordmark}>QuantMail</Text>
         </View>
 
-        {chip ? (
+        {chip && (step === 'signin-password' || step === 'signin-totp') ? (
+          <TouchableOpacity
+            onPress={changeAccount}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel={`Change account. Signing in as ${chip}`}
+            accessibilityState={{ disabled: busy }}
+            style={[styles.chip, styles.chipRow, busy && styles.primaryOff]}
+          >
+            <Text style={[styles.chipText, styles.chipFlex]} numberOfLines={1} ellipsizeMode="middle">
+              {chip}
+            </Text>
+            <Text style={styles.chipChange}>Change</Text>
+          </TouchableOpacity>
+        ) : chip ? (
           <View style={styles.chip}>
-            <Text style={styles.chipText} numberOfLines={1}>
+            <Text style={styles.chipText} numberOfLines={1} ellipsizeMode="middle">
               {chip}
             </Text>
           </View>
@@ -449,8 +496,13 @@ export function OnboardingScreen(): React.ReactNode {
             <Text style={styles.helper}>Private, fast email with your own @{QUANT_DOMAIN} address.</Text>
             <ErrorLine message={error} />
             <View style={styles.stack}>
-              <Primary label="Continue with QuantID" busy={busy} onPress={() => void submitQuantIdSignIn()} />
-              <Text style={styles.ctaHint}>One tap with your QuantOS account — no password needed.</Text>
+              <Primary
+                label="Continue with QuantID"
+                busy={quantBusy}
+                disabled={busy && !quantBusy}
+                onPress={() => void submitQuantIdSignIn()}
+              />
+              <Text style={styles.ctaHint}>QuantID opens in your browser. Choose a passkey there if available.</Text>
               <Secondary label="Sign in with password" disabled={busy} onPress={() => go('signin-id')} />
               <Secondary label="Create account" disabled={busy} onPress={() => go('su-handle')} />
             </View>
@@ -472,10 +524,28 @@ export function OnboardingScreen(): React.ReactNode {
               onSubmitEditing={submitSigninId}
             />
             <ErrorLine message={error} />
-            <LinkRow prefix="No account?" label="Create one!" onPress={() => go('su-handle')} />
+            <View style={styles.forgotRow}>
+              <TouchableOpacity
+                onPress={() => startReset('identifier')}
+                disabled={busy}
+                accessibilityRole="button"
+                accessibilityLabel="Forgot password?"
+                hitSlop={{ left: 6, right: 6 }}
+                style={[styles.linkBtn, busy && styles.primaryOff]}
+              >
+                <Text style={styles.link}>Forgot password?</Text>
+              </TouchableOpacity>
+            </View>
+            <LinkRow prefix="New to QuantMail?" label="Create an account" disabled={busy} onPress={() => go('su-handle')} />
             <View style={styles.stack}>
-              <Primary label="Next" busy={busy} onPress={submitSigninId} />
-              <Secondary label="Continue with QuantID" disabled={busy} onPress={() => void submitQuantIdSignIn()} />
+              <Primary label="Next" disabled={busy} onPress={submitSigninId} />
+              <Secondary
+                label="Continue with QuantID"
+                busy={quantBusy}
+                disabled={busy && !quantBusy}
+                onPress={() => void submitQuantIdSignIn()}
+              />
+              <Text style={styles.ctaHint}>QuantID opens in your browser. Choose a passkey there if available.</Text>
             </View>
           </>
         ) : null}
@@ -497,16 +567,27 @@ export function OnboardingScreen(): React.ReactNode {
             />
             <View style={styles.forgotRow}>
               <TouchableOpacity
-                onPress={startReset}
+                onPress={() => startReset('password')}
+                disabled={busy}
                 accessibilityRole="button"
                 accessibilityLabel="Forgot password?"
-                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                hitSlop={{ left: 6, right: 6 }}
+                style={[styles.linkBtn, busy && styles.primaryOff]}
               >
                 <Text style={styles.link}>Forgot password?</Text>
               </TouchableOpacity>
             </View>
             <ErrorLine message={error} />
-            <Primary label="Sign in" busy={busy} onPress={() => void submitSigninPassword()} />
+            <View style={styles.stack}>
+              <Primary label="Sign in" busy={busy && !quantBusy} disabled={quantBusy} onPress={() => void submitSigninPassword()} />
+              <Secondary
+                label="Continue with QuantID"
+                busy={quantBusy}
+                disabled={busy && !quantBusy}
+                onPress={() => void submitQuantIdSignIn()}
+              />
+              <Text style={styles.ctaHint}>QuantID opens in your browser. Choose a passkey there if available.</Text>
+            </View>
           </>
         ) : null}
 
@@ -544,7 +625,7 @@ export function OnboardingScreen(): React.ReactNode {
               Reset your password
             </Text>
             <Text style={styles.helper}>
-              We'll email a 6-digit code to the recovery email on your account.
+              If an account matches, we'll email a 6-digit code to its recovery email.
             </Text>
             <Field
               label="Email or username"
@@ -556,6 +637,7 @@ export function OnboardingScreen(): React.ReactNode {
               onSubmitEditing={() => void sendResetCode()}
             />
             <ErrorLine message={error} />
+            <LinkRow label="Back to sign in" disabled={busy} onPress={() => leaveRecovery(true)} />
             <Primary label="Send code" busy={busy} onPress={() => void sendResetCode()} />
           </>
         ) : null}
@@ -566,8 +648,8 @@ export function OnboardingScreen(): React.ReactNode {
               Enter code
             </Text>
             <Text style={styles.helper}>
-              If an account exists, we sent a code. It expires in 15 minutes. If you ask for a new code, use the one in the
-              newest email.
+              If an account matches, we sent a 6-digit code to its recovery email. It expires in 15 minutes. After you
+              resend, use the code in the newest email.
             </Text>
             <Field
               label="Code"
@@ -612,11 +694,14 @@ export function OnboardingScreen(): React.ReactNode {
                   disabled={busy}
                   accessibilityRole="button"
                   accessibilityLabel="Resend code"
+                  hitSlop={{ left: 6, right: 6 }}
+                  style={[styles.linkBtn, busy && styles.primaryOff]}
                 >
                   <Text style={styles.link}>Resend code</Text>
                 </TouchableOpacity>
               )}
             </View>
+            <LinkRow label="Back to sign in" disabled={busy} onPress={() => leaveRecovery(true)} />
             <Primary
               label="Reset password"
               busy={busy}
@@ -641,7 +726,7 @@ export function OnboardingScreen(): React.ReactNode {
               onSubmitEditing={() => void submitHandle()}
             />
             <ErrorLine message={error} />
-            <LinkRow prefix="Already have an account?" label="Sign in" onPress={() => go('signin-id')} />
+            <LinkRow prefix="Already have an account?" label="Sign in" disabled={busy} onPress={() => go('signin-id')} />
             <Primary label="Next" busy={busy} onPress={() => void submitHandle()} />
           </>
         ) : null}
@@ -690,7 +775,13 @@ export function OnboardingScreen(): React.ReactNode {
               {resendIn > 0 ? (
                 <Text style={styles.muted}>Resend code in {resendIn}s</Text>
               ) : (
-                <TouchableOpacity onPress={() => void sendCode()} disabled={busy} accessibilityRole="button">
+                <TouchableOpacity
+                  onPress={() => void sendCode()}
+                  disabled={busy}
+                  accessibilityRole="button"
+                  hitSlop={{ left: 6, right: 6 }}
+                  style={[styles.linkBtn, busy && styles.primaryOff]}
+                >
                   <Text style={styles.link}>Resend code</Text>
                 </TouchableOpacity>
               )}
@@ -768,8 +859,12 @@ export function OnboardingScreen(): React.ReactNode {
         ) : null}
       </ScrollView>
     </KeyboardAvoidingView>
+    </PendingContext.Provider>
   );
 }
+
+/** While a request or the QuantID browser is pending, text inputs stop accepting edits. */
+const PendingContext = React.createContext(false);
 
 interface FieldProps {
   label: string;
@@ -791,6 +886,7 @@ interface FieldProps {
 function Field({ label, suffix, trailing, code, autoCapitalize = 'none', autoFocus = true, ...input }: FieldProps) {
   const styles = useStyles();
   const { colors } = useTheme();
+  const locked = useContext(PendingContext);
   const [focused, setFocused] = useState(false);
   return (
     <View style={styles.field}>
@@ -798,6 +894,7 @@ function Field({ label, suffix, trailing, code, autoCapitalize = 'none', autoFoc
       <View style={[styles.fieldBox, focused && styles.fieldBoxFocused]}>
         <TextInput
           {...input}
+          editable={!locked}
           accessibilityLabel={label}
           autoCapitalize={autoCapitalize}
           autoCorrect={false}
@@ -827,12 +924,29 @@ function ErrorLine({ message }: { message: string | null }) {
   );
 }
 
-function LinkRow({ prefix, label, onPress }: { prefix: string; label: string; onPress: () => void }) {
+function LinkRow({
+  prefix,
+  label,
+  onPress,
+  disabled = false,
+}: {
+  prefix?: string;
+  label: string;
+  onPress: () => void;
+  disabled?: boolean;
+}) {
   const styles = useStyles();
   return (
     <View style={styles.linkRow}>
-      <Text style={styles.muted}>{prefix} </Text>
-      <TouchableOpacity onPress={onPress} accessibilityRole="button">
+      {prefix ? <Text style={styles.muted}>{prefix} </Text> : null}
+      <TouchableOpacity
+        onPress={onPress}
+        disabled={disabled}
+        accessibilityRole="button"
+        accessibilityState={{ disabled }}
+        hitSlop={{ left: 6, right: 6 }}
+        style={[styles.linkBtn, disabled && styles.primaryOff]}
+      >
         <Text style={styles.link}>{label}</Text>
       </TouchableOpacity>
     </View>
@@ -862,7 +976,7 @@ function Primary({
       activeOpacity={0.8}
       style={[styles.primary, off && styles.primaryOff]}
     >
-      {busy ? <ActivityIndicator size="small" color={colors.headerText} /> : null}
+      {busy ? <ActivityIndicator size="small" color={colors.onBrand} /> : null}
       <Text style={styles.primaryText}>{label}</Text>
     </TouchableOpacity>
   );
@@ -872,21 +986,26 @@ function Secondary({
   label,
   onPress,
   disabled = false,
+  busy = false,
 }: {
   label: string;
   onPress: () => void;
   disabled?: boolean;
+  busy?: boolean;
 }) {
   const styles = useStyles();
+  const { colors } = useTheme();
+  const off = disabled || busy;
   return (
     <TouchableOpacity
       onPress={onPress}
-      disabled={disabled}
+      disabled={off}
       accessibilityRole="button"
-      accessibilityState={{ disabled }}
+      accessibilityState={{ disabled: off, busy }}
       activeOpacity={0.7}
-      style={[styles.secondary, disabled && styles.primaryOff]}
+      style={[styles.secondary, styles.secondaryRow, disabled && styles.primaryOff]}
     >
+      {busy ? <ActivityIndicator size="small" color={colors.text} /> : null}
       <Text style={styles.secondaryText}>{label}</Text>
     </TouchableOpacity>
   );
@@ -908,20 +1027,12 @@ const useStyles = makeStyles((c) => ({
   body: {
     flexGrow: 1,
     paddingHorizontal: spacing.xl,
-    paddingTop: spacing.base,
+    paddingTop: spacing.sm,
     width: '100%',
     maxWidth: 480,
     alignSelf: 'center',
   },
-  brand: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, marginBottom: spacing.xl },
-  logo: {
-    width: 28,
-    height: 28,
-    borderRadius: radii.md,
-    backgroundColor: c.accent,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, marginBottom: spacing.base },
   wordmark: { color: c.text, fontSize: typography.fontSizes.md, fontWeight: typography.fontWeights.semibold },
   chip: {
     alignSelf: 'flex-start',
@@ -931,9 +1042,12 @@ const useStyles = makeStyles((c) => ({
     borderRadius: radii.full,
     paddingVertical: spacing.xs,
     paddingHorizontal: spacing.md,
-    marginBottom: spacing.base,
+    marginBottom: spacing.md,
   },
   chipText: { color: c.text, fontSize: typography.fontSizes.sm },
+  chipRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 44 },
+  chipFlex: { flexShrink: 1 },
+  chipChange: { color: c.accent, fontSize: typography.fontSizes.sm, fontWeight: typography.fontWeights.medium },
   help: {
     backgroundColor: c.surface,
     borderRadius: radii.lg,
@@ -951,17 +1065,17 @@ const useStyles = makeStyles((c) => ({
     color: c.textSecondary,
     fontSize: typography.fontSizes.base,
     lineHeight: 21,
-    marginBottom: spacing.lg,
+    marginBottom: spacing.base,
   },
   strong: { color: c.text, fontWeight: typography.fontWeights.semibold },
-  stack: { gap: spacing.md, marginTop: spacing.xl },
+  stack: { gap: spacing.md, marginTop: spacing.xs },
   ctaHint: {
     color: c.muted,
     fontSize: typography.fontSizes.xs,
     textAlign: 'center',
     marginTop: -spacing.xs,
   },
-  field: { marginBottom: spacing.base },
+  field: { marginBottom: spacing.md },
   fieldLabel: {
     color: c.textSecondary,
     fontSize: typography.fontSizes.sm,
@@ -987,10 +1101,23 @@ const useStyles = makeStyles((c) => ({
   },
   codeInput: { letterSpacing: 8, fontSize: typography.fontSizes.lg },
   suffix: { color: c.textSecondary, fontSize: typography.fontSizes.md, marginLeft: spacing.xs },
-  trailing: { paddingLeft: spacing.sm },
+  trailing: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: -spacing.xs,
+  },
   error: { color: c.danger, fontSize: typography.fontSizes.sm, lineHeight: 19, marginBottom: spacing.md },
-  linkRow: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', marginBottom: spacing.lg },
-  forgotRow: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: -spacing.sm, marginBottom: spacing.base },
+  linkRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    minHeight: 44,
+    marginBottom: spacing.xs,
+  },
+  forgotRow: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: -spacing.sm, marginBottom: 0 },
+  linkBtn: { minHeight: 44, justifyContent: 'center', paddingHorizontal: spacing.xs },
   link: { color: c.accent, fontSize: typography.fontSizes.base, fontWeight: typography.fontWeights.medium },
   muted: { color: c.muted, fontSize: typography.fontSizes.base },
   small: { color: c.muted, fontSize: typography.fontSizes.sm, marginTop: -spacing.sm, marginBottom: spacing.base },
@@ -1006,8 +1133,8 @@ const useStyles = makeStyles((c) => ({
   },
   primaryOff: { opacity: 0.5 },
   primaryText: {
-    // White on the accent fill in both themes (dark textInverse is black).
-    color: c.headerText,
+    // Drawn on the accent fill, so it follows the theme's own on-brand color.
+    color: c.onBrand,
     fontSize: typography.fontSizes.md,
     fontWeight: typography.fontWeights.semibold,
   },
@@ -1019,6 +1146,7 @@ const useStyles = makeStyles((c) => ({
     borderWidth: 1,
     borderColor: c.border,
   },
+  secondaryRow: { flexDirection: 'row', gap: spacing.sm },
   secondaryText: { color: c.text, fontSize: typography.fontSizes.md, fontWeight: typography.fontWeights.semibold },
   doneMark: {
     width: 56,

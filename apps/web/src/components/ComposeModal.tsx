@@ -22,11 +22,10 @@ import {
   Send,
   Trash2,
   Underline,
-  Wand2,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { aiRewrite, type MailAccount, type RewriteStyle } from '@/lib/api';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { getThread, type MailAccount } from '@/lib/api';
 import { avatarInitials } from '@/lib/avatar';
 import {
   composeErrorMessage,
@@ -42,6 +41,7 @@ import {
   type ComposeSendPayload,
   type ContactSuggestion,
 } from '@/lib/api-compose';
+import { buildReplyContext, findReplyTarget, invalidRecipients, minimizedBodyText, optionId, shouldAutosave } from '@/lib/compose-assist';
 import type { NotifyKind } from './ThreadView';
 import { ComposeQuantyBar } from './AiAssistBar';
 
@@ -87,17 +87,10 @@ export interface ComposeUndo {
 }
 
 type ScheduleMode = 'now' | 'plus1h' | 'tomorrow' | 'custom';
-type MenuName = 'send' | 'importance' | 'assist' | 'link' | null;
+type MenuName = 'send' | 'importance' | 'link' | null;
 
 const SLOT_DAYS = 7;
 const SLOT_LIMIT = 6;
-
-const REWRITE_STYLES: Array<{ style: RewriteStyle; label: string }> = [
-  { style: 'formal', label: 'Formal' },
-  { style: 'concise', label: 'Concise' },
-  { style: 'friendly', label: 'Friendly' },
-  { style: 'elaborate', label: 'Elaborate' },
-];
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -323,6 +316,7 @@ function RecipientField({ id, label, values, onChange, autoFocus, trailing, onSu
           return (
             <span key={`${value}-${index}`} className={`qc-chip${valid ? '' : ' is-invalid'}`} title={valid ? value : `${value} is not a valid address`}>
               <span className="qc-chip-text">{value}</span>
+              {valid ? null : <span className="sr-only">, invalid address</span>}
               <button
                 type="button"
                 className="qc-chip-x"
@@ -391,13 +385,15 @@ function RecipientField({ id, label, values, onChange, autoFocus, trailing, onSu
             aria-expanded={suggestions.length > 0}
             aria-autocomplete="list"
             aria-controls={`${id}-list`}
+            aria-activedescendant={suggestions.length > 0 ? optionId(id, active) : undefined}
           />
           {suggestions.length > 0 ? (
             <ul className="qc-suggest" id={`${id}-list`} role="listbox">
               {suggestions.map((item, index) => (
-                <li key={item.email} role="option" aria-selected={index === active}>
+                <li key={item.email} id={optionId(id, index)} role="option" aria-selected={index === active}>
                   <button
                     type="button"
+                    tabIndex={-1}
                     className={`qc-suggest-item${index === active ? ' is-active' : ''}`}
                     onMouseDown={(event) => {
                       event.preventDefault();
@@ -448,7 +444,14 @@ export default function ComposeModal({
   const [importance, setImportance] = useState<ComposeImportance>('normal');
   const [showCcBcc, setShowCcBcc] = useState(false);
   const [sending, setSending] = useState(false);
-  const [busyAction, setBusyAction] = useState<'rewrite' | 'slots' | null>(null);
+  const [busyAction, setBusyAction] = useState<'slots' | null>(null);
+  /** Plain-text message being answered, sent to Quanty draft assist as replyContext. */
+  const [replyContext, setReplyContext] = useState<string | undefined>(undefined);
+  /** Editor and subject as they were before the last Quanty Apply, so Apply can be undone. */
+  const [quantyUndo, setQuantyUndo] = useState<{ subject: string; html: string } | null>(null);
+  const [autosaveFailed, setAutosaveFailed] = useState(false);
+  /** Bumped on every (re)open so ComposeQuantyBar drops a stale suggestion from the previous message. */
+  const [session, setSession] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [menu, setMenu] = useState<MenuName>(null);
   const [expanded, setExpanded] = useState(false);
@@ -465,6 +468,11 @@ export default function ComposeModal({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const touchedRef = useRef(false);
   const dirtyRef = useRef(false);
+  /** Set on discard so a late autosave cannot recreate a deleted draft. */
+  const closedRef = useRef(false);
+  /** Element focused before the composer opened; focus returns there on close. */
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const confirmRef = useRef<HTMLDivElement | null>(null);
   /** Draft id from the prefill or created by autosave. */
   const draftIdRef = useRef<string | undefined>(undefined);
   /** True when autosave created the draft, so Discard should delete it. */
@@ -520,6 +528,11 @@ export default function ComposeModal({
     if (!open) return;
     touchedRef.current = false;
     dirtyRef.current = false;
+    closedRef.current = false;
+    setSession((value) => value + 1);
+    setReplyContext(undefined);
+    setQuantyUndo(null);
+    setAutosaveFailed(false);
     const scope = new AbortController();
     draftScope.current = scope;
     draftIdRef.current = prefill?.draftId;
@@ -557,6 +570,14 @@ export default function ComposeModal({
     }
 
     let cancelled = false;
+    if (prefill?.threadId && prefill.inReplyTo) {
+      getThread(prefill.threadId)
+        .then((thread) => {
+          if (cancelled || !thread) return;
+          setReplyContext(buildReplyContext(findReplyTarget(thread.messages, prefill.inReplyTo)));
+        })
+        .catch(() => undefined);
+    }
     getComposePrefs()
       .then((prefs) => {
         if (cancelled) return;
@@ -580,6 +601,22 @@ export default function ComposeModal({
     // `accounts` is read only for the initial From value.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, prefill, defaultFrom, placeCaretAtStart]);
+
+  /* Return focus to whatever opened the composer when it closes. A layout effect captures the opener before child effects (To autofocus) run. */
+  useLayoutEffect(() => {
+    if (!open) return;
+    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    return () => {
+      const target = returnFocusRef.current;
+      returnFocusRef.current = null;
+      if (target && target.isConnected) window.setTimeout(() => target.focus(), 0);
+    };
+  }, [open]);
+
+  /* Move focus into the unsaved-message prompt when it appears. */
+  useEffect(() => {
+    if (confirmClose) confirmRef.current?.querySelector<HTMLElement>('button')?.focus();
+  }, [confirmClose]);
 
   /* Close menus on outside press. */
   useEffect(() => {
@@ -629,10 +666,12 @@ export default function ComposeModal({
   const readBody = useCallback((): { text: string; html: string } => {
     const editor = editorRef.current;
     if (!editor) return { text: '', html: '' };
-    const text = (editor.innerText ?? '').replace(/\u200b/g, '').replace(/\n{3,}/g, '\n\n').trim();
+    const text = minimized
+      ? minimizedBodyText(editor.innerHTML)
+      : (editor.innerText ?? '').replace(/\u200b/g, '').replace(/\n{3,}/g, '\n\n').trim();
     const html = text ? sanitizeHtml(editor.innerHTML) : '';
     return { text, html };
-  }, []);
+  }, [minimized]);
 
   const buildPayload = useCallback((): ComposeSendPayload => {
     const { text, html } = readBody();
@@ -709,7 +748,7 @@ export default function ComposeModal({
       setError('Add at least one recipient.');
       return;
     }
-    const badAddress = [...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])].find((item) => !isValidEmail(item));
+    const badAddress = invalidRecipients([...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])])[0];
     if (badAddress) {
       setError(`"${badAddress}" is not a valid email address.`);
       return;
@@ -802,11 +841,12 @@ export default function ComposeModal({
   useEffect(() => {
     if (!open) return;
     const timer = window.setInterval(() => {
-      if (!dirtyRef.current || autosavingRef.current || sending) return;
+      if (!dirtyRef.current || autosavingRef.current || sending || closedRef.current) return;
       const payload = buildPayload();
-      const hasContent =
-        payload.to.length > 0 || (payload.cc?.length ?? 0) > 0 || (payload.bcc?.length ?? 0) > 0 || payload.subject || payload.body;
-      if (!hasContent) return;
+      const hasContent = Boolean(
+        payload.to.length > 0 || (payload.cc?.length ?? 0) > 0 || (payload.bcc?.length ?? 0) > 0 || payload.subject || payload.body,
+      );
+      if (!shouldAutosave({ dirty: dirtyRef.current, autosaving: autosavingRef.current, sending, closed: closedRef.current, hasContent })) return;
       dirtyRef.current = false;
       autosavingRef.current = true;
       const existing = draftIdRef.current;
@@ -814,10 +854,16 @@ export default function ComposeModal({
       delete payload.scheduledAt;
       const signal = draftScope.current?.signal;
       saveDraft(existing, payload, { signal, onCreated: rememberDraft })
-        .then(() => setAutosavedAt(new Date()))
+        .then(() => {
+          setAutosavedAt(new Date());
+          setAutosaveFailed(false);
+        })
         .catch(() => {
           // Retry on the next tick, but never against a different prefill.
-          if (!signal?.aborted) dirtyRef.current = true;
+          if (!signal?.aborted) {
+            dirtyRef.current = true;
+            setAutosaveFailed(true);
+          }
         })
         .finally(() => {
           autosavingRef.current = false;
@@ -827,6 +873,9 @@ export default function ComposeModal({
   }, [buildPayload, open, rememberDraft, sending]);
 
   const handleDiscard = useCallback(() => {
+    closedRef.current = true;
+    // Known limitation (pre-existing): the effect cleanup aborts the draft scope on close, and a first autosave POST
+    // that is already in flight cannot be cancelled or have its id captured, so that one draft can remain in Drafts.
     const draftId = draftIdRef.current;
     if (draftId && autoCreatedRef.current) {
       void deleteDraft(draftId).catch(() => undefined);
@@ -921,42 +970,11 @@ export default function ComposeModal({
     }
   }, [busyAction, exec, notify]);
 
-  const handleRewrite = useCallback(
-    async (style: RewriteStyle) => {
-      if (busyAction) return;
-      setMenu(null);
-      const editor = editorRef.current;
-      if (!editor) return;
-      const clone = editor.cloneNode(true) as HTMLElement;
-      clone.querySelectorAll('[data-qm-signature]').forEach((node) => node.remove());
-      const source = (clone.innerText ?? clone.textContent ?? '').trim();
-      if (!source) {
-        setError('Write something in the message before using Quanty assist.');
-        editor.focus();
-        return;
-      }
-      setBusyAction('rewrite');
-      setError(null);
-      try {
-        const rewritten = await aiRewrite(source, style);
-        const sig = editor.querySelector('[data-qm-signature]');
-        editor.innerHTML = `${textToHtml(rewritten)}${sig ? sig.outerHTML : ''}`;
-        touch();
-        syncEmpty();
-        syncBodyText();
-        notify(`Rewritten (${style}).`, 'ok');
-      } catch (cause) {
-        setError(cause instanceof Error ? cause.message : 'Rewrite failed');
-      } finally {
-        setBusyAction(null);
-      }
-    },
-    [busyAction, notify, syncBodyText, syncEmpty, touch],
-  );
-
+  /** The only AI rewrite path: ComposeQuantyBar previews a suggestion, and this runs on its Apply. */
   const applyQuantyDraft = useCallback(
     (next: { subject: string; body: string }) => {
       const editor = editorRef.current;
+      if (editor) setQuantyUndo({ subject, html: editor.innerHTML });
       setSubject(next.subject);
       if (editor) {
         const sig = editor.querySelector('[data-qm-signature]');
@@ -967,8 +985,20 @@ export default function ComposeModal({
       syncEmpty();
       setError(null);
     },
-    [syncEmpty, touch],
+    [subject, syncEmpty, touch],
   );
+
+  const undoQuantyDraft = useCallback(() => {
+    const editor = editorRef.current;
+    if (!quantyUndo || !editor) return;
+    editor.innerHTML = quantyUndo.html;
+    setSubject(quantyUndo.subject);
+    setQuantyUndo(null);
+    touch();
+    syncEmpty();
+    syncBodyText();
+    editor.focus();
+  }, [quantyUndo, syncBodyText, syncEmpty, touch]);
 
   const chooseSchedule = (mode: ScheduleMode): void => {
     touch();
@@ -1091,11 +1121,12 @@ export default function ComposeModal({
           </div>
         </div>
 
-        {minimized ? null : (
+        {/* Minimize hides the body instead of unmounting it, so the editor keeps its text and autosave never reads an empty editor. */}
+        {(
           <>
-            <div className="qc-body">
+            <div className="qc-body" style={minimized ? { display: 'none' } : undefined}>
               {confirmClose ? (
-                <div className="qc-confirm" role="alertdialog" aria-label="Unsaved message">
+                <div ref={confirmRef} className="qc-confirm" role="alertdialog" aria-label="Unsaved message">
                   <span>Save this message as a draft before closing?</span>
                   <div className="qc-confirm-actions">
                     <button type="button" className="qc-btn qc-btn-primary" onClick={() => void handleDraft()} disabled={sending}>
@@ -1181,6 +1212,7 @@ export default function ComposeModal({
                   value={subject}
                   onChange={(event) => {
                     touch();
+                    setQuantyUndo(null);
                     setSubject(event.target.value);
                   }}
                   placeholder="Add a subject"
@@ -1263,7 +1295,15 @@ export default function ComposeModal({
               </div>
 
               <div style={{ marginBottom: 8 }}>
-                <ComposeQuantyBar subject={subject} body={bodyText} onApply={applyQuantyDraft} />
+                <ComposeQuantyBar key={session} subject={subject} body={bodyText} onApply={applyQuantyDraft} replyContext={replyContext} />
+                {quantyUndo ? (
+                  <div className="qc-status" role="status">
+                    Quanty draft applied.
+                    <button type="button" className="qc-link-btn" onClick={undoQuantyDraft}>
+                      Undo
+                    </button>
+                  </div>
+                ) : null}
               </div>
 
               <div className={`qc-editor-wrap${editorEmpty ? ' is-empty' : ''}`}>
@@ -1278,6 +1318,7 @@ export default function ComposeModal({
                   spellCheck
                   onInput={() => {
                     touch();
+                    setQuantyUndo(null);
                     syncEmpty();
                     syncBodyText();
                   }}
@@ -1325,7 +1366,7 @@ export default function ComposeModal({
                 </div>
               ) : null}
 
-              {scheduled || importanceLabel || autosavedAt ? (
+              {scheduled || importanceLabel || autosavedAt || autosaveFailed ? (
                 <div className="qc-status-bar">
                   {scheduled ? (
                     <span className="qc-status">
@@ -1352,8 +1393,12 @@ export default function ComposeModal({
                       {importanceLabel}
                     </span>
                   ) : null}
-                  {autosavedAt ? (
-                    <span className="qc-autosave" aria-live="polite">
+                  {autosaveFailed ? (
+                    <span className="qc-autosave" role="status" aria-live="polite">
+                      Draft not saved. Retrying.
+                    </span>
+                  ) : autosavedAt ? (
+                    <span className="qc-autosave" role="status" aria-live="polite">
                       Draft saved at {autosavedAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
                     </span>
                   ) : null}
@@ -1367,7 +1412,7 @@ export default function ComposeModal({
               ) : null}
             </div>
 
-            <div className="qc-foot">
+            <div className="qc-foot" role="toolbar" aria-label="Message actions" style={minimized ? { display: 'none' } : undefined}>
               <div className="qc-send-split" data-qc-menu>
                 <button
                   type="button"
@@ -1475,29 +1520,6 @@ export default function ComposeModal({
                         }}
                         label={level === 'high' ? 'High' : level === 'low' ? 'Low' : 'Normal'}
                       />
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="qc-menu-host" data-qc-menu>
-                <button
-                  type="button"
-                  className="qc-icon-btn qc-foot-btn"
-                  onClick={() => setMenu((current) => (current === 'assist' ? null : 'assist'))}
-                  disabled={busyAction !== null}
-                  aria-haspopup="menu"
-                  aria-expanded={menu === 'assist'}
-                  aria-label="Quanty AI rewrite"
-                  title="Quanty AI rewrite"
-                >
-                  {busyAction === 'rewrite' ? <span className="qc-spinner qc-spinner-dark" aria-hidden /> : <Wand2 size={16} aria-hidden />}
-                </button>
-                {menu === 'assist' ? (
-                  <div className="qc-popover qc-menu qc-menu-up" role="menu">
-                    <div className="qc-menu-title">Rewrite with Quanty AI</div>
-                    {REWRITE_STYLES.map((option) => (
-                      <MenuItem key={option.style} onRun={() => void handleRewrite(option.style)} label={option.label} />
                     ))}
                   </div>
                 ) : null}

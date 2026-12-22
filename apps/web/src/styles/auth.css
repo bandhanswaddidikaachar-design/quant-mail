@@ -1,4 +1,4 @@
-﻿/* QuantMail sign-in and account creation: flagship Obsidian Dark elevated card. Theme variables only. */
+/* QuantMail sign-in and account creation: flagship Obsidian Dark elevated card. Theme variables only. */
 .auth-page {
   position: fixed;
   inset: 0;
@@ -171,6 +171,52 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   box-sizing: border-box;
+}
+
+.auth-chip-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.auth-chip--button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: fit-content;
+  min-height: 44px;
+  color: var(--text);
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.auth-chip--button .auth-chip-change {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  color: var(--brand);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.auth-chip--button:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--brand);
+}
+
+.auth-chip--button:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.auth-chip--button:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .auth-help {

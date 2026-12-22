@@ -4,6 +4,7 @@
  */
 
 import { Platform } from 'react-native';
+import { createRequestAbort } from './request-abort';
 import {
   Account,
   AccountCreateInput,
@@ -210,6 +211,8 @@ export class ApiClient {
       body?: unknown;
       params?: Record<string, string | number | boolean | undefined>;
       headers?: Record<string, string>;
+      /** Aborts the request when the caller no longer needs the answer (e.g. Stop, New chat). */
+      signal?: AbortSignal;
     } = {}
   ): Promise<T> {
     return this.request<T>(endpoint, options);
@@ -222,6 +225,8 @@ export class ApiClient {
       body?: unknown;
       params?: Record<string, string | number | boolean | undefined>;
       headers?: Record<string, string>;
+      /** Aborts the request when the caller no longer needs the answer (e.g. Stop, New chat). */
+      signal?: AbortSignal;
     } = {}
   ): Promise<T> {
     const baseUrl = await this.getBaseUrl();
@@ -251,15 +256,14 @@ export class ApiClient {
       ...(options.headers || {}),
     };
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const abort = createRequestAbort(this.timeoutMs, options.signal);
 
     try {
       const response = await fetch(url.toString(), {
         method: options.method ?? 'GET',
         headers,
         body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-        signal: controller.signal,
+        signal: abort.signal,
       });
 
       if (!response.ok) {
@@ -305,7 +309,7 @@ export class ApiClient {
 
       return (await response.json()) as T;
     } finally {
-      clearTimeout(timer);
+      abort.dispose();
     }
   }
 

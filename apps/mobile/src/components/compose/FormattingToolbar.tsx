@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import * as Haptics from 'expo-haptics';
 import { Paperclip } from 'lucide-react-native';
 import { makeStyles, useTheme, type ThemeColors } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
+import { MIN_TOUCH_TARGET } from '../../lib/compose-layout';
 import { ActiveFormats, InlineKind, ListKind } from './markdown';
 
 export interface FormattingToolbarProps {
@@ -15,8 +17,22 @@ export interface FormattingToolbarProps {
   onOpenLink: () => void;
   onCloseLink: () => void;
   onSubmitLink: (url: string) => boolean;
+  /** The single Attach entry point of the composer. */
   onAttach: () => void;
   onDone: () => void;
+  /** A picker or file read is in flight: shows a spinner and blocks a second tap. */
+  attaching?: boolean;
+  /** Files are already staged: tints the paperclip. */
+  hasAttachments?: boolean;
+  /** A send is in flight: disable content changes but allow keyboard dismissal. */
+  disabled?: boolean;
+  /** Extra actions appended to the scrolling row (schedule, availability, importance, signature). */
+  extras?: React.ReactNode;
+}
+
+function tick(): void {
+  // Haptics are best effort: simulators and some Android devices reject.
+  Haptics.selectionAsync().catch(() => undefined);
 }
 
 function ListGlyph({ numbered, color }: { numbered: boolean; color: string }): React.ReactNode {
@@ -40,20 +56,26 @@ function ListGlyph({ numbered, color }: { numbered: boolean; color: string }): R
 interface ToolButtonProps {
   label: string;
   active?: boolean;
+  busy?: boolean;
+  disabled?: boolean;
   onPress: () => void;
   children: React.ReactNode;
   outlined?: boolean;
 }
 
-function ToolButton({ label, active, onPress, children, outlined }: ToolButtonProps): React.ReactNode {
+function ToolButton({ label, active, busy, disabled, onPress, children, outlined }: ToolButtonProps): React.ReactNode {
   const styles = useStyles();
   return (
     <TouchableOpacity
-      style={[styles.tool, active && styles.toolActive, outlined && styles.toolOutlined]}
-      onPress={onPress}
+      style={[styles.tool, active && styles.toolActive, outlined && styles.toolOutlined, disabled && styles.toolDisabled]}
+      onPress={() => {
+        tick();
+        onPress();
+      }}
+      disabled={disabled}
       accessibilityRole="button"
       accessibilityLabel={label}
-      accessibilityState={{ selected: !!active }}
+      accessibilityState={{ selected: !!active, disabled: !!disabled, busy: !!busy }}
     >
       {children}
     </TouchableOpacity>
@@ -72,6 +94,10 @@ export function FormattingToolbar({
   onSubmitLink,
   onAttach,
   onDone,
+  attaching = false,
+  hasAttachments = false,
+  disabled = false,
+  extras,
 }: FormattingToolbarProps): React.ReactNode {
   const styles = useStyles();
   const { colors } = useTheme();
@@ -87,8 +113,9 @@ export function FormattingToolbar({
 
   if (linkOpen) {
     return (
-      <View style={styles.bar}>
+      <View style={styles.bar} accessibilityRole="toolbar" accessibilityLabel="Insert link">
         <TextInput
+          editable={!disabled}
           value={url}
           onChangeText={(text: string) => {
             setUrl(text);
@@ -103,12 +130,13 @@ export function FormattingToolbar({
           keyboardType="url"
           returnKeyType="done"
           onSubmitEditing={() => {
-            if (!onSubmitLink(url)) setUrlError(true);
+            if (!disabled && !onSubmitLink(url)) setUrlError(true);
           }}
           accessibilityLabel="Link address"
         />
         <TouchableOpacity
           style={styles.textButton}
+          disabled={disabled}
           onPress={() => {
             if (!onSubmitLink(url)) setUrlError(true);
           }}
@@ -129,48 +157,63 @@ export function FormattingToolbar({
     );
   }
 
-  if (!expanded) {
-    return (
-      <View style={styles.bar}>
-        <ToolButton label="Show text formatting" onPress={onToggleExpanded} outlined>
-          <Text style={styles.aa}>Aa</Text>
-        </ToolButton>
-        <ToolButton label="Attach file" onPress={onAttach}>
-          <Paperclip size={18} color={colors.textSecondary} />
-        </ToolButton>
-        <View style={styles.spacer} />
-        <TouchableOpacity style={styles.textButton} onPress={onDone} accessibilityRole="button" accessibilityLabel="Hide keyboard">
-          <Text style={styles.textButtonAccent}>Done</Text>
-        </TouchableOpacity>
-      </View>
-    );
-  }
+  const attachBlocked = disabled || attaching;
 
   return (
-    <View style={styles.bar}>
-      <ToolButton label="Hide text formatting" onPress={onToggleExpanded}>
-        <Text style={styles.chevrons}>{'\u00AB'}</Text>
-      </ToolButton>
-      <ToolButton label="Bold" active={formats.bold} onPress={() => onInline('bold')}>
-        <Text style={[styles.glyphText, styles.bold, formats.bold && styles.glyphTextActive]}>B</Text>
-      </ToolButton>
-      <ToolButton label="Italic" active={formats.italic} onPress={() => onInline('italic')}>
-        <Text style={[styles.glyphText, styles.italic, formats.italic && styles.glyphTextActive]}>I</Text>
-      </ToolButton>
-      <ToolButton label="Underline" active={formats.underline} onPress={() => onInline('underline')}>
-        <Text style={[styles.glyphText, styles.underline, formats.underline && styles.glyphTextActive]}>U</Text>
-      </ToolButton>
-      <View style={styles.divider} />
-      <ToolButton label="Bulleted list" active={formats.bullet} onPress={() => onList('bullet')}>
-        <ListGlyph numbered={false} color={formats.bullet ? colors.accent : colors.textSecondary} />
-      </ToolButton>
-      <ToolButton label="Numbered list" active={formats.numbered} onPress={() => onList('numbered')}>
-        <ListGlyph numbered color={formats.numbered ? colors.accent : colors.textSecondary} />
-      </ToolButton>
-      <ToolButton label="Insert link" onPress={onOpenLink}>
-        <Text style={[styles.glyphText, styles.underline]}>Link</Text>
-      </ToolButton>
-      <View style={styles.spacer} />
+    <View style={styles.bar} accessibilityRole="toolbar" accessibilityLabel="Compose actions">
+      <ScrollView
+        horizontal
+        style={styles.scroller}
+        contentContainerStyle={styles.row}
+        showsHorizontalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
+        <ToolButton
+          label={expanded ? 'Hide text formatting' : 'Show text formatting'}
+          active={expanded}
+          disabled={disabled}
+          onPress={onToggleExpanded}
+          outlined={!expanded}
+        >
+          {expanded ? <Text style={styles.chevrons}>{'\u00AB'}</Text> : <Text style={styles.aa}>Aa</Text>}
+        </ToolButton>
+        <ToolButton label="Attach" busy={attaching} disabled={attachBlocked} onPress={onAttach}>
+          {attaching ? (
+            <ActivityIndicator size="small" color={colors.textSecondary} />
+          ) : (
+            <Paperclip size={20} color={hasAttachments ? colors.accent : colors.textSecondary} />
+          )}
+        </ToolButton>
+        {expanded ? (
+          <>
+            <View style={styles.divider} />
+            <ToolButton label="Bold" active={formats.bold} disabled={disabled} onPress={() => onInline('bold')}>
+              <Text style={[styles.glyphText, styles.bold, formats.bold && styles.glyphTextActive]}>B</Text>
+            </ToolButton>
+            <ToolButton label="Italic" active={formats.italic} disabled={disabled} onPress={() => onInline('italic')}>
+              <Text style={[styles.glyphText, styles.italic, formats.italic && styles.glyphTextActive]}>I</Text>
+            </ToolButton>
+            <ToolButton label="Underline" active={formats.underline} disabled={disabled} onPress={() => onInline('underline')}>
+              <Text style={[styles.glyphText, styles.underline, formats.underline && styles.glyphTextActive]}>U</Text>
+            </ToolButton>
+            <ToolButton label="Bulleted list" active={formats.bullet} disabled={disabled} onPress={() => onList('bullet')}>
+              <ListGlyph numbered={false} color={formats.bullet ? colors.accent : colors.textSecondary} />
+            </ToolButton>
+            <ToolButton label="Numbered list" active={formats.numbered} disabled={disabled} onPress={() => onList('numbered')}>
+              <ListGlyph numbered color={formats.numbered ? colors.accent : colors.textSecondary} />
+            </ToolButton>
+            <ToolButton label="Insert link" disabled={disabled} onPress={onOpenLink}>
+              <Text style={[styles.glyphText, styles.underline]}>Link</Text>
+            </ToolButton>
+          </>
+        ) : null}
+        {extras ? (
+          <>
+            <View style={styles.divider} />
+            {extras}
+          </>
+        ) : null}
+      </ScrollView>
       <TouchableOpacity style={styles.textButton} onPress={onDone} accessibilityRole="button" accessibilityLabel="Hide keyboard">
         <Text style={styles.textButtonAccent}>Done</Text>
       </TouchableOpacity>
@@ -183,19 +226,25 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-    paddingHorizontal: spacing.sm,
+    paddingLeft: spacing.sm,
+    paddingRight: spacing.xs,
     paddingVertical: spacing.xs,
     backgroundColor: colors.surface,
     borderTopWidth: 1,
     borderTopColor: colors.border,
-    minHeight: 48,
+    minHeight: MIN_TOUCH_TARGET + spacing.sm,
   },
-  spacer: {
+  scroller: {
     flex: 1,
   },
+  row: {
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingRight: spacing.sm,
+  },
   tool: {
-    minWidth: 40,
-    height: 36,
+    minWidth: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
     paddingHorizontal: spacing.sm,
     alignItems: 'center',
     justifyContent: 'center',
@@ -207,6 +256,9 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   toolOutlined: {
     borderWidth: 1,
     borderColor: colors.accent,
+  },
+  toolDisabled: {
+    opacity: 0.45,
   },
   aa: {
     color: colors.accent,
@@ -268,8 +320,11 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     borderRadius: 1,
   },
   textButton: {
+    minHeight: MIN_TOUCH_TARGET,
+    minWidth: MIN_TOUCH_TARGET,
     paddingHorizontal: spacing.sm,
-    paddingVertical: spacing.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   textButtonAccent: {
     color: colors.accent,
@@ -282,6 +337,7 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   },
   linkInput: {
     flex: 1,
+    minHeight: MIN_TOUCH_TARGET,
     color: colors.text,
     fontSize: typography.fontSizes.base,
     paddingHorizontal: spacing.md,

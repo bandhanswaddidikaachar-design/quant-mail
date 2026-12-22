@@ -6,7 +6,7 @@
  * real token from /v1/auth/login or /v1/auth/signup/complete; this screen
  * cannot be dismissed without one.
  */
-import React, { useEffect, useId, useRef, useState } from 'react';
+import React, { useContext, useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, KeyRound, Loader2, Pencil, ShieldCheck } from 'lucide-react';
 import { QuantMailLogo } from './shell/icons';
 import { ApiError, type AuthSession } from '@/lib/api';
@@ -27,33 +27,16 @@ import { forgotPassword, rateLimitMessage, resetPassword, signInWithPasskey } fr
 import { isConditionalMediationAvailable, isPasskeyCancelled, isPasskeySupported } from '@/lib/webauthn';
 import { QUANTOS_ECOSYSTEM } from '@/lib/app-shell';
 import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
+import {
+  identityLabel,
+  isUsableIdentifier,
+  previousStep,
+  recoveryExit,
+  recoveryRequest,
+  type AuthStep as Step,
+  type RecoveryOrigin,
+} from '@/lib/auth-navigation';
 
-type Step =
-  | 'welcome'
-  | 'signin-id'
-  | 'signin-password'
-  | 'signin-totp'
-  | 'forgot-id'
-  | 'reset-password'
-  | 'su-handle'
-  | 'su-email'
-  | 'su-code'
-  | 'su-name'
-  | 'su-password'
-  | 'su-done';
-
-const PREVIOUS: Partial<Record<Step, Step>> = {
-  'signin-id': 'welcome',
-  'signin-password': 'signin-id',
-  'signin-totp': 'signin-password',
-  'forgot-id': 'signin-password',
-  'reset-password': 'forgot-id',
-  'su-handle': 'welcome',
-  'su-email': 'su-handle',
-  'su-code': 'su-email',
-  'su-name': 'su-code',
-  'su-password': 'su-name',
-};
 
 const HELP: Record<Step, string> = {
   welcome: 'Create a free @quantmail.in address, or sign in if you already have one.',
@@ -87,6 +70,11 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   const [error, setError] = useState<string | null>(null);
 
   const [identifier, setIdentifier] = useState('');
+  /** The recovery request is tied to the address it was sent for, not to what the field says now. */
+  const [recoveryIdentifier, setRecoveryIdentifier] = useState('');
+  const [requestedIdentifier, setRequestedIdentifier] = useState('');
+  const [recoveryOrigin, setRecoveryOrigin] = useState<RecoveryOrigin>('direct');
+  const busyRef = useRef(false);
   const [loginPassword, setLoginPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
   const [resetCode, setResetCode] = useState('');
@@ -142,7 +130,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       conditionalPasskeyRef.current = controller;
       try {
         const result = await signInWithPasskey({ conditional: true, signal: controller.signal });
-        if (active && result) finishAuthentication(result);
+        if (active && !controller.signal.aborted && result) finishAuthentication(result);
       } catch {
         // Autofill stays quiet when no credential is available or the request is interrupted.
       } finally {
@@ -167,16 +155,62 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
   const go = (next: Step) => {
     setError(null);
     setShowPassword(false);
+    // A password or code never outlives the account it was typed for.
+    if (next === 'welcome' || next === 'signin-id' || next === 'forgot-id') {
+      setLoginPassword('');
+      setTotpCode('');
+    }
+    if (next === 'signin-password') setTotpCode('');
     setStep(next);
   };
 
+  const recoveryContext = { origin: recoveryOrigin, signinIdentifier: identifier, recoveryIdentifier };
+
+  const clearResetState = () => {
+    setResetCode('');
+    setResetRequestId('');
+    setRequestedIdentifier('');
+    setReplacementPassword('');
+    setConfirmReplacementPassword('');
+  };
+
+  const startRecovery = (origin: RecoveryOrigin) => {
+    if (busyRef.current) return;
+    setRecoveryOrigin(origin);
+    setRecoveryIdentifier(identifier.trim());
+    clearResetState();
+    go('forgot-id');
+  };
+
+  /** Leaves recovery. `toAddress` forces the address step instead of the step recovery was opened from. */
+  const leaveRecovery = (toAddress: boolean) => {
+    if (busyRef.current) return;
+    const exit = recoveryExit(recoveryContext);
+    clearResetState();
+    setIdentifier(exit.identifier);
+    go(toAddress ? 'signin-id' : exit.step);
+  };
+
   const back = () => {
-    const previous = PREVIOUS[step];
-    if (previous && !busy) go(previous);
+    if (busy || busyRef.current || modalPasskeyRef.current) return;
+    if (step === 'forgot-id') {
+      leaveRecovery(false);
+      return;
+    }
+    if (step === 'reset-password') clearResetState();
+    const previous = previousStep(step, recoveryContext);
+    if (previous) go(previous);
+  };
+
+  const changeAccount = () => {
+    if (busy || busyRef.current || modalPasskeyRef.current) return;
+    go('signin-id');
   };
 
   const run = async (task: () => Promise<void>) => {
-    if (busy) return;
+    // The ref closes the gap between a tap and the next render, so a double tap or Enter cannot submit twice.
+    if (busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -185,16 +219,21 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       // FlowError text is written for this page; server errors go through the shared mapper.
       setError(err instanceof FlowError ? err.message : (rateLimitMessage(err) ?? errorMessage(err)));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const cleanHandle = normalizeHandle(handle);
   const newAddress = `${cleanHandle}@${QUANT_DOMAIN}`;
-  const signinChip = identifier.includes('@') ? identifier.trim().toLowerCase() : `${normalizeHandle(identifier)}@${QUANT_DOMAIN}`;
+  /** True while a request or the passkey prompt runs: navigation and inputs hold still until it settles. */
+  const pending = busy || passkeyBusy;
+  const signinChip = identityLabel(identifier);
+  const recoveryChip = identityLabel(requestedIdentifier);
 
   const submitSigninId = () => {
-    if (!identifier.trim()) {
+    if (busyRef.current) return;
+    if (!isUsableIdentifier(identifier)) {
       setError('Enter your QuantMail address, username or email.');
       return;
     }
@@ -242,9 +281,13 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
 
   const sendRecoveryCode = () =>
     run(async () => {
-      if (!identifier.trim()) throw new FlowError('Enter your QuantMail address, username or email.');
-      const { resetId } = await forgotPassword(identifier);
-      setResetRequestId(resetId);
+      const id = (step === 'reset-password' ? requestedIdentifier : recoveryIdentifier).trim();
+      if (!isUsableIdentifier(id)) throw new FlowError('Enter your QuantMail address, username or email.');
+      const { resetId } = await forgotPassword(id);
+      const request = recoveryRequest(id, resetId);
+      if (!request) throw new FlowError('We could not start recovery. Try again in a moment.');
+      setResetRequestId(request.resetId);
+      setRequestedIdentifier(request.identifier);
       setResetCode('');
       setResendIn(RESEND_SECONDS);
       if (step !== 'reset-password') {
@@ -256,6 +299,8 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
 
   const submitPasswordReset = () =>
     run(async () => {
+      const request = recoveryRequest(requestedIdentifier, resetRequestId);
+      if (!request) throw new FlowError('Request a new code to continue.');
       if (resetCode.length !== 6) throw new FlowError('Enter the 6-digit code.');
       if (replacementPassword.length < MIN_PASSWORD_LENGTH) {
         throw new FlowError(`Use at least ${MIN_PASSWORD_LENGTH} characters.`);
@@ -263,15 +308,12 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       if (replacementPassword !== confirmReplacementPassword) throw new FlowError('The new passwords don’t match.');
       try {
         const result = await resetPassword({
-          identifier,
-          resetId: resetRequestId,
+          identifier: request.identifier,
+          resetId: request.resetId,
           code: resetCode,
           newPassword: replacementPassword,
         });
-        setResetCode('');
-        setResetRequestId('');
-        setReplacementPassword('');
-        setConfirmReplacementPassword('');
+        clearResetState();
         finishAuthentication(result);
       } catch (err) {
         const limited = rateLimitMessage(err);
@@ -287,7 +329,8 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
     });
 
   const submitModalPasskey = async () => {
-    if (passkeyBusy) return;
+    if (passkeyBusy || busyRef.current) return;
+    busyRef.current = true;
     modalPasskeyRef.current = true;
     conditionalPasskeyRef.current?.abort();
     conditionalPasskeyRef.current = null;
@@ -302,6 +345,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       }
     } finally {
       modalPasskeyRef.current = false;
+      busyRef.current = false;
       setPasskeyBusy(false);
     }
   };
@@ -388,15 +432,19 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
       }
     });
 
+  const chipEditable = step === 'signin-password' || step === 'signin-totp';
   const chip =
-    step === 'signin-password' || step === 'signin-totp' || step === 'reset-password'
+    step === 'signin-password' || step === 'signin-totp'
       ? signinChip
-      : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
-        ? newAddress
-        : null;
+      : step === 'reset-password'
+        ? recoveryChip
+        : step === 'su-email' || step === 'su-code' || step === 'su-name' || step === 'su-password' || step === 'su-done'
+          ? newAddress
+          : null;
 
   const onSubmit = (event: React.FormEvent) => {
     event.preventDefault();
+    if (busyRef.current) return;
     switch (step) {
       case 'signin-id':
         submitSigninId();
@@ -461,7 +509,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
     if (next.hidden !== prevHidden) setTopbarHidden(next.hidden);
   };
 
-  const canGoBack = Boolean(PREVIOUS[step]);
+  const canGoBack = step === 'forgot-id' || previousStep(step, recoveryContext) !== undefined;
 
   return (
     <div
@@ -475,6 +523,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
           type="button"
           className="auth-icon-btn"
           onClick={back}
+          disabled={pending}
           aria-label="Back"
           style={{ visibility: canGoBack ? 'visible' : 'hidden' }}
         >
@@ -498,8 +547,27 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
             <span className="auth-wordmark">QuantMail</span>
           </div>
 
-          {chip ? <div className="auth-chip">{chip}</div> : null}
+          {chip && chipEditable ? (
+            <button
+              type="button"
+              className="auth-chip auth-chip--button"
+              onClick={changeAccount}
+              disabled={pending}
+              aria-label={`Change account. Signing in as ${chip}`}
+            >
+              <span className="auth-chip-text">{chip}</span>
+              <span className="auth-chip-change" aria-hidden>
+                <Pencil size={13} aria-hidden />
+                Change
+              </span>
+            </button>
+          ) : chip ? (
+            <div className="auth-chip">
+              <span className="auth-chip-text">{chip}</span>
+            </div>
+          ) : null}
 
+          <PendingContext.Provider value={pending}>
           <form className="auth-form" onSubmit={onSubmit} noValidate>
             {step === 'welcome' ? (
               <>
@@ -512,10 +580,10 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 <h1 className="auth-h1">Welcome to QuantMail</h1>
                 <p className="auth-helper">Private, fast email with your own @{QUANT_DOMAIN} address.</p>
                 <div className="auth-actions-stack">
-                  <button type="button" className="auth-primary" onClick={() => go('su-handle')}>
+                  <button type="button" className="auth-primary" onClick={() => go('su-handle')} disabled={pending}>
                     Create your @{QUANT_DOMAIN} address
                   </button>
-                  <button type="button" className="auth-secondary" onClick={() => go('signin-id')}>
+                  <button type="button" className="auth-secondary" onClick={() => go('signin-id')} disabled={pending}>
                     Sign in
                   </button>
                 </div>
@@ -548,17 +616,19 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
               />
               <ErrorLine message={error} />
               <p className="auth-link-row">
-                New to QuantMail?{' '}
-                <button type="button" className="auth-link" onClick={() => go('su-handle')}>
-                  Create an account
-                </button>
-              </p>
-              <p className="auth-link-row">
-                <button type="button" className="auth-link" onClick={() => go('forgot-id')} disabled={busy}>
+                <button type="button" className="auth-link" onClick={() => startRecovery('identifier')} disabled={pending}>
                   Forgot password?
                 </button>
               </p>
-              <Primary busy={busy}>Next</Primary>
+              <p className="auth-link-row">
+                New to QuantMail?{' '}
+                <button type="button" className="auth-link" onClick={() => go('su-handle')} disabled={pending}>
+                  Create an account
+                </button>
+              </p>
+              <Primary busy={busy} disabled={passkeyBusy}>
+                Next
+              </Primary>
               {passkeySupported ? (
                 <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
               ) : null}
@@ -586,12 +656,14 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 trailing={<RevealButton shown={showPassword} onToggle={() => setShowPassword((v) => !v)} />}
               />
               <p className="auth-link-row">
-                <button type="button" className="auth-link" onClick={() => go('forgot-id')} disabled={busy}>
+                <button type="button" className="auth-link" onClick={() => startRecovery('password')} disabled={pending}>
                   Forgot password?
                 </button>
               </p>
               <ErrorLine message={error} />
-              <Primary busy={busy}>Sign in</Primary>
+              <Primary busy={busy} disabled={passkeyBusy}>
+                Sign in
+              </Primary>
               {passkeySupported ? (
                 <PasskeyOption busy={busy || passkeyBusy} active={passkeyBusy} onClick={() => void submitModalPasskey()} />
               ) : null}
@@ -630,15 +702,15 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
               <p className="auth-helper">Enter your QuantMail address, username or recovery email.</p>
               <Field
                 label="Email or username"
-                value={identifier}
-                onChange={setIdentifier}
+                value={recoveryIdentifier}
+                onChange={setRecoveryIdentifier}
                 autoComplete="username"
                 inputMode="email"
                 autoFocus
               />
               <ErrorLine message={error} />
               <p className="auth-link-row">
-                <button type="button" className="auth-link" onClick={() => go('signin-id')} disabled={busy}>
+                <button type="button" className="auth-link" onClick={() => leaveRecovery(true)} disabled={pending}>
                   Back to sign in
                 </button>
               </p>
@@ -650,10 +722,10 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
             <>
               <h1 className="auth-h1">Reset password</h1>
               <p className="auth-helper">
-                Use the 6-digit code from the email you requested. Earlier codes also remain valid for 15 minutes
-                until one succeeds.
+                If an account matches, we sent a 6-digit code to its recovery email. It expires in 15 minutes. After you
+                resend, use the code in the newest email.
               </p>
-              <input type="text" name="username" value={signinChip} autoComplete="username" readOnly hidden aria-hidden tabIndex={-1} />
+              <input type="text" name="username" value={recoveryChip} autoComplete="username" readOnly hidden aria-hidden tabIndex={-1} />
               <Field
                 label="6-digit code"
                 value={resetCode}
@@ -685,11 +757,11 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
                 {resendIn > 0 ? (
                   <span className="auth-muted">Resend code in {resendIn}s</span>
                 ) : (
-                  <button type="button" className="auth-link" onClick={() => void sendRecoveryCode()} disabled={busy}>
+                  <button type="button" className="auth-link" onClick={() => void sendRecoveryCode()} disabled={pending}>
                     Resend code
                   </button>
                 )}{' '}
-                <button type="button" className="auth-link" onClick={() => go('signin-id')} disabled={busy}>
+                <button type="button" className="auth-link" onClick={() => leaveRecovery(true)} disabled={pending}>
                   Back to sign in
                 </button>
               </p>
@@ -720,7 +792,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
               <LegalNote consent />
               <p className="auth-link-row">
                 Already have an account?{' '}
-                <button type="button" className="auth-link" onClick={() => go('signin-id')}>
+                <button type="button" className="auth-link" onClick={() => go('signin-id')} disabled={pending}>
                   Sign in
                 </button>
               </p>
@@ -823,6 +895,7 @@ export default function AuthFlow({ onAuthenticated, notice }: AuthFlowProps) {
             </>
           ) : null}
         </form>
+          </PendingContext.Provider>
       </main>
       </div>
 
@@ -941,6 +1014,9 @@ function LandingPreview() {
   );
 }
 
+/** While a request or passkey prompt is pending, inputs become read-only (they keep focus) and the reveal toggle holds still. */
+const PendingContext = React.createContext(false);
+
 interface FieldProps {
   label: string;
   value: string;
@@ -975,6 +1051,7 @@ function Field({
   className,
 }: FieldProps) {
   const id = useId();
+  const locked = useContext(PendingContext);
   const ref = useRef<HTMLInputElement>(null);
   useEffect(() => {
     if (autoFocus) ref.current?.focus();
@@ -995,6 +1072,7 @@ function Field({
           minLength={minLength}
           pattern={pattern}
           required={required}
+          readOnly={locked}
           autoCapitalize="off"
           autoCorrect="off"
           spellCheck={false}
@@ -1008,8 +1086,9 @@ function Field({
 }
 
 function RevealButton({ shown, onToggle }: { shown: boolean; onToggle: () => void }) {
+  const locked = useContext(PendingContext);
   return (
-    <button type="button" className="auth-reveal" onClick={onToggle} aria-label={shown ? 'Hide password' : 'Show password'}>
+    <button type="button" className="auth-reveal" onClick={onToggle} disabled={locked} aria-label={shown ? 'Hide password' : 'Show password'}>
       {shown ? <EyeOff size={18} aria-hidden /> : <Eye size={18} aria-hidden />}
     </button>
   );

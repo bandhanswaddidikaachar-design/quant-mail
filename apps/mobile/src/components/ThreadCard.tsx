@@ -9,6 +9,7 @@ import {
   ShieldAlert,
   Trash2,
 } from 'lucide-react-native';
+import * as Haptics from 'expo-haptics';
 import { Text, TouchableOpacity, View } from 'react-native';
 import { makeStyles, ThemeColors, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
@@ -25,7 +26,15 @@ import {
   threadSenderName,
 } from '../lib/mail-utils';
 import { FlagIcon, MailOpenIcon, PinIcon, PinOffIcon } from './mail-icons';
-import { resolveSwipe, type ThreadAction } from '../lib/swipe-core';
+import type { ThreadAction } from '../lib/swipe-core';
+import {
+  accessibilityActionOrder,
+  decideSwipe,
+  isHorizontalIntent,
+  resolveRelease,
+  swipeOffset,
+  usableSwipeActions,
+} from '../lib/swipe-feel';
 export { DEFAULT_SWIPE_PREFS, resolveSwipePrefs, SWIPE_PREFS_KEY, type SwipePrefs, type ThreadAction } from '../lib/swipe-core';
 
 /** Short verb phrase used in helper copy, e.g. "archive". */
@@ -82,7 +91,6 @@ interface SwipeActionSpec {
   Icon: any;
 }
 
-const SWIPE_MAX = 192;
 const AVATAR_SIZE = 36;
 
 function twoLetterInitials(name: string, address?: string): string {
@@ -161,6 +169,63 @@ function settle(value: any): void {
   }).start();
 }
 
+type SwipeTick = 'arm' | 'deepen' | 'disarm';
+
+/** Threshold feedback. Never throws: haptics are missing on some devices and simulators. */
+function tick(kind: SwipeTick): void {
+  try {
+    const result =
+      kind === 'arm'
+        ? Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light)
+        : kind === 'deepen'
+          ? Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium)
+          : Haptics.selectionAsync();
+    void Promise.resolve(result).catch(() => undefined);
+  } catch {
+    // Feedback is optional.
+  }
+}
+
+function asList(actions: ThreadAction | ThreadAction[] | null | undefined): ThreadAction[] {
+  if (actions === null || actions === undefined) return [];
+  return Array.isArray(actions) ? actions : [actions];
+}
+
+const A11Y_NAME: Record<ThreadAction, string> = {
+  archive: 'archive',
+  trash: 'trash',
+  snooze: 'snooze',
+  toggleFlag: 'flag',
+  togglePin: 'pin',
+  toggleRead: 'read',
+};
+
+const A11Y_ACTION: Record<string, ThreadAction> = {
+  archive: 'archive',
+  trash: 'trash',
+  snooze: 'snooze',
+  flag: 'toggleFlag',
+  pin: 'togglePin',
+  read: 'toggleRead',
+};
+
+function a11yLabel(action: ThreadAction, thread: Thread): string {
+  switch (action) {
+    case 'archive':
+      return 'Archive';
+    case 'trash':
+      return 'Move to Trash';
+    case 'snooze':
+      return 'Snooze';
+    case 'toggleFlag':
+      return thread.flagged ? 'Unflag' : 'Flag';
+    case 'togglePin':
+      return thread.pinned ? 'Unpin' : 'Pin';
+    default:
+      return thread.unread ? 'Mark as read' : 'Mark as unread';
+  }
+}
+
 interface SwipeRowProps {
   /** Spec revealed while the row is dragged to the left. */
   leftActions: SwipeActionSpec[];
@@ -189,31 +254,41 @@ function SwipeRow({
   latest.current = { leftActions, rightActions, onTrigger, onSwipeStart, disabled };
   const dragging = useRef(false);
   const armed = useRef<string | null>(null);
-  const [preview, setPreview] = useState<SwipeActionSpec | null>(null);
-  const leftAction = leftActions.find((action) => action.key === preview?.key) ?? leftActions[0];
-  const rightAction = rightActions.find((action) => action.key === preview?.key) ?? rightActions[0];
+  const [previewKey, setPreviewKey] = useState<string | null>(null);
+  const leftAction = leftActions.find((action) => action.key === previewKey) ?? leftActions[0];
+  const rightAction = rightActions.find((action) => action.key === previewKey) ?? rightActions[0];
 
   useEffect(() => {
     dragging.current = false;
     armed.current = null;
-    setPreview(null);
+    setPreviewKey(null);
     translateX.setValue(0);
   }, [resetKey, disabled, translateX]);
 
   const responder = useMemo(() => {
-    const finish = (dx: number, cancelled: boolean) => {
+    const keys = () => ({
+      left: latest.current.leftActions.map((action) => action.key),
+      right: latest.current.rightActions.map((action) => action.key),
+    });
+    const finish = (dx: number, vx: number, cancelled: boolean) => {
       const state = latest.current;
-      const { commit } = resolveSwipe(state.leftActions, state.rightActions, dx, cancelled || state.disabled || !dragging.current);
-      const trigger = commit && commit.key === armed.current;
+      const { left, right } = keys();
+      const live = !cancelled && !state.disabled && dragging.current;
+      const key = live ? resolveRelease(left, right, dx, vx, armed.current) : null;
+      const flicked = key !== null && key !== armed.current;
       dragging.current = false;
       armed.current = null;
+      setPreviewKey(null);
       settle(translateX);
-      if (trigger && commit) state.onTrigger(commit.key);
+      if (key === null) return;
+      if (flicked) tick('arm');
+      state.onTrigger(key);
     };
     return rn.PanResponder.create({
-      onMoveShouldSetPanResponder: (_event: any, { dx, dy }: any) => {
+      onMoveShouldSetPanResponder: (_event: any, gesture: any) => {
         const state = latest.current;
-        if (state.disabled || Math.abs(dx) < 12 || Math.abs(dx) <= Math.abs(dy)) return false;
+        const { dx, dy } = gesture;
+        if (state.disabled || !isHorizontalIntent(dx, dy)) return false;
         return (dx > 0 ? state.rightActions : state.leftActions).length > 0;
       },
       onPanResponderGrant: () => {
@@ -221,16 +296,23 @@ function SwipeRow({
         armed.current = null;
         latest.current.onSwipeStart?.();
       },
+      // Once the row owns a horizontal drag, the list must not steal it halfway.
+      onPanResponderTerminationRequest: () => !dragging.current,
       onPanResponderMove: (_event: any, { dx }: any) => {
         const state = latest.current;
         if (!dragging.current || state.disabled) return;
-        const action = resolveSwipe(state.leftActions, state.rightActions, dx);
-        armed.current = action.commit?.key ?? null;
-        setPreview(action.preview);
-        translateX.setValue(action.preview ? Math.max(-SWIPE_MAX, Math.min(SWIPE_MAX, dx)) : 0);
+        const { left, right } = keys();
+        const next = decideSwipe(left, right, dx);
+        if (next.armed !== armed.current) {
+          tick(next.armed === null ? 'disarm' : armed.current === null ? 'arm' : 'deepen');
+        }
+        armed.current = next.armed;
+        setPreviewKey(next.preview);
+        const side = dx < 0 ? state.leftActions : state.rightActions;
+        translateX.setValue(next.preview ? swipeOffset(dx, side.length > 1) : 0);
       },
-      onPanResponderRelease: (_event: any, { dx }: any) => finish(dx, false),
-      onPanResponderTerminate: () => finish(0, true),
+      onPanResponderRelease: (_event: any, { dx, vx }: any) => finish(dx, vx, false),
+      onPanResponderTerminate: () => finish(0, 0, true),
     });
   }, [translateX]);
 
@@ -250,6 +332,8 @@ function SwipeRow({
       {rightAction ? (
         <rn.Animated.View
           pointerEvents="none"
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
           style={[
             styles.swipeLayer,
             styles.swipeLayerStart,
@@ -263,6 +347,8 @@ function SwipeRow({
       {leftAction ? (
         <rn.Animated.View
           pointerEvents="none"
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
           style={[
             styles.swipeLayer,
             styles.swipeLayerEnd,
@@ -322,10 +408,16 @@ export function ThreadCard({
   const unread = thread.unread;
 
   const specs = (actions: ThreadAction | ThreadAction[] | null) =>
-    (Array.isArray(actions) ? actions : [actions])
+    usableSwipeActions(asList(actions), thread.folder)
       .map((action) => specFor(action, thread, colors))
       .filter((spec): spec is SwipeActionSpec => spec !== null);
   const trigger = (key: string) => onAction(key as ThreadAction, thread);
+  // Screen-reader actions mirror the swipe configuration, so the user's own actions come first.
+  // In selection mode swipe and the inline Flag are off, so screen readers only get Select/Deselect.
+  const a11yActions = selectionMode
+    ? []
+    : accessibilityActionOrder(asList(swipeLeft), asList(swipeRight), thread.folder);
+  const selectActionName = 'select';
 
   return (
     <SwipeRow
@@ -344,24 +436,26 @@ export function ThreadCard({
         }}
         delayLongPress={260}
         accessibilityRole="button"
-        accessibilityLabel={`${selected ? 'Selected. ' : ''}${unread ? 'Unread. ' : ''}${displayName}. ${thread.subject}`}
-        accessibilityHint="Tap to open, long press to select, swipe for quick actions"
+        accessibilityLabel={`${selected ? 'Selected. ' : ''}${unread ? 'Unread. ' : ''}${thread.flagged ? 'Flagged. ' : ''}${thread.pinned ? 'Pinned. ' : ''}${displayName}. ${thread.subject}`}
+        accessibilityHint={
+          selectionMode
+            ? 'Double tap to select or deselect.'
+            : 'Double tap to open. Actions are available in the actions menu.'
+        }
+        accessibilityState={{ selected }}
         accessibilityActions={[
-          { name: 'archive', label: 'Archive' },
-          { name: 'trash', label: 'Trash' },
-          { name: 'snooze', label: 'Snooze' },
-          { name: 'flag', label: thread.flagged ? 'Unflag' : 'Flag' },
-          { name: 'pin', label: thread.pinned ? 'Unpin' : 'Pin' },
-          { name: 'read', label: unread ? 'Mark as read' : 'Mark as unread' },
+          ...a11yActions.map((action) => ({ name: A11Y_NAME[action], label: a11yLabel(action, thread) })),
+          { name: selectActionName, label: selected ? 'Deselect' : 'Select' },
         ]}
         onAccessibilityAction={(event: any) => {
-          const name = event.nativeEvent.actionName;
-          if (name === 'archive') onAction('archive', thread);
-          else if (name === 'trash') onAction('trash', thread);
-          else if (name === 'snooze') onAction('snooze', thread);
-          else if (name === 'flag') onAction('toggleFlag', thread);
-          else if (name === 'pin') onAction('togglePin', thread);
-          else if (name === 'read') onAction('toggleRead', thread);
+          const name = event.nativeEvent.actionName as string;
+          if (name === selectActionName) {
+            if (selectionMode) onPress(thread);
+            else onLongPress?.(thread);
+            return;
+          }
+          const action = A11Y_ACTION[name];
+          if (action && !selectionMode) onAction(action, thread);
         }}
         style={[styles.card, selected && styles.cardSelected]}
       >
@@ -634,6 +728,7 @@ const useStyles = makeStyles((colors) => ({
   card: {
     flexDirection: 'row',
     alignItems: 'flex-start',
+    minHeight: 64,
     backgroundColor: colors.background,
     paddingVertical: 11,
     paddingRight: 14,

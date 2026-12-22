@@ -34,7 +34,12 @@ const UNAVAILABLE_BANNER_TEXT = 'Quanty AI is temporarily unavailable.';
 export interface ThreadSummaryCardProps {
   threadId: string;
   onAskQuanty?: () => void;
-  onAddToCalendar?: (event: { title: string; dateHint: string; startDate?: string }) => void;
+  /**
+   * Opens the host's confirm step and resolves `true` only once the event is saved. A resolved
+   * `false`, a rejection or a cancel leaves the row as `Add to Calendar`. Without a handler the
+   * button is not shown, because nothing could save the event.
+   */
+  onAddToCalendar?: (event: { title: string; dateHint: string; startDate?: string }) => Promise<boolean>;
 }
 
 export function ThreadSummaryCard({ threadId, onAskQuanty, onAddToCalendar }: ThreadSummaryCardProps) {
@@ -44,6 +49,8 @@ export function ThreadSummaryCard({ threadId, onAskQuanty, onAddToCalendar }: Th
   const [otpCopied, setOtpCopied] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const [addedIndexes, setAddedIndexes] = useState<number[]>([]);
+  const [pendingIndex, setPendingIndex] = useState<number | null>(null);
+  const alive = useRef(true);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -53,10 +60,13 @@ export function ThreadSummaryCard({ threadId, onAskQuanty, onAddToCalendar }: Th
     setOtpCopied(false);
     setCopyError(null);
     setAddedIndexes([]);
+    setPendingIndex(null);
   }, [threadId]);
 
   useEffect(() => {
+    alive.current = true;
     return () => {
+      alive.current = false;
       if (copyTimer.current) clearTimeout(copyTimer.current);
     };
   }, []);
@@ -68,6 +78,7 @@ export function ThreadSummaryCard({ threadId, onAskQuanty, onAddToCalendar }: Th
     setOtpCopied(false);
     setCopyError(null);
     setAddedIndexes([]);
+    setPendingIndex(null);
     try {
       const next = await summarizeThreadWithQuanty(threadId);
       setResult(next);
@@ -95,20 +106,25 @@ export function ThreadSummaryCard({ threadId, onAskQuanty, onAddToCalendar }: Th
   }, []);
 
   const addToCalendar = useCallback(
-    (event: QuantyDetectedEvent, index: number) => {
+    async (event: QuantyDetectedEvent, index: number) => {
+      if (!onAddToCalendar || pendingIndex !== null) return;
       const payload: { title: string; dateHint: string; startDate?: string } = {
         title: event.title,
         dateHint: event.dateHint,
       };
       if (event.startDate) payload.startDate = event.startDate;
-      if (onAddToCalendar) {
-        onAddToCalendar(payload);
-      } else if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('quantmail:add-to-calendar', { detail: payload }));
+      setPendingIndex(index);
+      let saved = false;
+      try {
+        saved = (await onAddToCalendar(payload)) === true;
+      } catch {
+        saved = false;
       }
-      setAddedIndexes((prev) => (prev.includes(index) ? prev : [...prev, index]));
+      if (!alive.current) return;
+      setPendingIndex(null);
+      if (saved) setAddedIndexes((prev) => (prev.includes(index) ? prev : [...prev, index]));
     },
-    [onAddToCalendar],
+    [onAddToCalendar, pendingIndex],
   );
 
   const failure = result && !result.ok ? result : null;
@@ -251,21 +267,38 @@ export function ThreadSummaryCard({ threadId, onAskQuanty, onAddToCalendar }: Th
               <ul className="qm-ai-plain-list">
                 {result.detectedEvents.map((event, index) => {
                   const added = addedIndexes.includes(index);
+                  const pending = pendingIndex === index;
                   return (
                     <li key={`event-${index}`} className="qm-ai-event-row">
                       <div className="qm-ai-event-meta">
                         <span className="qm-ai-event-title">{event.title}</span>
                         {event.dateHint ? <span className="qm-ai-muted-small">{event.dateHint}</span> : null}
                       </div>
-                      <button
-                        type="button"
-                        className="qm-ai-ghost"
-                        onClick={() => addToCalendar(event, index)}
-                        aria-label={added ? `${event.title} added to calendar` : `Add ${event.title} to calendar`}
-                      >
-                        {added ? <Check size={14} aria-hidden="true" /> : <CalendarPlus size={14} aria-hidden="true" />}
-                        <span>{added ? 'Added' : 'Add to Calendar'}</span>
-                      </button>
+                      {onAddToCalendar ? (
+                        <button
+                          type="button"
+                          className="qm-ai-ghost"
+                          onClick={() => void addToCalendar(event, index)}
+                          disabled={added || pendingIndex !== null}
+                          aria-busy={pending}
+                          aria-label={
+                            added
+                              ? `${event.title} added to calendar`
+                              : pending
+                                ? `Adding ${event.title} to calendar`
+                                : `Add ${event.title} to calendar`
+                          }
+                        >
+                          {pending ? (
+                            <Loader2 size={14} aria-hidden="true" className="qm-ai-spin" />
+                          ) : added ? (
+                            <Check size={14} aria-hidden="true" />
+                          ) : (
+                            <CalendarPlus size={14} aria-hidden="true" />
+                          )}
+                          <span>{added ? 'Added' : pending ? 'Adding\u2026' : 'Add to Calendar'}</span>
+                        </button>
+                      ) : null}
                     </li>
                   );
                 })}

@@ -150,3 +150,33 @@
   .qm-quanty-shortcuts button { flex: none; }
   .qm-quanty-drawer { height: 100dvh; }
 }
+
+/* Dock placement: the shell-owned rail provides the box; the wrapper adds no layout of its own. */
+.qm-quanty-dockwrap { display: contents; }
+.qm-quanty-dockwrap .qm-quanty-drawer {
+  animation: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Turn context: shows which email a question was about when the open thread changed mid-conversation. */
+.qm-chat-context-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  color: var(--muted);
+  font-size: 12px;
+}
+.qm-chat-context-note span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qm-quanty-stop { cursor: pointer; }
+.qm-quanty-stop-inline { margin-inline-start: 8px; min-height: 32px; }
+@media (max-width: 767px) {
+  .qm-quanty-stop-inline { min-height: 44px; }
+}
