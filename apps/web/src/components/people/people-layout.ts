@@ -1,0 +1,151 @@
+/**
+ * Pure layout and list rules for the People module. No React, no DOM, so vitest can test them.
+ * PeopleApp, ContactDetail and OverflowMenu call these; the stylesheet rules that go with them
+ * are checked by people-layout.test.ts.
+ */
+import type { Contact, ContactSort } from '@/lib/api-people';
+
+/** Same breakpoint as the phone block in people.css and shell.css. */
+export const PHONE_QUERY = '(max-width: 767px)';
+
+type NameFields = Pick<Contact, 'displayName' | 'givenName' | 'surname' | 'company'>;
+
+/** Section letter for a contact: first letter of the sort field, '#' for non-letters. */
+export function sectionKey(contact: NameFields, sort: ContactSort): string {
+  const source =
+    sort === 'last'
+      ? contact.surname || contact.displayName
+      : sort === 'company'
+        ? contact.company || ''
+        : contact.givenName || contact.displayName;
+  const letter = source.trim().charAt(0).toUpperCase();
+  if (!letter) return sort === 'company' ? 'No company' : '#';
+  return /\p{L}/u.test(letter) ? letter : '#';
+}
+
+export interface ContactGroup<T> {
+  key: string;
+  items: T[];
+}
+
+/**
+ * Groups contacts by section letter. A letter that comes back later in the list (server order can
+ * differ from the client letter, for example with accents or a missing surname) joins its first
+ * group instead of opening a second one. Duplicate groups would give duplicate React keys and
+ * duplicate `qp-sec-X` element ids, and the A to Z jump would land on the wrong one.
+ */
+export function groupContacts<T extends NameFields>(contacts: readonly T[], sort: ContactSort): ContactGroup<T>[] {
+  const groups: ContactGroup<T>[] = [];
+  const byKey = new Map<string, ContactGroup<T>>();
+  for (const contact of contacts) {
+    const key = sectionKey(contact, sort);
+    let group = byKey.get(key);
+    if (!group) {
+      group = { key, items: [] };
+      byKey.set(key, group);
+      groups.push(group);
+    }
+    group.items.push(contact);
+  }
+  return groups;
+}
+
+/** Letters shown in the A to Z index: single-character section keys only, in list order. */
+export function indexLetters(keys: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const key of keys) {
+    if (key.length === 1 && !seen.has(key)) {
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+/** Second line of a contact row. */
+export function contactSubtitle(
+  contact: Pick<Contact, 'jobTitle' | 'company'>,
+  email: string,
+  sort: ContactSort,
+): string {
+  if (sort === 'company') return email;
+  return [contact.jobTitle, contact.company].filter(Boolean).join(', ') || email;
+}
+
+/**
+ * tel: link for a phone number, or null when it cannot be dialed. Keeps one leading + and the
+ * digits. An extension ("ext 5", "x5", "#5") is cut off, because appending its digits would dial
+ * a different number.
+ */
+export function phoneHref(number: string): string | null {
+  const main = (number.split(/\s*(?:ext\.?|extension|x|#)\s*\d*\s*$/i)[0] ?? '').replace(/^\s*tel:/i, '');
+  // A phone number is digits, one leading +, and separators. Letters or markup mean it is not one.
+  if (!/^[\s\d+().\-/]*$/.test(main) || (main.match(/\+/g)?.length ?? 0) > 1) return null;
+  const digits = main.replace(/\D/g, '');
+  if (digits.length < 3) return null;
+  const plus = main.trim().startsWith('+') ? '+' : '';
+  return `tel:${plus}${digits}`;
+}
+
+/** First dialable phone of a contact, for the Call action. */
+export function firstDialable(
+  phones: readonly { number: string }[],
+): { number: string; href: string } | null {
+  for (const phone of phones) {
+    const href = phoneHref(phone.number);
+    if (href) return { number: phone.number, href };
+  }
+  return null;
+}
+
+export interface PeopleChromeInput {
+  searchFocused: boolean;
+  /** Editor or delete confirmation open. */
+  dialogOpen: boolean;
+  /** The "more actions" menu is open. */
+  menuOpen: boolean;
+  /** First page loading. */
+  loading: boolean;
+  hasError: boolean;
+  /** Loaded and nothing to scroll. */
+  empty: boolean;
+  pane: 'list' | 'detail';
+}
+
+/**
+ * True when the shell's top and bottom bars must stay visible. They may retract only while the
+ * user scrolls a loaded list. The detail card stays locked: its own back bar is sticky and the
+ * shell bars would otherwise hide with nothing to scroll them back.
+ */
+export function peopleChromeLocked(input: PeopleChromeInput): boolean {
+  return (
+    input.searchFocused ||
+    input.dialogOpen ||
+    input.menuOpen ||
+    input.loading ||
+    input.hasError ||
+    input.empty ||
+    input.pane === 'detail'
+  );
+}
+
+/**
+ * Roving focus for a menu. `current` is the focused item index, or -1 when focus is on the
+ * trigger. Returns the next index, or null when the key is not a menu navigation key.
+ */
+export function nextMenuIndex(current: number, key: string, count: number): number | null {
+  if (count <= 0) return null;
+  switch (key) {
+    case 'ArrowDown':
+      return current < 0 ? 0 : (current + 1) % count;
+    case 'ArrowUp':
+      return current < 0 ? count - 1 : (current - 1 + count) % count;
+    case 'Home':
+      return 0;
+    case 'End':
+      return count - 1;
+    default:
+      return null;
+  }
+}

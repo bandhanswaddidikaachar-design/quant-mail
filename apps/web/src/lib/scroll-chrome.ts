@@ -4,6 +4,11 @@ export const SCROLL_DELTA_SHOW_PX = 12;
 export const SCROLL_MIN_OVERFLOW_PX = 180;
 export const SCROLL_NOISE_PX = 4;
 export const SCROLL_TOGGLE_COOLDOWN_MS = 180;
+/**
+ * Space a hidden phone top bar (48px) and bottom bar (56px) hand back to the scroller. Hiding the
+ * chrome grows the scrollport by this much, so overflow measured while hidden is this much smaller.
+ */
+export const SCROLL_RECLAIM_PX = 104;
 // Coalesce sub-noise samples from the same pan (including 30 Hz devices), not isolated jitter.
 const CONTINUOUS_SAMPLE_MS = 40;
 
@@ -31,6 +36,23 @@ export interface ScrollChromeOptions {
   toggleCooldownMs?: number;
   /** Monotonic clock override (ms) for deterministic tests. */
   now?: number;
+  /** Scrollport growth while the chrome is hidden. Defaults to SCROLL_RECLAIM_PX. */
+  reclaimPx?: number;
+}
+
+/**
+ * True when hidden chrome has no scroller left that could bring it back: the last scroller is gone,
+ * collapsed, or no longer overflows enough (counting the space the hidden chrome gave back).
+ */
+export function isChromeStale(
+  scroller: { isConnected: boolean; clientHeight: number; scrollHeight: number } | null,
+  hidden: boolean,
+  reclaimPx = SCROLL_RECLAIM_PX,
+  minOverflow = SCROLL_MIN_OVERFLOW_PX,
+): boolean {
+  if (!hidden) return false;
+  if (!scroller || !scroller.isConnected || scroller.clientHeight <= 0) return true;
+  return scroller.scrollHeight - scroller.clientHeight + reclaimPx < minOverflow;
 }
 
 /** Only the foreground phone pane reports chrome changes. Split panes still accept touch input. */
@@ -74,6 +96,7 @@ export function stepScrollChrome(
   const hideDelta = options?.hideDelta ?? SCROLL_DELTA_HIDE_PX;
   const showDelta = options?.showDelta ?? SCROLL_DELTA_SHOW_PX;
   const minOverflow = options?.minOverflowToHide ?? SCROLL_MIN_OVERFLOW_PX;
+  const reclaim = options?.reclaimPx ?? SCROLL_RECLAIM_PX;
   const noise = options?.noiseThreshold ?? SCROLL_NOISE_PX;
   const cooldownMs = options?.toggleCooldownMs ?? SCROLL_TOGGLE_COOLDOWN_MS;
   const now = options?.now ?? Date.now();
@@ -83,7 +106,8 @@ export function stepScrollChrome(
   const lastY = Number.isFinite(rawScrollTop) ? Math.min(limit, Math.max(0, rawScrollTop)) : 0;
 
   // A lock, top bounce or newly short list must reveal even during elastic overscroll.
-  if (options?.lockedVisible || lastY <= topThreshold || limit < minOverflow) {
+  // Hidden chrome already gave its space back, so the same list measures `reclaim` shorter.
+  if (options?.lockedVisible || lastY <= topThreshold || limit + (hidden ? reclaim : 0) < minOverflow) {
     return resetScrollChromeState(state, lastY, now);
   }
   if (rawScrollTop > limit || state.lastY > limit) {

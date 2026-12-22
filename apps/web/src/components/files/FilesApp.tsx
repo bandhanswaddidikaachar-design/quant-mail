@@ -23,6 +23,16 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import {
+  FILES_SORT_OPTIONS,
+  canInlinePdf,
+  fileDetailDate,
+  fileRowLabel,
+  filesCountText,
+  parseSortOption,
+  shouldLoadMore,
+  sortOptionValue,
+} from '@/lib/files-view';
 import type { SuiteAppProps } from '@/lib/app-shell';
 import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 import {
@@ -181,9 +191,14 @@ export default function FilesApp(props: SuiteAppProps) {
       });
   }, [debounced, kind, direction, sort, order, reloadKey]);
 
+  const hasMoreRef = useRef(false);
+  const busyRef = useRef(false);
+  hasMoreRef.current = !loading && !error && files.length < total;
+
   async function loadMore() {
-    if (loadingMore || files.length >= total) return;
+    if (busyRef.current || loadingMore || files.length >= total) return;
     const id = requestRef.current;
+    busyRef.current = true;
     setLoadingMore(true);
     try {
       const page = await listFiles({ q: debounced, kind, direction, sort, order, limit: FILES_PAGE_SIZE, offset: files.length });
@@ -196,6 +211,7 @@ export default function FilesApp(props: SuiteAppProps) {
     } catch (cause) {
       notify(filesErrorMessage(cause), 'error');
     } finally {
+      busyRef.current = false;
       setLoadingMore(false);
     }
   }
@@ -238,6 +254,28 @@ export default function FilesApp(props: SuiteAppProps) {
       }
     },
     [onChromeHiddenChange, searchFocused],
+  );
+
+  // The list also loads the next page near the bottom, like the native Files tab (onEndReached).
+  const loadMoreRef = useRef<() => void>(() => undefined);
+  loadMoreRef.current = () => void loadMore();
+  const handleListScroll = useCallback(
+    (event: React.UIEvent<HTMLElement>) => {
+      handleFilesScroll(event);
+      const el = event.currentTarget;
+      if (
+        shouldLoadMore({
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          hasMore: hasMoreRef.current,
+          busy: busyRef.current,
+        })
+      ) {
+        loadMoreRef.current();
+      }
+    },
+    [handleFilesScroll],
   );
   useEffect(() => {
     if (!selected || !selectedId) {
@@ -316,6 +354,36 @@ export default function FilesApp(props: SuiteAppProps) {
     }
   }
 
+  // Phone list -> preview is a page swap. Show the chrome on the way in and out, put focus on the
+  // preview heading, and bring the list back at the row the user left.
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const listScrollRef = useRef(0);
+  const previewHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const lastRowRef = useRef<string | null>(null);
+  const openFile = useCallback((file: FileItem) => {
+    listScrollRef.current = listRef.current?.scrollTop ?? 0;
+    lastRowRef.current = file.id;
+    setSelected(file);
+  }, []);
+  const closePreview = useCallback(() => setSelected(null), []);
+  useEffect(() => {
+    scrollChromeRef.current = createScrollChromeState();
+    onChromeHiddenChange?.(false);
+    // Only the phone layout swaps pages; on desktop the list stays put and keeps focus.
+    const phone = typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches;
+    if (selectedId) {
+      if (phone) previewHeadingRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    const list = listRef.current;
+    if (!list) return;
+    if (phone) list.scrollTop = listScrollRef.current;
+    const id = lastRowRef.current;
+    if (id) list.querySelector<HTMLElement>(`[data-file-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
+  }, [onChromeHiddenChange, selectedId]);
+
+  const pdfInline = typeof navigator === 'undefined' ? true : canInlinePdf(navigator as { pdfViewerEnabled?: boolean });
+
   const reload = useCallback(() => setReloadKey((value) => value + 1), []);
   const filtering = debounced.trim() !== '' || kind !== undefined || direction !== undefined;
   const hasMore = files.length < total;
@@ -357,6 +425,25 @@ export default function FilesApp(props: SuiteAppProps) {
           ))}
         </div>
 
+        <label className="qf-sort-phone">
+          <span className="qf-sr-only">Sort files</span>
+          <select
+            aria-label="Sort files"
+            value={sortOptionValue(sort, order)}
+            onChange={(event) => {
+              const next = parseSortOption(event.target.value);
+              setSort(next.sort);
+              setOrder(next.order);
+            }}
+          >
+            {FILES_SORT_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
         <div className="qf-sort">
           <label>
             Sort
@@ -392,14 +479,14 @@ export default function FilesApp(props: SuiteAppProps) {
           </button>
         ))}
         {!loading && !error ? (
-          <span className="qf-count">
-            {total} file{total === 1 ? '' : 's'}
+          <span className="qf-count" role="status">
+            {filesCountText(total)}
           </span>
         ) : null}
       </div>
 
       <div className="qf-body">
-        <div className="qf-list" onScroll={handleFilesScroll}>
+        <div className="qf-list" ref={listRef} onScroll={handleListScroll}>
           {loading ? (
             <ul className="qf-skeleton" aria-busy="true" aria-label="Loading files">
               {Array.from({ length: 8 }, (_, index) => (
@@ -432,24 +519,33 @@ export default function FilesApp(props: SuiteAppProps) {
             </div>
           ) : (
             <>
-              <div className="qf-table" role="table" aria-label="Files">
-                <div className="qf-row qf-head" role="row">
-                  <span role="columnheader" className="qf-c-name">Name</span>
-                  <span role="columnheader" className="qf-c-from">From</span>
-                  <span role="columnheader" className="qf-c-subject">Subject</span>
-                  <span role="columnheader" className="qf-c-date">Date</span>
-                  <span role="columnheader" className="qf-c-size">Size</span>
+              <div className="qf-table">
+                {/* Visual column labels only; each row button carries its own full name. */}
+                <div className="qf-row qf-head" aria-hidden="true">
+                  <span className="qf-c-name">Name</span>
+                  <span className="qf-c-from">From</span>
+                  <span className="qf-c-subject">Subject</span>
+                  <span className="qf-c-date">Date</span>
+                  <span className="qf-c-size">Size</span>
                 </div>
+                <ul className="qf-rows" aria-label="Files">
                 {files.map((file) => (
+                  <li key={file.id}>
                   <button
                     type="button"
-                    role="row"
-                    key={file.id}
+                    data-file-id={file.id}
                     className={`qf-row qf-item${selected?.id === file.id ? ' qf-selected' : ''}`}
                     aria-current={selected?.id === file.id ? 'true' : undefined}
-                    onClick={() => setSelected(file)}
+                    aria-label={fileRowLabel({
+                      filename: file.filename,
+                      direction: file.direction,
+                      from: fromLabel(file),
+                      date: formatDate(file.date),
+                      size: formatFileSize(file.sizeBytes),
+                    })}
+                    onClick={() => openFile(file)}
                   >
-                    <span role="cell" className="qf-c-name">
+                    <span className="qf-c-name">
                       <span className={`qf-ico qf-k-${file.kind}`}>{kindIcon(file.kind)}</span>
                       <span className="qf-name-text">
                         <span className="qf-name" title={file.filename}>{file.filename}</span>
@@ -458,17 +554,19 @@ export default function FilesApp(props: SuiteAppProps) {
                         </span>
                       </span>
                     </span>
-                    <span role="cell" className="qf-c-from" title={file.from.address}>
-                      {file.direction === 'sent' ? <Send size={12} aria-label="Sent" /> : null}
+                    <span className="qf-c-from" title={file.from.address}>
+                      {file.direction === 'sent' ? <Send size={12} aria-hidden="true" /> : null}
                       {fromLabel(file)}
                     </span>
-                    <span role="cell" className="qf-c-subject" title={file.subject}>
+                    <span className="qf-c-subject" title={file.subject}>
                       {file.subject || '(no subject)'}
                     </span>
-                    <span role="cell" className="qf-c-date">{formatDate(file.date)}</span>
-                    <span role="cell" className="qf-c-size">{formatFileSize(file.sizeBytes)}</span>
+                    <span className="qf-c-date">{formatDate(file.date)}</span>
+                    <span className="qf-c-size">{formatFileSize(file.sizeBytes)}</span>
                   </button>
+                  </li>
                 ))}
+                </ul>
               </div>
               {hasMore ? (
                 <div className="qf-more">
@@ -484,17 +582,19 @@ export default function FilesApp(props: SuiteAppProps) {
         {selected ? (
           <aside className="qf-preview" aria-label="File preview" onScroll={handleFilesScroll}>
             <div className="qf-preview-nav">
-              <button type="button" className="qf-icon-btn qf-back" onClick={() => setSelected(null)} aria-label="Back to files">
+              <button type="button" className="qf-icon-btn qf-back" onClick={closePreview} aria-label="Back to files">
                 <ArrowLeft size={18} />
               </button>
-              <button type="button" className="qf-icon-btn qf-close" onClick={() => setSelected(null)} aria-label="Close preview">
+              <button type="button" className="qf-icon-btn qf-close" onClick={closePreview} aria-label="Close preview">
                 <X size={16} />
               </button>
             </div>
             <div className="qf-preview-head">
               <span className={`qf-ico qf-k-${selected.kind}`}>{kindIcon(selected.kind, 22)}</span>
               <div className="qf-preview-title">
-                <h2 title={selected.filename}>{selected.filename}</h2>
+                <h2 ref={previewHeadingRef} tabIndex={-1} title={selected.filename}>
+                  {selected.filename}
+                </h2>
                 <p>
                   {formatFileSize(selected.sizeBytes)} · {selected.direction === 'sent' ? 'Sent' : 'Received'}
                 </p>
@@ -513,7 +613,11 @@ export default function FilesApp(props: SuiteAppProps) {
               <button
                 type="button"
                 className="qf-btn"
-                onClick={() => onNavigate?.('mail', { query: selected.subject || selected.filename })}
+                onClick={() =>
+                  selected.threadId
+                    ? onNavigate?.('mail', { target: { kind: 'mail', threadId: selected.threadId } })
+                    : onNavigate?.('mail', { query: selected.subject || selected.filename })
+                }
               >
                 <Mail size={15} /> Open message
               </button>
@@ -540,6 +644,12 @@ export default function FilesApp(props: SuiteAppProps) {
               ) : activePreview?.url && previewKind(selected) === 'image' ? (
                 // eslint-disable-next-line @next/next/no-img-element
                 <img className="qf-preview-img" src={activePreview.url} alt={selected.filename} />
+              ) : activePreview?.url && previewKind(selected) === 'pdf' && !pdfInline ? (
+                <div className="qf-state">
+                  <span className={`qf-ico qf-k-pdf qf-ico-lg`}>{kindIcon('pdf', 36)}</span>
+                  <p className="qf-state-title">This browser can't show PDFs here</p>
+                  <p>Download the file to open it in your PDF viewer.</p>
+                </div>
               ) : activePreview?.url && previewKind(selected) === 'pdf' ? (
                 <iframe
                   className="qf-preview-pdf"
@@ -572,7 +682,7 @@ export default function FilesApp(props: SuiteAppProps) {
                 &lt;{selected.from.address}&gt;
               </dd>
               <dt>Date</dt>
-              <dd>{new Date(selected.date).toLocaleString()}</dd>
+              <dd>{fileDetailDate(selected.date)}</dd>
               <dt>Type</dt>
               <dd>{selected.contentType || 'Unknown'}</dd>
             </dl>

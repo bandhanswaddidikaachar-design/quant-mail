@@ -11,6 +11,7 @@ import '../styles/calendar.css';
 import '../styles/people.css';
 import '../styles/files.css';
 import '../styles/quanty.css';
+import '../styles/nav-drawer.css';
 
 export const metadata: Metadata = {
   metadataBase: new URL('https://quantmail.in'),
@@ -41,7 +42,7 @@ export const metadata: Metadata = {
 
 export const viewport: Viewport = {
   themeColor: [
-    { media: '(prefers-color-scheme: dark)', color: '#070812' },
+    { media: '(prefers-color-scheme: dark)', color: '#000000' },
     { media: '(prefers-color-scheme: light)', color: '#070812' },
   ],
   colorScheme: 'dark light',

@@ -1,0 +1,54 @@
+/*
+ * Wave 64: mobile folder drawer.
+ * Everything here sits inside a media query, so the desktop folder pane (>= 1024px) is unchanged.
+ * nav-drawer.test.ts reads this file as text and fails if a rule below is removed.
+ */
+
+@media (max-width: 1023px) {
+  /* A closed drawer is only translated off screen. Without this its links stay in the tab order and the
+     accessibility tree. Visibility flips after the slide-out finishes, and immediately on open. */
+  .qm-suite .app .nav {
+    visibility: hidden;
+    transition:
+      transform 240ms cubic-bezier(.2, .8, .2, 1),
+      box-shadow 240ms ease,
+      visibility 0s linear 240ms;
+  }
+  .qm-suite .app.nav-drawer-open .nav {
+    visibility: visible;
+    transition:
+      transform 240ms cubic-bezier(.2, .8, .2, 1),
+      box-shadow 240ms ease,
+      visibility 0s linear 0s;
+  }
+  /* The panel takes programmatic focus when nothing inside can; do not draw a ring around the whole sheet. */
+  .qm-suite .app .nav:focus {
+    outline: none;
+  }
+  /* Label tree toggle: 20px glyph, 44px touch area that reaches into the row's left padding. */
+  .qm-suite .app .nav-tree-toggle {
+    position: relative;
+  }
+  .qm-suite .app .nav-tree-toggle::after {
+    content: '';
+    position: absolute;
+    inset: -12px;
+  }
+}
+
+@media (max-width: 767px) {
+  /* One search per screen: the top-bar search icon. One refresh: pull to refresh. The Compose entry is hidden
+     in compose.css. The Command palette stays: on a phone the drawer is its only entry (the app launcher that
+     also lists it is hidden below 768px), and it is the only touch path to commands such as Create label. */
+  .qm-suite .app .nav-search,
+  .qm-suite .app .nav-tool-refresh {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qm-suite .app .nav,
+  .qm-suite .app.nav-drawer-open .nav {
+    transition: none;
+  }
+}

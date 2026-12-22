@@ -16,6 +16,7 @@ import {
   Trash2,
   User,
 } from 'lucide-react';
+import { useEffect, useRef } from 'react';
 import {
   CATEGORY_COLORS,
   primaryEmail,
@@ -24,6 +25,7 @@ import {
   type PeopleCategory,
 } from '@/lib/api-people';
 import ContactAvatar from './ContactAvatar';
+import { firstDialable, phoneHref } from './people-layout';
 
 export function categoryClass(color: string | undefined): string {
   return `cat-${(CATEGORY_COLORS as readonly string[]).includes(color ?? '') ? color : 'gray'}`;
@@ -65,6 +67,12 @@ interface ContactDetailProps {
   onToggleFavorite: (contact: Contact) => void;
   onEdit: (contact: Contact) => void;
   onDelete: (contact: Contact) => void;
+  /**
+   * Changes every time a contact is opened full-screen on a phone; focus then moves to the
+   * contact's name so screen readers start at the new view. 0 (desktop split view) never moves
+   * focus, so the list keeps it.
+   */
+  focusKey?: number;
 }
 
 export default function ContactDetail({
@@ -76,8 +84,15 @@ export default function ContactDetail({
   onToggleFavorite,
   onEdit,
   onDelete,
+  focusKey = 0,
 }: ContactDetailProps) {
   const email = primaryEmail(contact);
+  const call = firstDialable(contact.phones);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+
+  useEffect(() => {
+    if (focusKey > 0) headingRef.current?.focus({ preventScroll: true });
+  }, [focusKey]);
   const subtitle = [contact.jobTitle, contact.company].filter(Boolean).join(', ');
   const hasWork = Boolean(contact.company || contact.jobTitle || contact.department || contact.website);
   const hasPersonal = Boolean(contact.birthday || contact.nickname);
@@ -91,12 +106,17 @@ export default function ContactDetail({
         <button type="button" className="qp-icon-btn qp-back" onClick={onBack} aria-label="Back to contacts">
           <ArrowLeft size={18} />
         </button>
+        <span className="qp-card-nav-title" aria-hidden="true">
+          {contact.displayName}
+        </span>
       </div>
 
       <header className="qp-card-head">
         <ContactAvatar contact={contact} size="xl" />
         <div className="qp-card-title">
-          <h2>{contact.displayName}</h2>
+          <h2 ref={headingRef} tabIndex={-1}>
+            {contact.displayName}
+          </h2>
           {subtitle ? <p>{subtitle}</p> : null}
           {email ? <p className="qp-card-sub">{email}</p> : null}
         </div>
@@ -111,6 +131,11 @@ export default function ContactDetail({
         >
           <Mail size={15} /> Email
         </button>
+        {call ? (
+          <a className="qp-btn qp-call" href={call.href} aria-label={`Call ${call.number}`}>
+            <Phone size={15} aria-hidden="true" /> Call
+          </a>
+        ) : null}
         <button type="button" className="qp-btn" disabled={!email} onClick={() => email && onSearchMail(email)}>
           <Search size={15} /> Search mail
         </button>
@@ -146,17 +171,24 @@ export default function ContactDetail({
                 </div>
               </div>
             ))}
-            {contact.phones.map((entry, index) => (
-              <div className="qp-field" key={`p${index}`}>
-                <Phone size={16} className="qp-field-ico" />
-                <div>
-                  <a className="qp-link" href={`tel:${entry.number.replace(/[^+\d]/g, '')}`}>
-                    {entry.number}
-                  </a>
-                  <span className="qp-field-type">{typeLabel(entry.type)}</span>
+            {contact.phones.map((entry, index) => {
+              const href = phoneHref(entry.number);
+              return (
+                <div className="qp-field" key={`p${index}`}>
+                  <Phone size={16} className="qp-field-ico" />
+                  <div>
+                    {href ? (
+                      <a className="qp-link" href={href}>
+                        {entry.number}
+                      </a>
+                    ) : (
+                      <span>{entry.number}</span>
+                    )}
+                    <span className="qp-field-type">{typeLabel(entry.type)}</span>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
             {contact.addresses.map((entry, index) => {
               const lines = addressLines(entry);
               if (lines.length === 0) return null;

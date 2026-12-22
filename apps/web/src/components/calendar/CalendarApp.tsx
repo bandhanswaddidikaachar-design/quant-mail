@@ -66,6 +66,7 @@ import {
   type MobileView,
   type ViewKey,
 } from './cal-utils';
+import { calendarChromeLocked } from './cal-chrome';
 import { Menu, Modal, useMediaQuery, useOutsideClose, usePopoverPosition } from './cal-ui';
 import { CalendarList, MiniMonth } from './CalendarSidebar';
 import { TimeGrid } from './TimeGrid';
@@ -333,8 +334,10 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
   const [busy, setBusy] = useState(false);
 
   const effectiveView: ViewKey = isMobile ? mobileView : view;
-  const chromeLocked =
+  const overlayOpen =
     searchFocused || filterOpen || newMenuOpen || Boolean(peek || quick || editor || scopePrompt || shareFor || confirmDeleteCal);
+  // Only Agenda (a real list) may retract the phone chrome. Day, 3-day and Month keep it visible.
+  const chromeLocked = calendarChromeLocked({ isMobile, view: effectiveView, overlayOpen });
 
   useEffect(() => {
     if (chromeLocked) {

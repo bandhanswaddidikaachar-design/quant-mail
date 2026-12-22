@@ -61,6 +61,7 @@ import {
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { dateGroupHeaders } from '@/lib/date-groups';
 import { compactCount, nextRowIndex, rovingTabIndex, tabKeyTarget } from '@/lib/list-focus';
+import { searchChipClearLabel, searchChipText } from '@/lib/search-chip';
 import { snoozeUndoGroups } from '@/lib/snooze-undo';
 import { undoGroupsFor } from '@/lib/mail-undo';
 import {
@@ -1838,6 +1839,22 @@ export default function MailList({
                   </button>
                 ) : null}
               </div>
+              {/* Phones keep one search entry (the top-bar icon). The list input is hidden there,
+                  so an active query shows as this chip. */}
+              {searchChipText(query) ? (
+                <div className="search-chip" role="status">
+                  <Search size={13} aria-hidden />
+                  <span className="search-chip-text">Results for “{searchChipText(query)}”</span>
+                  <button
+                    type="button"
+                    className="search-chip-clear"
+                    aria-label={searchChipClearLabel(query)}
+                    onClick={() => onQueryChange('')}
+                  >
+                    <X size={13} aria-hidden />
+                  </button>
+                </div>
+              ) : null}
             </div>
 
             <div className="focus-filter-sticky" ref={filterWrapRef}>

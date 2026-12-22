@@ -1143,3 +1143,18 @@
     transform: none !important;
   }
 }
+
+/*
+ * Wave 64: one primary compose entry on mobile mail.
+ * At 767px and below the floating Compose button (.qm-fab) is the only generic compose control in mail.
+ * The drawer compose button and the empty-state "New mail" button are hidden there, because they open the
+ * same blank composer. Desktop keeps the ribbon button and the drawer button. Contextual actions that prefill
+ * the composer (Email attendees, Email contact, Share) are not touched. Keyboard "c" and the palette stay.
+ * Checked by lib/compose-entry.test.ts.
+ */
+@media (max-width: 767px) {
+  .qm-suite .nav-compose,
+  .qm-suite .btn.empty-compose {
+    display: none;
+  }
+}

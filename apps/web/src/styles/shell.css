@@ -1134,14 +1134,21 @@
     background: var(--topbar);
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
-    transition: transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
-    will-change: transform, opacity;
+    transition: margin-top 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
+    will-change: margin-top, opacity;
   }
+  /* A hidden bar hands its space back (negative margin), so the content moves up with it and no
+     blank strip is left behind. The margin moves the bar out exactly as fast as the content grows. */
   .qm-suite[data-chrome-hidden='true']:not([data-module='mail']) .qm-topbar,
   .qm-suite[data-chrome-hidden='true'][data-reader-open='true'] .qm-topbar {
-    transform: translateY(-100%);
+    margin-top: calc(-1 * var(--topbar-h));
     opacity: 0;
     pointer-events: none;
+  }
+  /* thread.css pins the reader's bar to a transform-only transition. */
+  .qm-suite[data-module][data-reader-open] .qm-topbar {
+    transition-property: margin-top, opacity;
+    will-change: margin-top, opacity;
   }
   .qm-topbar-search {
     display: none;
@@ -1180,8 +1187,13 @@
     padding-bottom: env(safe-area-inset-bottom, 0px);
     background: var(--card);
     border-top: 1px solid var(--border-soft);
-    transition: transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
-    will-change: transform, opacity;
+    transition: margin-bottom 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
+    will-change: margin-bottom, opacity;
+  }
+  /* mail.css pins the mail tab bar to a transform-only transition. */
+  .qm-suite[data-module] .qm-tabbar {
+    transition-property: margin-bottom, opacity;
+    will-change: margin-bottom, opacity;
   }
   .qm-tab {
     transition: transform 120ms cubic-bezier(.2, .8, .2, 1), color 120ms ease;
@@ -1190,7 +1202,7 @@
     transform: scale(0.92);
   }
   .qm-suite[data-chrome-hidden='true'] .qm-tabbar {
-    transform: translateY(100%);
+    margin-bottom: calc(-1 * (var(--tabbar-h) + env(safe-area-inset-bottom, 0px)));
     opacity: 0;
     pointer-events: none;
   }

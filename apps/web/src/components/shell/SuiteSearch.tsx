@@ -22,6 +22,7 @@ import {
   scopeLimit,
   splitHighlight,
 } from '@/lib/search-highlight';
+import { searchEscapeAction } from '@/lib/search-entry';
 import { ApiError } from '@/lib/api';
 
 interface SuiteSearchProps {
@@ -295,18 +296,20 @@ export default function SuiteSearch({
       event.preventDefault();
       forget(picked.recent);
     } else if (event.key === 'Escape') {
-      if (open) {
+      const action = searchEscapeAction(open, Boolean(onEscape));
+      if (action === 'close-list') {
         event.preventDefault();
         setOpen(false);
         setActive(-1);
         return;
       }
-      onChange('');
       event.currentTarget.blur();
-      if (onEscape) {
-        onEscape();
+      if (action === 'dismiss-sheet') {
+        // The mobile sheet is the only search entry: dismissing it must not drop the typed query.
+        onEscape?.();
         return;
       }
+      onChange('');
       onSubmit('');
     }
   };

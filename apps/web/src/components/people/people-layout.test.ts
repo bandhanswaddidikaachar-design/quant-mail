@@ -1,0 +1,239 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+import {
+  contactSubtitle, firstDialable, groupContacts, indexLetters, nextMenuIndex, peopleChromeLocked,
+  phoneHref, sectionKey, type PeopleChromeInput,
+} from './people-layout';
+
+const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
+const css = read('../../styles/people.css');
+const peopleApp = read('./PeopleApp.tsx');
+const detail = read('./ContactDetail.tsx');
+
+const person = (displayName: string, extra: Record<string, string> = {}) => ({ displayName, ...extra });
+
+describe('sectionKey and groupContacts', () => {
+  it('uses the first letter of the sort field and # for non-letters', () => {
+    expect(sectionKey(person('Ada Lovelace', { givenName: 'Ada' }), 'first')).toBe('A');
+    expect(sectionKey(person('Ada Lovelace', { surname: 'Lovelace' }), 'last')).toBe('L');
+    expect(sectionKey(person('x', { company: 'Zeta' }), 'company')).toBe('Z');
+    expect(sectionKey(person('1Password'), 'first')).toBe('#');
+    expect(sectionKey(person('  '), 'first')).toBe('#');
+    expect(sectionKey(person('x'), 'company')).toBe('No company');
+    expect(sectionKey(person('\u00c9mile'), 'first')).toBe('\u00c9');
+  });
+
+  it('merges a letter that comes back later into its first group', () => {
+    const list = [person('Ann'), person('Bob'), person('Alan'), person('Ben')];
+    const groups = groupContacts(list, 'first');
+    expect(groups.map((g) => g.key)).toEqual(['A', 'B']);
+    expect(groups[0]?.items.map((c) => c.displayName)).toEqual(['Ann', 'Alan']);
+    expect(groups[1]?.items.map((c) => c.displayName)).toEqual(['Bob', 'Ben']);
+    expect(new Set(groups.map((g) => g.key)).size).toBe(groups.length);
+  });
+
+  it('keeps every contact exactly once and handles an empty list', () => {
+    const list = Array.from({ length: 200 }, (_, i) => person(`${String.fromCharCode(65 + (i % 26))}${i}`));
+    const groups = groupContacts(list, 'first');
+    expect(groups.reduce((n, g) => n + g.items.length, 0)).toBe(200);
+    expect(groupContacts([], 'first')).toEqual([]);
+  });
+});
+
+describe('indexLetters', () => {
+  it('keeps single letters once, in order, and drops long section keys', () => {
+    expect(indexLetters(['A', 'B', '#', 'No company', 'A', 'C'])).toEqual(['A', 'B', '#', 'C']);
+    expect(indexLetters([])).toEqual([]);
+  });
+});
+
+describe('contactSubtitle', () => {
+  it('prefers job and company, falls back to the email, and shows the email when sorting by company', () => {
+    expect(contactSubtitle({ jobTitle: 'CTO', company: 'Acme' }, 'a@x.test', 'first')).toBe('CTO, Acme');
+    expect(contactSubtitle({ company: 'Acme' }, 'a@x.test', 'last')).toBe('Acme');
+    expect(contactSubtitle({}, 'a@x.test', 'first')).toBe('a@x.test');
+    expect(contactSubtitle({ jobTitle: 'CTO', company: 'Acme' }, 'a@x.test', 'company')).toBe('a@x.test');
+    expect(contactSubtitle({}, '', 'first')).toBe('');
+  });
+});
+
+describe('phoneHref and firstDialable', () => {
+  it.each([
+    ['+1 (415) 555-0100', 'tel:+14155550100'],
+    ['415-555-0100', 'tel:4155550100'],
+    ['+91 98765 43210', 'tel:+919876543210'],
+    ['020 7946 0958 ext 12', 'tel:02079460958'],
+    ['020 7946 0958 x12', 'tel:02079460958'],
+    ['+44 20 7946 0958 #5', 'tel:+442079460958'],
+  ])('dials %s as %s', (input, expected) => {
+    expect(phoneHref(input)).toBe(expected);
+  });
+
+  it.each(['', 'n/a', '12', '()', '+', 'ext 5'])('refuses %j', (input) => {
+    expect(phoneHref(input)).toBeNull();
+  });
+
+  it('never lets markup or a javascript scheme reach the href', () => {
+    // Only digits and one leading + survive; anything that is not a phone number is refused.
+    expect(phoneHref('javascript:alert(1)')).toBeNull();
+    expect(phoneHref('<script>alert(1)</script>')).toBeNull();
+    expect(phoneHref('555-0100"onclick="x')).toBeNull();
+    expect(phoneHref('+1 +2 555 0100')).toBeNull();
+    for (const input of ['+1 415 555 0100', '(415) 555.0100', 'tel:+1 (415) 555-0100']) {
+      expect(phoneHref(input)).toMatch(/^tel:\+?\d+$/);
+    }
+  });
+
+  it('picks the first dialable phone', () => {
+    expect(firstDialable([])).toBeNull();
+    expect(firstDialable([{ number: 'n/a' }, { number: '+1 415 555 0100' }])).toEqual({
+      number: '+1 415 555 0100',
+      href: 'tel:+14155550100',
+    });
+    expect(firstDialable([{ number: 'n/a' }])).toBeNull();
+  });
+});
+
+describe('peopleChromeLocked', () => {
+  const idle: PeopleChromeInput = {
+    searchFocused: false, dialogOpen: false, menuOpen: false, loading: false, hasError: false,
+    empty: false, pane: 'list',
+  };
+
+  it('lets the shell bars retract only while a loaded list scrolls', () => {
+    expect(peopleChromeLocked(idle)).toBe(false);
+  });
+
+  it.each([
+    ['search focused', { searchFocused: true }],
+    ['dialog open', { dialogOpen: true }],
+    ['menu open', { menuOpen: true }],
+    ['loading', { loading: true }],
+    ['error', { hasError: true }],
+    ['empty list', { empty: true }],
+    ['contact detail', { pane: 'detail' as const }],
+  ])('keeps the bars visible: %s', (_name, patch) => {
+    expect(peopleChromeLocked({ ...idle, ...patch })).toBe(true);
+  });
+});
+
+describe('nextMenuIndex', () => {
+  it('wraps with the arrow keys and supports Home and End', () => {
+    expect(nextMenuIndex(-1, 'ArrowDown', 2)).toBe(0);
+    expect(nextMenuIndex(0, 'ArrowDown', 2)).toBe(1);
+    expect(nextMenuIndex(1, 'ArrowDown', 2)).toBe(0);
+    expect(nextMenuIndex(-1, 'ArrowUp', 2)).toBe(1);
+    expect(nextMenuIndex(0, 'ArrowUp', 2)).toBe(1);
+    expect(nextMenuIndex(1, 'Home', 2)).toBe(0);
+    expect(nextMenuIndex(0, 'End', 2)).toBe(1);
+  });
+
+  it('ignores other keys and an empty menu', () => {
+    expect(nextMenuIndex(0, 'a', 2)).toBeNull();
+    expect(nextMenuIndex(0, 'Enter', 2)).toBeNull();
+    expect(nextMenuIndex(0, 'ArrowDown', 0)).toBeNull();
+  });
+});
+
+/** Rules inside the phone block of people.css (everything between the 767px query and its end). */
+function phoneBlock(): string {
+  const start = css.indexOf('@media (max-width: 767px)');
+  const end = css.indexOf('@media (min-width: 768px)');
+  expect(start).toBeGreaterThan(-1);
+  expect(end).toBeGreaterThan(start);
+  return css.slice(start, end);
+}
+
+function ruleFor(block: string, selector: string): string {
+  const line = block.split('\n').find((row) => row.trim().startsWith(`${selector} {`));
+  return line ?? '';
+}
+
+describe('people.css phone rules (stylesheet text)', () => {
+  it('shows one primary action: Import and Export fold into the menu on phones', () => {
+    const block = phoneBlock();
+    expect(block).toContain('.qp-desk-only { display: none; }');
+    expect(block).toContain('.qp-phone-only { display: block; }');
+    // Desktop default: the menu is hidden and the two buttons show.
+    const before = css.slice(0, css.indexOf('@media (max-width: 767px)'));
+    expect(before).toContain('.qp-phone-only { display: none; }');
+    expect(before).not.toMatch(/\.qp-desk-only\s*\{/);
+  });
+
+  it('no longer positions the A to Z index with a magic top offset', () => {
+    expect(css).not.toMatch(/top:\s*150px/);
+    expect(css).not.toMatch(/\.qp-index\s*\{\s*top:\s*196px/);
+    expect(phoneBlock()).toContain('.qp-index { display: none; }');
+    // The index is positioned against the list wrapper, which sizes to the list.
+    expect(css).toMatch(/\.qp-scroll-wrap\s*\{[^}]*position:\s*relative/);
+  });
+
+  it('keeps every touch control at 44px on phones', () => {
+    const block = phoneBlock();
+    expect(ruleFor(block, '.qp-btn, .qp-btn.qp-sm')).toContain('min-height: 44px');
+    expect(ruleFor(block, '.qp-icon-btn, .qp-back')).toContain('min-height: 44px');
+    expect(ruleFor(block, '.qp-chip')).toContain('min-height: 44px');
+    expect(ruleFor(block, '.qp-row')).toContain('min-height: 56px');
+    expect(css).toMatch(/\.qp-menu-item\s*\{[^}]*min-height:\s*44px/);
+    expect(css).toMatch(/\.qp-menu-trigger\s*\{[^}]*min-width:\s*44px;\s*min-height:\s*44px/);
+  });
+
+  it('keeps the end of the list and the card clear of the home indicator', () => {
+    const block = phoneBlock();
+    expect(ruleFor(block, '.qp-scroll')).toContain('padding-bottom: calc(16px + env(safe-area-inset-bottom');
+    expect(block).toMatch(/\.qp-detail-pane \{ padding-bottom: env\(safe-area-inset-bottom/);
+    expect(block).toMatch(/\.qp-state \{[^}]*padding-bottom: calc\(40px \+ env\(safe-area-inset-bottom/);
+  });
+
+  it('has no icon-only header button without a name on phones', () => {
+    // Import and Export keep their visible text on desktop; on phones they are replaced by one
+    // labelled menu, so no header button is left whose only text is hidden.
+    expect(peopleApp).not.toContain('qp-hide-sm');
+    expect(peopleApp).toContain('qp-btn qp-desk-only');
+    expect(peopleApp).toContain('label="More contact actions"');
+    expect(read('./OverflowMenu.tsx')).toContain('aria-label={label}');
+  });
+
+  it('uses theme tokens only, so the dark theme work reaches People', () => {
+    expect(css).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
+    expect(css).not.toMatch(/\brgba?\(/);
+  });
+
+  it('keeps the phone detail bar sticky with the contact name', () => {
+    const block = phoneBlock();
+    expect(block).toContain('position: sticky');
+    expect(block).toContain('.qp-card-nav-title {');
+    expect(css).toMatch(/\.qp-card-nav-title\s*\{\s*display:\s*none/);
+  });
+});
+
+describe('People components (source text)', () => {
+  it('has no dangerouslySetInnerHTML and no hard-coded colors', () => {
+    for (const source of [peopleApp, detail]) {
+      expect(source).not.toContain('dangerouslySetInnerHTML');
+      expect(source).not.toMatch(/#[0-9a-fA-F]{6}\b/);
+    }
+  });
+
+  it('wires the helpers: chrome lock, grouping, back focus and scroll restore', () => {
+    expect(peopleApp).toContain('peopleChromeLocked({');
+    expect(peopleApp).toContain('groupContacts(contacts, sort)');
+    expect(peopleApp).toContain('savedListScroll');
+    expect(peopleApp).toContain('onBack={closeDetail}');
+    expect(peopleApp).toContain('aria-current');
+    expect(peopleApp).not.toContain('const sectionKey');
+  });
+
+  it('labels the menu trigger and the detail back button, and moves focus to the heading', () => {
+    expect(peopleApp).toContain('label="More contact actions"');
+    expect(detail).toContain('aria-label="Back to contacts"');
+    expect(detail).toContain('headingRef');
+    expect(detail).toMatch(/<h2 ref=\{headingRef\} tabIndex=\{-1\}/);
+  });
+
+  it('builds the Call link only from a dialable number', () => {
+    expect(detail).toContain('firstDialable(contact.phones)');
+    expect(detail).toContain('phoneHref(entry.number)');
+    expect(detail).not.toContain("replace(/[^+\\d]/g, '')");
+  });
+});

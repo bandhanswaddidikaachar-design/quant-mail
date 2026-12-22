@@ -114,3 +114,22 @@
     transition: none;
   }
 }
+
+/* Phones: the top-bar search icon is the only search entry (the inline list field is hidden).
+   A dot marks it while a query filters the list. */
+.qm-topbar-mobile-search.has-query {
+  position: relative;
+  color: var(--brand);
+}
+
+.qm-topbar-mobile-search.has-query::after {
+  content: '';
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--brand);
+  box-shadow: 0 0 0 2px var(--topbar, var(--card));
+}

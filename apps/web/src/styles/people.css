@@ -253,6 +253,15 @@
   overscroll-behavior-y: contain;
   padding-right: 18px;
 }
+/* Wraps the list and its A to Z index so the index sizes to the list, not to the header above it. */
+.qp-scroll-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.qp-scroll-wrap > .qp-scroll { flex: 1; }
 
 /* A–Z rows ---------------------------------------------------------------- */
 .qp-letter {
@@ -304,8 +313,8 @@
 .qp-index {
   position: absolute;
   right: 2px;
-  top: 150px;
-  bottom: 12px;
+  top: 4px;
+  bottom: 4px;
   width: 16px;
   display: flex;
   flex-direction: column;
@@ -392,6 +401,44 @@
 /* Detail card --------------------------------------------------------------- */
 .qp-card { max-width: 720px; margin: 0 auto; padding: 16px 24px 32px; }
 .qp-card-nav { display: none; }
+.qp-card-nav-title { display: none; }
+.qp-card-title h2:focus { outline: none; }
+.qp-card-title h2:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; border-radius: 4px; }
+.qp-call { text-decoration: none; }
+
+/* Menu: desktop shows Import and Export as buttons, phones fold them into this menu. */
+.qp-menu { position: relative; }
+.qp-phone-only { display: none; }
+/* Icon-only trigger: 44x44 at every width, so it is a real touch target where it shows (phones). */
+.qp-menu-trigger { min-width: 44px; min-height: 44px; padding: 0; justify-content: center; }
+.qp-menu-list {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 20;
+  min-width: 200px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  box-shadow: var(--shadow-lg);
+}
+.qp-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.qp-menu-item:hover { background: var(--hover); }
+.qp-menu-item[aria-disabled='true'] { opacity: 0.5; cursor: default; }
 .qp-card-head { display: flex; align-items: center; gap: 20px; padding: 12px 0 16px; }
 .qp-card-title { min-width: 0; }
 .qp-card-title h2 { margin: 0; font-size: 22px; font-weight: 600; overflow-wrap: anywhere; }
@@ -523,15 +570,29 @@
 /* Responsive: list -> detail navigation below 768px ---------------------------- */
 @media (max-width: 767px) {
   .qp-hide-sm { display: none; }
+  .qp-desk-only { display: none; }
+  .qp-phone-only { display: block; }
   .qp-bar { padding: 8px 12px; gap: 8px; }
   .qp-bar-actions { gap: 6px; flex-wrap: nowrap; }
+  .qp-title { min-width: 0; }
   .qp-btn, .qp-btn.qp-sm { min-height: 44px; height: auto; min-width: 44px; justify-content: center; }
   .qp-icon-btn, .qp-back { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .qp-search { height: 44px; margin: 10px 12px 8px; }
   .qp-search input { font-size: 16px; min-height: 42px; }
   .qp-chip { min-height: 44px; height: 44px; padding: 0 14px; border-radius: 999px; font-size: 13px; }
   .qp-sortbar select { height: 44px; font-size: 16px; padding: 0 10px; }
-  .qp-index { top: 196px; }
+  .qp-sortbar { min-height: 44px; }
+  .qp-row { min-height: 56px; }
+  .qp-suggest-row { min-height: 52px; }
+  .qp-scroll { padding-right: 0; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
+  /* Last row and the contact card's last field must clear the home indicator once the tab bar
+     retracts and its space is reclaimed. */
+  .qp-detail-pane { padding-bottom: env(safe-area-inset-bottom, 0px); }
+  /* Empty and error states sit at the end of the scroller; keep their button off the tab bar. */
+  .qp-state { padding-bottom: calc(40px + env(safe-area-inset-bottom, 0px)); }
+  /* No A to Z strip on touch: 26 letters cannot all be 44px targets, and the native People tab has
+     none. The sticky letter headings, search and filters remain. */
+  .qp-index { display: none; }
   .qp-list-pane { width: 100%; border-right: 0; }
   .qp-detail-pane { display: none; -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
   .qm-people.qp-show-detail .qp-list-pane { display: none; }
@@ -551,6 +612,18 @@
     backdrop-filter: blur(12px) saturate(135%);
     border-bottom: 1px solid var(--border-soft);
   }
+  .qp-card-nav-title {
+    display: block;
+    min-width: 0;
+    margin-left: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+    font-size: 16px;
+    color: var(--text);
+  }
+  .qp-actions .qp-btn { flex: 1 1 calc(50% - 8px); }
   .qp-card-head { flex-direction: column; text-align: center; }
   .qp-actions { justify-content: center; }
   .qp-grid-2 { grid-template-columns: 1fr; }

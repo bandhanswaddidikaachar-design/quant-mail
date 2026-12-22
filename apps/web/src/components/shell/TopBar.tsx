@@ -5,6 +5,7 @@ import { Clapperboard, GitBranch, Mail, MessageSquare, Search, ShieldCheck, Spar
 import { QUANTRINITY_APPS, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
 import { MODULE_LABEL, ModuleIcon, QuantMailLogo, QuantyMark } from './icons';
 import SuiteSearch from './SuiteSearch';
+import { hasActiveSearch, mobileSearchEntry, mobileSearchLabel } from '@/lib/search-entry';
 
 const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Sparkles> = {
   quantmail: Mail,
@@ -259,17 +260,19 @@ export default function TopBar({
       />
 
       <div className="qm-topbar-end">
-        <button
-          type="button"
-          className="qm-topbar-btn qm-topbar-mobile-search"
-          onClick={() => setMobileSearchOpen(true)}
-          aria-label="Search workspace"
-          title="Search workspace"
-          aria-haspopup="dialog"
-          aria-expanded={mobileSearchOpen}
-        >
-          <Search size={18} aria-hidden />
-        </button>
+        {mobileSearchEntry(module) === 'sheet' ? (
+          <button
+            type="button"
+            className={`qm-topbar-btn qm-topbar-mobile-search${hasActiveSearch(searchValue) ? ' has-query' : ''}`}
+            onClick={() => setMobileSearchOpen(true)}
+            aria-label={mobileSearchLabel(searchValue)}
+            title={mobileSearchLabel(searchValue)}
+            aria-haspopup="dialog"
+            aria-expanded={mobileSearchOpen}
+          >
+            <Search size={18} aria-hidden />
+          </button>
+        ) : null}
         {onOpenQuanty ? (
           <button
             type="button"
@@ -357,7 +360,7 @@ export default function TopBar({
         )}
       </div>
     </header>
-    {mobileSearchOpen ? (
+    {mobileSearchOpen && mobileSearchEntry(module) === 'sheet' ? (
       <div
         className="qm-mobile-search-overlay"
         role="presentation"

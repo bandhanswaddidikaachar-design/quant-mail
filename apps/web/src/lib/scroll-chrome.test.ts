@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createScrollChromeState,
   mailPaneMode,
+  isChromeStale,
   resetScrollChromeState,
   SCROLL_DELTA_HIDE_PX,
   SCROLL_DELTA_SHOW_PX,
@@ -134,5 +135,55 @@ describe('stepScrollChrome', () => {
     state = { hidden: true, lastY: 240, accum: 0, lastToggleAt: 0 };
     state = stepScrollChrome(state, 20, { now: 1200 });
     expect(state.hidden).toBe(false);
+  });
+});
+
+describe('reclaimed chrome space', () => {
+  it('keeps hidden chrome hidden when hiding itself shrank the overflow below the minimum', () => {
+    // 200px of overflow with the chrome shown. Hiding gives back 104px, leaving 96px.
+    let state = createScrollChromeState();
+    state = stepScrollChrome(state, 60, { maxScrollTop: 200, now: 1000 });
+    state = stepScrollChrome(state, 100, { maxScrollTop: 200, now: 1060 });
+    expect(state.hidden).toBe(true);
+    const after = stepScrollChrome(state, 100, { maxScrollTop: 96, now: 1120 });
+    expect(after.hidden).toBe(true);
+  });
+
+  it('reveals when the list really became short', () => {
+    const hidden = { hidden: true, lastY: 90, accum: 0, lastToggleAt: 0 };
+    expect(stepScrollChrome(hidden, 60, { maxScrollTop: 40, now: 1000 }).hidden).toBe(false);
+  });
+
+  it('does not read the clamp caused by the grown scrollport as an upward scroll', () => {
+    let state = createScrollChromeState();
+    state = stepScrollChrome(state, 300, { maxScrollTop: 400, now: 1000 });
+    state = stepScrollChrome(state, 400, { maxScrollTop: 400, now: 1060 });
+    expect(state.hidden).toBe(true);
+    // Hiding grew the scrollport by 104px, so the browser clamps scrollTop from 400 to 296.
+    const clamped = stepScrollChrome(state, 296, { maxScrollTop: 296, now: 1100 });
+    expect(clamped.hidden).toBe(true);
+  });
+});
+
+describe('isChromeStale', () => {
+  const live = { isConnected: true, clientHeight: 700, scrollHeight: 1400 };
+  it('is never stale while the chrome is shown', () => {
+    expect(isChromeStale(null, false)).toBe(false);
+  });
+  it.each([
+    ['no scroller was ever seen', null],
+    ['the scroller left the page', { ...live, isConnected: false }],
+    ['the scroller collapsed', { ...live, clientHeight: 0 }],
+    ['the content no longer overflows', { ...live, scrollHeight: 720 }],
+  ])('is stale when %s', (_name, scroller) => {
+    expect(isChromeStale(scroller, true)).toBe(true);
+  });
+  it('is not stale for a scroller that still has room to scroll back', () => {
+    expect(isChromeStale(live, true)).toBe(false);
+  });
+  it('counts the reclaimed space at the boundary', () => {
+    // overflow 76 + 104 = 180: just enough to have been allowed to hide.
+    expect(isChromeStale({ ...live, scrollHeight: 776 }, true)).toBe(false);
+    expect(isChromeStale({ ...live, scrollHeight: 775 }, true)).toBe(true);
   });
 });

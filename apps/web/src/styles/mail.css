@@ -470,21 +470,45 @@
     padding: 10px 12px 4px;
   }
 
+  /* One search entry on phones: the top-bar icon opens the workspace search sheet.
+     An active query shows as a chip under the title instead of a second input. */
   .list-scroll-intro > .search {
-    height: 44px;
-    padding: 0 12px;
+    display: none;
   }
 
-  .list-scroll-intro > .search input {
-    height: 42px;
-    font-size: 16px;
-  }
-
-  .list-scroll-intro > .search .search-clear {
-    min-width: 44px;
+  .search-chip {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    gap: 6px;
+    max-width: 100%;
     min-height: 44px;
+    padding: 0 4px 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--muted);
+    font-size: 13px;
+  }
+
+  .search-chip-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+
+  .search-chip-clear {
+    display: grid;
+    flex: none;
+    place-items: center;
     width: 44px;
+    min-width: 44px;
     height: 44px;
+    min-height: 44px;
+    border-radius: 999px;
+    color: var(--muted);
   }
 
   .list-scroll-intro .list-title {
@@ -1990,4 +2014,12 @@
   font-weight: 500;
   letter-spacing: 0;
   text-transform: none;
+}
+
+/* Phone search chip: hidden at 768px and up, where the top-bar search input already shows the query
+   (shell.css hides the list input there). Scoped to min-width so it never overrides the phone rule. */
+@media (min-width: 768px) {
+  .search-chip {
+    display: none;
+  }
 }

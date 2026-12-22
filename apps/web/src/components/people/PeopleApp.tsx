@@ -15,7 +15,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { SuiteAppProps } from '@/lib/app-shell';
 import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 import {
@@ -39,6 +39,9 @@ import ContactAvatar, { clearPhotoCache } from './ContactAvatar';
 import ContactDetail, { categoryClass } from './ContactDetail';
 import ContactEditor from './ContactEditor';
 import Dialog from './Dialog';
+import OverflowMenu from './OverflowMenu';
+import { contactSubtitle, groupContacts, indexLetters, peopleChromeLocked } from './people-layout';
+import { usePhone } from './use-phone';
 
 const PAGE_SIZE = 50;
 const MAX_VCF_BYTES = 5 * 1024 * 1024;
@@ -52,18 +55,6 @@ const SORT_LABELS: Record<ContactSort, string> = {
 };
 
 type EditorState = { contact: Contact | null; seed?: { displayName?: string; email?: string } } | null;
-
-function sectionKey(contact: Contact, sort: ContactSort): string {
-  const source =
-    sort === 'last'
-      ? contact.surname || contact.displayName
-      : sort === 'company'
-        ? contact.company || ''
-        : contact.givenName || contact.displayName;
-  const letter = source.trim().charAt(0).toUpperCase();
-  if (!letter) return sort === 'company' ? 'No company' : '#';
-  return /\p{L}/u.test(letter) ? letter : '#';
-}
 
 export default function PeopleApp(props: SuiteAppProps) {
   const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken } = props;
@@ -88,6 +79,14 @@ export default function PeopleApp(props: SuiteAppProps) {
   const [deleting, setDeleting] = useState(false);
   const [busyImport, setBusyImport] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
+  /** Bumps each time a contact is opened, so the detail view moves focus to its heading again. */
+  const [detailOpens, setDetailOpens] = useState(0);
+  const phone = usePhone();
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  // The list pane is display:none while a contact is open on a phone, which resets its scroll.
+  const savedListScroll = useRef<number | null>(null);
+  const returnFocusToRow = useRef(false);
   const requestRef = useRef(0);
   const importRef = useRef<HTMLInputElement | null>(null);
   const notifyRef = useRef(onNotify);
@@ -108,6 +107,7 @@ export default function PeopleApp(props: SuiteAppProps) {
         if (!live) return;
         setSelected(contact);
         setMobileDetail(true);
+        setDetailOpens((value) => value + 1);
       })
       .catch((cause: unknown) => {
         if (live) notify(peopleErrorMessage(cause), 'error');
@@ -128,7 +128,15 @@ export default function PeopleApp(props: SuiteAppProps) {
   useEffect(() => clearPhotoCache, []);
 
   const filterKey = filter.kind === 'category' ? `c:${filter.name}` : filter.kind;
-  const chromeLocked = searchFocused || Boolean(editor || confirmDelete);
+  const chromeLocked = peopleChromeLocked({
+    searchFocused,
+    dialogOpen: Boolean(editor || confirmDelete),
+    menuOpen,
+    loading,
+    hasError: Boolean(error),
+    empty: !loading && !error && contacts.length === 0,
+    pane: mobileDetail ? 'detail' : 'list',
+  });
 
   useEffect(() => {
     if (chromeLocked) {
@@ -238,18 +246,23 @@ export default function PeopleApp(props: SuiteAppProps) {
     }
   }
 
-  const sections = useMemo(() => {
-    const groups: { key: string; items: Contact[] }[] = [];
-    for (const contact of contacts) {
-      const key = sectionKey(contact, sort);
-      const last = groups[groups.length - 1];
-      if (last && last.key === key) last.items.push(contact);
-      else groups.push({ key, items: [contact] });
-    }
-    return groups;
-  }, [contacts, sort]);
+  const sections = useMemo(() => groupContacts(contacts, sort), [contacts, sort]);
 
-  const letters = useMemo(() => sections.map((section) => section.key).filter((key) => key.length === 1), [sections]);
+  const letters = useMemo(() => indexLetters(sections.map((section) => section.key)), [sections]);
+
+  // Back from a contact: put the list back where it was and focus the row that was open.
+  useLayoutEffect(() => {
+    if (mobileDetail) return;
+    const el = listScrollRef.current;
+    if (el && savedListScroll.current !== null) {
+      el.scrollTop = savedListScroll.current;
+      savedListScroll.current = null;
+    }
+    if (returnFocusToRow.current) {
+      returnFocusToRow.current = false;
+      el?.querySelector<HTMLElement>('.qp-row[aria-current="true"]')?.focus({ preventScroll: true });
+    }
+  }, [mobileDetail]);
 
   function replaceContact(next: Contact) {
     setContacts((current) => current.map((entry) => (entry.id === next.id ? next : entry)));
@@ -257,8 +270,15 @@ export default function PeopleApp(props: SuiteAppProps) {
   }
 
   function selectContact(contact: Contact) {
+    if (!mobileDetail) savedListScroll.current = listScrollRef.current?.scrollTop ?? null;
     setSelected(contact);
     setMobileDetail(true);
+    setDetailOpens((value) => value + 1);
+  }
+
+  function closeDetail() {
+    returnFocusToRow.current = true;
+    setMobileDetail(false);
   }
 
   async function toggleFavorite(contact: Contact) {
@@ -365,6 +385,26 @@ export default function PeopleApp(props: SuiteAppProps) {
           >
             <UserPlus size={15} /> New contact
           </button>
+          <OverflowMenu
+            className="qp-phone-only"
+            label="More contact actions"
+            onOpenChange={setMenuOpen}
+            items={[
+              {
+                key: 'import',
+                label: busyImport ? 'Importing…' : 'Import contacts',
+                icon: <Upload size={16} aria-hidden="true" />,
+                disabled: busyImport,
+                onSelect: () => importRef.current?.click(),
+              },
+              {
+                key: 'export',
+                label: 'Export contacts',
+                icon: <Download size={16} aria-hidden="true" />,
+                onSelect: () => void onExport(),
+              },
+            ]}
+          />
           <input
             ref={importRef}
             type="file"
@@ -377,14 +417,14 @@ export default function PeopleApp(props: SuiteAppProps) {
           />
           <button
             type="button"
-            className="qp-btn"
+            className="qp-btn qp-desk-only"
             disabled={busyImport}
             onClick={() => importRef.current?.click()}
           >
-            <Upload size={15} /> <span className="qp-hide-sm">{busyImport ? 'Importing…' : 'Import'}</span>
+            <Upload size={15} /> {busyImport ? 'Importing…' : 'Import'}
           </button>
-          <button type="button" className="qp-btn" onClick={() => void onExport()}>
-            <Download size={15} /> <span className="qp-hide-sm">Export</span>
+          <button type="button" className="qp-btn qp-desk-only" onClick={() => void onExport()}>
+            <Download size={15} /> Export
           </button>
         </div>
       </header>
@@ -455,17 +495,18 @@ export default function PeopleApp(props: SuiteAppProps) {
               </select>
             </label>
             {!loading && !error ? (
-              <span className="qp-count">
+              <span className="qp-count" role="status">
                 {total} contact{total === 1 ? '' : 's'}
               </span>
             ) : null}
           </div>
 
-          <div className="qp-scroll" onScroll={handlePeopleScroll}>
+          <div className="qp-scroll-wrap">
+          <div className="qp-scroll" ref={listScrollRef} onScroll={handlePeopleScroll}>
             {showSuggestions ? (
               <section className="qp-suggest" aria-label="Frequently contacted">
                 <h3>Frequently contacted</h3>
-                {suggestions.map((suggestion) => (
+                {suggestions.slice(0, phone ? 3 : suggestions.length).map((suggestion) => (
                   <div className="qp-suggest-row" key={suggestion.email}>
                     <ContactAvatar
                       size="sm"
@@ -518,7 +559,11 @@ export default function PeopleApp(props: SuiteAppProps) {
                     : 'Add someone you write to often, or import a .vcf file.'}
                 </p>
                 {!filtering ? (
-                  <button type="button" className="qp-btn qp-primary" onClick={() => setEditor({ contact: null })}>
+                  <button
+                    type="button"
+                    className="qp-btn qp-primary qp-desk-only"
+                    onClick={() => setEditor({ contact: null })}
+                  >
                     <UserPlus size={15} /> New contact
                   </button>
                 ) : null}
@@ -533,7 +578,7 @@ export default function PeopleApp(props: SuiteAppProps) {
                     <ul className="qp-rows">
                       {section.items.map((contact) => {
                         const email = primaryEmail(contact);
-                        const sub = sort === 'company' ? email : [contact.jobTitle, contact.company].filter(Boolean).join(', ') || email;
+                        const sub = contactSubtitle(contact, email ?? '', sort);
                         return (
                           <li key={contact.id}>
                             <button
@@ -577,6 +622,7 @@ export default function PeopleApp(props: SuiteAppProps) {
               ))}
             </nav>
           ) : null}
+          </div>
         </aside>
 
         <div className="qp-detail-pane" onScroll={handlePeopleScroll}>
@@ -584,7 +630,8 @@ export default function PeopleApp(props: SuiteAppProps) {
             <ContactDetail
               contact={selected}
               categories={categories}
-              onBack={() => setMobileDetail(false)}
+              focusKey={phone ? detailOpens : 0}
+              onBack={closeDetail}
               onEmail={(address) => onCompose?.({ to: [address] })}
               onSearchMail={(address) => onNavigate?.('mail', { query: address })}
               onToggleFavorite={(contact) => void toggleFavorite(contact)}

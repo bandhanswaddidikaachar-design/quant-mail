@@ -119,9 +119,9 @@
   width: 32px;
   height: 32px;
   border-radius: 9px;
-  background: linear-gradient(135deg, var(--brand) 0%, var(--brand-pressed) 100%);
-  color: var(--brand-text);
-  box-shadow: 0 4px 14px color-mix(in srgb, var(--brand) 35%, transparent);
+  background: linear-gradient(135deg, #3B82F6 0%, #2563EB 100%);
+  color: #FFFFFF;
+  box-shadow: 0 4px 14px color-mix(in srgb, #3B82F6 35%, transparent);
 }
 
 .auth-wordmark {
@@ -467,7 +467,7 @@
 .auth-primary {
   border: 1px solid #2F6FEB;
   background: #2F6FEB;
-  color: var(--brand-text);
+  color: #FFFFFF;
 }
 
 .auth-primary:hover:not(:disabled) {
@@ -718,7 +718,7 @@
   padding: 5px 10px;
   border-radius: 999px;
   background: #2563EB;
-  color: var(--brand-text);
+  color: #FFFFFF;
   font-size: 12px;
   font-weight: 600;
 }

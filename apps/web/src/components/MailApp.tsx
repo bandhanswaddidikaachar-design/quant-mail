@@ -119,7 +119,9 @@ import {
   syncFailure,
   syncNotice,
 } from '@/lib/mail-refresh';
+import { isChromeStale } from '@/lib/scroll-chrome';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
+import { useDrawerModal } from '@/lib/use-drawer-modal';
 import { pickActionMessage, type MessageAction } from '@/lib/thread-reader';
 import ConfirmDialog from './ConfirmDialog';
 import ComposeModal, { type ComposePrefill, type ComposeUndo } from './ComposeModal';
@@ -359,6 +361,15 @@ export default function MailApp() {
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
+  // Below 1024px the folder pane is a modal sheet: it traps Tab, closes on Escape and returns focus to the opener.
+  const navRef = useRef<HTMLElement | null>(null);
+  const drawerModal = useDrawerModal();
+  const drawerDialog = navDrawerOpen && drawerModal;
+  useDialogFocus(navRef, () => setNavDrawerOpen(false), '.nav-item', drawerDialog);
+  useEffect(() => {
+    // Growing past the breakpoint turns the sheet back into the page's folder column.
+    if (!drawerModal) setNavDrawerOpen(false);
+  }, [drawerModal]);
   const [connectOpen, setConnectOpen] = useState(false);
 
   const [counts, setCounts] = useState<{ inboxUnread: number; flagged: number }>({ inboxUnread: 0, flagged: 0 });
@@ -376,6 +387,25 @@ export default function MailApp() {
   const dockable = useDockLayout();
   const docked = quantyOpen && dockable;
   const [chromeHidden, setChromeHidden] = useState(false);
+  // Safety net: hidden chrome must always have a scroller that can bring it back. Opening a detail
+  // pane that does not overflow, or any scroller that unmounts, would otherwise strand it hidden.
+  const lastScrollerRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    const remember = (event: Event) => {
+      const el = event.target;
+      // Only a pane-sized scroller can bring the chrome back; ignore dropdowns and nested boxes.
+      if (el instanceof HTMLElement && el.clientHeight >= 200) lastScrollerRef.current = el;
+    };
+    document.addEventListener('scroll', remember, true);
+    return () => document.removeEventListener('scroll', remember, true);
+  }, []);
+  useEffect(() => {
+    if (!chromeHidden) return;
+    const timer = window.setInterval(() => {
+      if (isChromeStale(lastScrollerRef.current, true)) setChromeHidden(false);
+    }, 400);
+    return () => window.clearInterval(timer);
+  }, [chromeHidden]);
 
   const openSettings = useCallback((initial?: SettingsPage) => {
     setSettingsInitialPage(initial);
@@ -1424,6 +1454,9 @@ export default function MailApp() {
   const toggleNavFromTopBar = useCallback(() => {
     if (view !== 'mail') {
       setView('mail');
+      // The folder drawer only exists in the mail pane, so open it on the way there on phones and
+      // tablets instead of dropping the tap. Desktop already shows the pane, so it just switches.
+      if (!window.matchMedia('(min-width: 1024px)').matches) setNavDrawerOpen(true);
       return;
     }
     if (window.matchMedia('(min-width: 1024px)').matches) {
@@ -2269,7 +2302,12 @@ export default function MailApp() {
         </button>
       ) : null}
 
-      <aside className="pane nav" aria-label="Folders">
+      <aside
+        ref={navRef}
+        className="pane nav"
+        aria-label="Folders"
+        {...(drawerDialog ? { role: 'dialog', 'aria-modal': true, tabIndex: -1 } : {})}
+      >
         <div className="nav-head">
           <div className="nav-head-row">
             <button
@@ -2323,7 +2361,7 @@ export default function MailApp() {
           <div className="nav-tools">
             <button
               type="button"
-              className="nav-tool"
+              className="nav-tool nav-tool-refresh"
               onClick={() => void refreshMailbox()}
               disabled={refreshing}
               aria-busy={refreshing}
@@ -2438,7 +2476,10 @@ export default function MailApp() {
               <button
                 type="button"
                 className="nav-section-add"
-                onClick={() => setDialog({ kind: 'label' })}
+                onClick={() => {
+                  setNavDrawerOpen(false);
+                  setDialog({ kind: 'label' });
+                }}
                 aria-label="Create label"
                 title="Create label"
               >
@@ -2468,7 +2509,10 @@ export default function MailApp() {
               <button
                 type="button"
                 className="nav-section-add"
-                onClick={() => setDialog({ kind: 'view' })}
+                onClick={() => {
+                  setNavDrawerOpen(false);
+                  setDialog({ kind: 'view' });
+                }}
                 aria-label="Create view"
                 title="Create view"
               >
@@ -2522,7 +2566,10 @@ export default function MailApp() {
             <button
               type="button"
               className="nav-item"
-              onClick={() => setSettingsOpen(true)}
+              onClick={() => {
+                setNavDrawerOpen(false);
+                setSettingsOpen(true);
+              }}
             >
               <Settings size={15} aria-hidden />
               <span>Settings</span>
