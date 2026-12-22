@@ -297,3 +297,24 @@ export async function saveDismissals(store: DismissalStore, value: InboxDismissa
     return false;
   }
 }
+
+// ----------------------------------------------------------------------------
+// Freshness caption ("Updated just now"), Apple Mail / Outlook header pattern
+// ----------------------------------------------------------------------------
+
+/** Short freshness text for the list header. Null until a load has succeeded. */
+export function updatedCaption(lastLoadedAt: number | null, now: number): string | null {
+  if (lastLoadedAt === null || !Number.isFinite(lastLoadedAt)) return null;
+  const minutes = Math.floor(Math.max(0, now - lastLoadedAt) / 60_000);
+  if (minutes < 1) return 'Updated just now';
+  if (minutes < 60) return `Updated ${minutes} min ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `Updated ${hours} h ago`;
+  return 'Updated over a day ago';
+}
+
+/** Spoken selection count, for the selection header's live region. */
+export function selectionAnnouncement(count: number, total: number): string {
+  const noun = count === 1 ? 'conversation' : 'conversations';
+  return count === total && total > 1 ? `All ${count} ${noun} selected` : `${count} ${noun} selected`;
+}

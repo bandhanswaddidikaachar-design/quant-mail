@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type { SuiteModule, SuiteTarget } from '@/lib/app-shell';
 import {
   SEARCH_GROUP_LIMIT,
@@ -9,9 +9,19 @@ import {
   clearSearchHistory,
   personEmail,
   readSearchHistory,
+  removeSearchHistory,
   suiteSearch,
+  type SearchScope,
   type SuiteSearchResult,
 } from '@/lib/api-search';
+import {
+  SEARCH_SCOPE_CHIPS,
+  formatResultTime,
+  resultSummary,
+  scopeLabel,
+  scopeLimit,
+  splitHighlight,
+} from '@/lib/search-highlight';
 import { ApiError } from '@/lib/api';
 
 interface SuiteSearchProps {
@@ -39,6 +49,8 @@ interface Item {
   group: GroupKey;
   title: string;
   detail?: string;
+  /** Short time shown at the end of the title line (mail only). */
+  when?: string;
   target?: SuiteTarget;
   recent?: string;
 }
@@ -64,18 +76,19 @@ function formatSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function toItems(result: SuiteSearchResult): Item[] {
+function toItems(result: SuiteSearchResult, limit: number): Item[] {
   const items: Item[] = [];
-  for (const thread of result.mail.slice(0, SEARCH_GROUP_LIMIT)) {
+  for (const thread of result.mail.slice(0, limit)) {
     items.push({
       id: `mail:${thread.threadId}`,
       group: 'mail',
       title: thread.subject || '(no subject)',
-      detail: thread.primarySender || thread.snippet,
+      detail: [thread.primarySender, thread.snippet].filter(Boolean).join(' \u2014 '),
+      when: formatResultTime(thread.lastMessageAt),
       target: { kind: 'mail', threadId: thread.threadId },
     });
   }
-  for (const event of result.events.slice(0, SEARCH_GROUP_LIMIT)) {
+  for (const event of result.events.slice(0, limit)) {
     items.push({
       id: `event:${event.id}`,
       group: 'events',
@@ -84,7 +97,7 @@ function toItems(result: SuiteSearchResult): Item[] {
       target: { kind: 'event', id: event.id, calendarId: event.calendarId, start: event.start, title: event.title },
     });
   }
-  for (const person of result.people.slice(0, SEARCH_GROUP_LIMIT)) {
+  for (const person of result.people.slice(0, limit)) {
     items.push({
       id: `person:${person.id}`,
       group: 'people',
@@ -93,7 +106,7 @@ function toItems(result: SuiteSearchResult): Item[] {
       target: { kind: 'person', id: person.id, name: person.displayName },
     });
   }
-  for (const file of result.files.slice(0, SEARCH_GROUP_LIMIT)) {
+  for (const file of result.files.slice(0, limit)) {
     items.push({
       id: `file:${file.id}`,
       group: 'files',
@@ -114,6 +127,24 @@ function SearchIcon() {
   );
 }
 
+/** Text with the query terms wrapped in <mark>. Everything is a React text node, never HTML. */
+function Marked({ text, query }: { text: string; query: string }) {
+  const parts = splitHighlight(text, query);
+  return (
+    <>
+      {parts.map((part, index) =>
+        part.match ? (
+          <mark key={index} className="qm-search-mark">
+            {part.text}
+          </mark>
+        ) : (
+          <Fragment key={index}>{part.text}</Fragment>
+        ),
+      )}
+    </>
+  );
+}
+
 export default function SuiteSearch({
   module,
   value,
@@ -128,6 +159,7 @@ export default function SuiteSearch({
 }: SuiteSearchProps) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
+  const [scope, setScope] = useState<SearchScope>('all');
   const [result, setResult] = useState<SuiteSearchResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -143,6 +175,7 @@ export default function SuiteSearch({
 
   const query = value.trim();
   const searching = query.length >= SEARCH_MIN_CHARS;
+  const limit = scopeLimit(scope, SEARCH_GROUP_LIMIT);
 
   // Debounced fetch (250 ms, minimum 2 characters).
   useEffect(() => {
@@ -159,7 +192,7 @@ export default function SuiteSearch({
     setActive(-1);
     setLoading(true);
     const timer = window.setTimeout(() => {
-      suiteSearch(query, { scope: 'all', limit: SEARCH_GROUP_LIMIT, includeDeleted })
+      suiteSearch(query, { scope, limit, includeDeleted })
         .then((data) => {
           if (id !== seq.current) return;
           setResult(data);
@@ -180,17 +213,17 @@ export default function SuiteSearch({
         });
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [includeDeleted, query, searching]);
+  }, [includeDeleted, limit, query, scope, searching]);
 
   const showRecent = saveHistory && !searching && query === '' && history.length > 0;
 
   const items = useMemo<Item[]>(() => {
-    if (searching) return result ? toItems(result) : [];
+    if (searching) return result ? toItems(result, limit) : [];
     if (showRecent) {
       return history.map((text) => ({ id: `recent:${text}`, group: 'recent' as const, title: text, recent: text }));
     }
     return [];
-  }, [history, result, searching, showRecent]);
+  }, [history, limit, result, searching, showRecent]);
 
   useEffect(() => {
     setActive(-1);
@@ -212,6 +245,10 @@ export default function SuiteSearch({
     },
     [saveHistory],
   );
+
+  const forget = useCallback((text: string) => {
+    setHistory(removeSearchHistory(text));
+  }, []);
 
   const choose = useCallback(
     (item: Item) => {
@@ -251,6 +288,12 @@ export default function SuiteSearch({
       if (!visible) return;
       event.preventDefault();
       setActive((index) => (index <= 0 ? items.length - 1 : index - 1));
+    } else if (event.key === 'Delete') {
+      // Remove the highlighted recent search, like the address-bar suggestions.
+      const picked = visible && active >= 0 ? items[active] : undefined;
+      if (picked?.recent === undefined) return;
+      event.preventDefault();
+      forget(picked.recent);
     } else if (event.key === 'Escape') {
       if (open) {
         event.preventDefault();
@@ -278,9 +321,21 @@ export default function SuiteSearch({
   const placeholder = 'Search mail, events, people and files';
   const panelOpen = open && (searching || showRecent);
   const activeId = active >= 0 && items[active] ? `${listId}-${active}` : undefined;
+  const done = searching && !loading && !error && result !== null;
 
   return (
-    <form className="qm-topbar-search" role="search" onSubmit={submit} ref={wrapRef} data-module={module}>
+    <form
+      className="qm-topbar-search"
+      role="search"
+      onSubmit={submit}
+      ref={wrapRef}
+      data-module={module}
+      onBlur={(event) => {
+        // Tabbing out of the search (input, scope chips, Clear) closes the dropdown.
+        const next = event.relatedTarget as Node | null;
+        if (next && wrapRef.current && !wrapRef.current.contains(next)) setOpen(false);
+      }}
+    >
       <span className="qm-topbar-search-icon">
         <SearchIcon />
       </span>
@@ -310,7 +365,35 @@ export default function SuiteSearch({
         onKeyDown={onKeyDown}
       />
       {panelOpen ? (
-        <div className="qm-search-panel" onMouseDown={(event) => event.preventDefault()}>
+        <div
+          className="qm-search-panel"
+          onMouseDown={(event) => {
+            // Keep focus in the input when clicking results, but let the scope chips take focus.
+            if (!(event.target as Element).closest('.qm-search-scope-chip')) event.preventDefault();
+          }}
+          onKeyDown={(event) => {
+            // Focus is on a scope chip or Clear: Escape closes the list and returns to the input.
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              setOpen(false);
+              inputRef.current?.focus();
+            }
+          }}
+        >
+          <div className="qm-search-scope" role="group" aria-label="Search in">
+            {SEARCH_SCOPE_CHIPS.map((chip) => (
+              <button
+                key={chip.scope}
+                type="button"
+                className={`qm-search-scope-chip${scope === chip.scope ? ' on' : ''}`}
+                aria-pressed={scope === chip.scope}
+                onClick={() => setScope(chip.scope)}
+              >
+                {chip.label}
+              </button>
+            ))}
+          </div>
           {showRecent ? (
             <div className="qm-search-head">
               <span>Recent searches</span>
@@ -344,8 +427,32 @@ export default function SuiteSearch({
                     onMouseEnter={() => setActive(index)}
                     onClick={() => choose(item)}
                   >
-                    <span className="qm-search-title">{item.title}</span>
-                    {item.detail ? <span className="qm-search-detail">{item.detail}</span> : null}
+                    <span className="qm-search-line">
+                      <span className="qm-search-title">
+                        {item.recent === undefined ? <Marked text={item.title} query={query} /> : item.title}
+                      </span>
+                      {item.when ? <span className="qm-search-when">{item.when}</span> : null}
+                      {item.recent !== undefined ? (
+                        <button
+                          type="button"
+                          className="qm-search-forget"
+                          tabIndex={-1}
+                          aria-hidden
+                          title="Remove from recent searches (Delete)"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            forget(item.recent as string);
+                          }}
+                        >
+                          ×
+                        </button>
+                      ) : null}
+                    </span>
+                    {item.detail ? (
+                      <span className="qm-search-detail">
+                        <Marked text={item.detail} query={query} />
+                      </span>
+                    ) : null}
                   </div>
                 ))}
               </div>
@@ -356,9 +463,22 @@ export default function SuiteSearch({
               Searching…
             </div>
           ) : null}
-          {searching && !loading && !error && result && items.length === 0 ? (
+          {done && items.length === 0 ? (
             <div className="qm-search-status" role="status">
-              No results for “{query}”.
+              No results{scope === 'all' ? '' : ` in ${scopeLabel(scope)}`} for “{query}”.
+              {scope !== 'all' ? (
+                <>
+                  {' '}
+                  <button type="button" className="qm-search-clear" onClick={() => setScope('all')}>
+                    Search everywhere
+                  </button>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+          {done && items.length > 0 ? (
+            <div className="sr-only" role="status">
+              {resultSummary(items.length, scope, query)}
             </div>
           ) : null}
           {searching && error ? (
@@ -371,6 +491,7 @@ export default function SuiteSearch({
               Press Enter to search all mail for “{query}”
             </div>
           ) : null}
+          {showRecent ? <div className="qm-search-foot">Delete removes the highlighted recent search</div> : null}
         </div>
       ) : null}
     </form>

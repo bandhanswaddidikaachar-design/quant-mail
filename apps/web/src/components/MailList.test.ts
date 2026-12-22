@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { nextRowIndex, rovingTabIndex, tabKeyTarget } from '../lib/list-focus';
+import { compactCount, nextRowIndex, rovingTabIndex, tabKeyTarget } from '../lib/list-focus';
 
 describe('list-focus helpers', () => {
   it('clamps row movement and handles the empty list', () => {
@@ -63,5 +63,40 @@ describe('MailList integration contracts', () => {
     expect(source).not.toContain('filter-sheet-desktop');
     expect(source.match(/className="filter-sheet"/g)).toHaveLength(1);
     expect(source).toContain('tabIndex={focus === tab.value ? 0 : -1}');
+  });
+});
+
+describe('compactCount (Wave 63, capped tab counts)', () => {
+  it('shows exact counts up to the cap and caps above it', () => {
+    expect(compactCount(0)).toBe('0');
+    expect(compactCount(67)).toBe('67');
+    expect(compactCount(99)).toBe('99');
+    expect(compactCount(100)).toBe('99+');
+    expect(compactCount(500, 500)).toBe('500');
+    expect(compactCount(501, 500)).toBe('500+');
+    expect(compactCount(12.9)).toBe('12');
+  });
+
+  it('renders nothing for missing or invalid counts', () => {
+    expect(compactCount(undefined)).toBeNull();
+    expect(compactCount(Number.NaN)).toBeNull();
+    expect(compactCount(-1)).toBeNull();
+    expect(compactCount(Number.POSITIVE_INFINITY)).toBeNull();
+  });
+
+  it('keeps the exact count in the accessible label', () => {
+    const source = readFileSync(new URL('./MailList.tsx', import.meta.url), 'utf8');
+    expect(source).toContain('aria-label={`$' + '{count} conversations`}');
+    expect(source).toContain('{compactCount(count)}');
+  });
+
+  it('names every removable filter chip and offers Undo after snooze', () => {
+    const source = readFileSync(new URL('./MailList.tsx', import.meta.url), 'utf8');
+    const strip = source.slice(source.indexOf('className="active-filter-strip"'), source.indexOf('className="filter-clear"'));
+    const chips = strip.match(/className="filter-chip on"/g) ?? [];
+    const named = strip.match(/aria-label=(?:"Remove [^"]+ filter"|\{`Remove [^`]+ filter`\})/g) ?? [];
+    expect(chips).toHaveLength(7);
+    expect(named).toHaveLength(7);
+    expect(source.match(/doneMessage: 'Snooze undone'/g)).toHaveLength(2);
   });
 });

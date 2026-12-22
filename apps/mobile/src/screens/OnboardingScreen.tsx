@@ -10,6 +10,7 @@
 
 import React, { useContext, useEffect, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
   ActivityIndicator,
   Alert,
   BackHandler,
@@ -22,10 +23,10 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { Check, ChevronLeft, CircleHelp, Eye, EyeOff } from 'lucide-react-native';
+import { Check, ChevronLeft, CircleHelp, Eye, EyeOff, X } from 'lucide-react-native';
 import { ApiError, apiClient, AuthSessionResponse } from '../lib/api-client';
-import { errorText } from '../lib/api-settings';
-import { forgotPassword, rateLimitText, resetPassword } from '../lib/api-security';
+import { forgotPassword, resetPassword } from '../lib/api-security';
+import { describeAuthError, minTouchTarget } from '../lib/auth-ui';
 import { isValidEmail } from '../lib/mail-utils';
 import { signInWithQuantId } from '../lib/quantid-auth';
 import { registerPushNotifications } from '../lib/push';
@@ -66,16 +67,8 @@ function normalizeHandle(value: string): string {
 
 function serverMessage(err: unknown): string {
   if (err instanceof FlowError) return err.message;
-  const rateLimited = rateLimitText(err);
-  if (rateLimited) return rateLimited;
-  if (err instanceof ApiError) {
-    if (err.code === 'INVALID_VERIFICATION_CODE') return 'That code is incorrect or has expired.';
-    if (err.code === 'INVALID_EMAIL') return 'Enter a valid email address.';
-    if (err.code === 'QUANT_ID_UNAVAILABLE') return 'QuantID sign-in is not available on this server. Sign in with password instead.';
-    if (err.code === 'INVALID_GRANT') return 'QuantID sign-in expired or could not be verified. Please try again.';
-    if (err.status >= 500) return 'QuantMail had a problem. Try again in a moment.';
-  }
-  return errorText(err, 'Something went wrong. Try again.');
+  // Offline, timeout, rate limit, code lockout and server faults get distinct wording (auth-ui.ts).
+  return describeAuthError(err).message;
 }
 
 export function OnboardingScreen(): React.ReactNode {
@@ -521,6 +514,7 @@ export function OnboardingScreen(): React.ReactNode {
               keyboardType="email-address"
               textContentType="username"
               autoComplete="username"
+              clearable
               onSubmitEditing={submitSigninId}
             />
             <ErrorLine message={error} />
@@ -634,6 +628,7 @@ export function OnboardingScreen(): React.ReactNode {
               keyboardType="email-address"
               textContentType="username"
               autoComplete="username"
+              clearable
               onSubmitEditing={() => void sendResetCode()}
             />
             <ErrorLine message={error} />
@@ -744,6 +739,7 @@ export function OnboardingScreen(): React.ReactNode {
               keyboardType="email-address"
               textContentType="emailAddress"
               autoComplete="email"
+              clearable
               onSubmitEditing={() => void sendCode()}
             />
             <ErrorLine message={error} />
@@ -880,10 +876,12 @@ interface FieldProps {
   suffix?: string;
   trailing?: React.ReactNode;
   code?: boolean;
+  /** Shows a clear button while the field has text (address fields only). */
+  clearable?: boolean;
   onSubmitEditing?: () => void;
 }
 
-function Field({ label, suffix, trailing, code, autoCapitalize = 'none', autoFocus = true, ...input }: FieldProps) {
+function Field({ label, suffix, trailing, code, clearable, autoCapitalize = 'none', autoFocus = true, ...input }: FieldProps) {
   const styles = useStyles();
   const { colors } = useTheme();
   const locked = useContext(PendingContext);
@@ -908,6 +906,16 @@ function Field({ label, suffix, trailing, code, autoCapitalize = 'none', autoFoc
           style={[styles.input, code && styles.codeInput]}
         />
         {suffix ? <Text style={styles.suffix}>{suffix}</Text> : null}
+        {clearable && input.value && !locked ? (
+          <TouchableOpacity
+            onPress={() => input.onChangeText('')}
+            accessibilityRole="button"
+            accessibilityLabel={`Clear ${label}`}
+            style={styles.trailing}
+          >
+            <X size={18} color={colors.muted} />
+          </TouchableOpacity>
+        ) : null}
         {trailing}
       </View>
     </View>
@@ -916,6 +924,11 @@ function Field({ label, suffix, trailing, code, autoCapitalize = 'none', autoFoc
 
 function ErrorLine({ message }: { message: string | null }) {
   const styles = useStyles();
+  // accessibilityLiveRegion is Android-only; VoiceOver needs an explicit announcement.
+  useEffect(() => {
+    // shims.d.ts types only part of AccessibilityInfo, so the call goes through a guarded cast.
+    if (message && Platform.OS === 'ios') (AccessibilityInfo as any).announceForAccessibility?.(message);
+  }, [message]);
   if (!message) return null;
   return (
     <Text style={styles.error} accessibilityRole="alert" accessibilityLiveRegion="polite">
@@ -1012,6 +1025,7 @@ function Secondary({
 }
 
 const IOS = Platform.OS === 'ios';
+const TOUCH = minTouchTarget(Platform.OS);
 const buttonRadius = Platform.select({ ios: radii.md, android: radii.full, default: radii.md });
 
 const useStyles = makeStyles((c) => ({
@@ -1022,7 +1036,7 @@ const useStyles = makeStyles((c) => ({
     alignItems: 'center',
     paddingHorizontal: spacing.sm,
   },
-  iconBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  iconBtn: { width: TOUCH, height: TOUCH, alignItems: 'center', justifyContent: 'center' },
   hidden: { opacity: 0 },
   body: {
     flexGrow: 1,
@@ -1045,7 +1059,7 @@ const useStyles = makeStyles((c) => ({
     marginBottom: spacing.md,
   },
   chipText: { color: c.text, fontSize: typography.fontSizes.sm },
-  chipRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: 44 },
+  chipRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, minHeight: TOUCH },
   chipFlex: { flexShrink: 1 },
   chipChange: { color: c.accent, fontSize: typography.fontSizes.sm, fontWeight: typography.fontWeights.medium },
   help: {
@@ -1102,8 +1116,8 @@ const useStyles = makeStyles((c) => ({
   codeInput: { letterSpacing: 8, fontSize: typography.fontSizes.lg },
   suffix: { color: c.textSecondary, fontSize: typography.fontSizes.md, marginLeft: spacing.xs },
   trailing: {
-    minWidth: 44,
-    minHeight: 44,
+    minWidth: TOUCH,
+    minHeight: TOUCH,
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: -spacing.xs,
@@ -1113,11 +1127,11 @@ const useStyles = makeStyles((c) => ({
     flexDirection: 'row',
     flexWrap: 'wrap',
     alignItems: 'center',
-    minHeight: 44,
+    minHeight: TOUCH,
     marginBottom: spacing.xs,
   },
   forgotRow: { flexDirection: 'row', justifyContent: 'flex-end', marginTop: -spacing.sm, marginBottom: 0 },
-  linkBtn: { minHeight: 44, justifyContent: 'center', paddingHorizontal: spacing.xs },
+  linkBtn: { minHeight: TOUCH, justifyContent: 'center', paddingHorizontal: spacing.xs },
   link: { color: c.accent, fontSize: typography.fontSizes.base, fontWeight: typography.fontWeights.medium },
   muted: { color: c.muted, fontSize: typography.fontSizes.base },
   small: { color: c.muted, fontSize: typography.fontSizes.sm, marginTop: -spacing.sm, marginBottom: spacing.base },

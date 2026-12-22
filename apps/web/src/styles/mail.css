@@ -1982,3 +1982,12 @@
     transform: none !important;
   }
 }
+/* Date group headings: quiet muted label with whitespace above, no band or rule.
+   Pattern: Superhuman Mail inbox groups (mobbin 15245f27). Stays sticky for orientation. */
+.list-scroll .list-group-head {
+  padding: 18px 14px 6px;
+  border-bottom: 0;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}

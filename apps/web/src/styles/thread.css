@@ -211,3 +211,75 @@
     display: none !important;
   }
 }
+
+/* Wave 63 reader: quoted-history fold and header reply (Gmail iOS 1d4356fc, Apple Mail iOS 523cc9d8). */
+.msg-head {
+  display: flex;
+  align-items: center;
+}
+
+.msg-head .msg-toggle {
+  flex: 1;
+  min-width: 0;
+}
+
+.msg-head-reply {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  margin-right: 8px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.msg-head-reply:hover {
+  background: var(--card-hover);
+  color: var(--accent);
+}
+
+.msg-head-reply:focus-visible,
+.msg-quoted-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.msg-quoted-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  margin: 0 16px 12px;
+  padding: 0 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--card-raised);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.msg-quoted-toggle:hover {
+  color: var(--text);
+}
+
+@media (max-width: 720px) {
+  .msg-head-reply {
+    width: 44px;
+    height: 44px;
+  }
+  .msg-quoted-toggle {
+    min-height: 44px;
+  }
+}
+
+@media print {
+  .msg-head-reply,
+  .msg-quoted-toggle {
+    display: none !important;
+  }
+}

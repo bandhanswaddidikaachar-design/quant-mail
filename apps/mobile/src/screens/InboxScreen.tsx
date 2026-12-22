@@ -81,7 +81,9 @@ import {
   labelChangeRemoves,
   mapBatch,
   createMutationLock,
+  selectionAnnouncement,
   undoConflicts,
+  updatedCaption,
 } from '../lib/inbox-triage';
 import type { InboxDismissals, MoveTarget } from '../lib/inbox-triage';
 import { storage } from '../lib/storage';
@@ -282,6 +284,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const [inboxUnread, setInboxUnread] = useState(0);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [batchActing, setBatchActing] = useState(false);
+  const [lastLoadedAt, setLastLoadedAt] = useState<number | null>(null);
+  const [clock, setClock] = useState(() => Date.now());
   const [snoozeTargets, setSnoozeTargets] = useState<Thread[]>([]);
   const [snoozing, setSnoozing] = useState(false);
   const [swipePrefs, setSwipePrefs] = useState<SwipePrefs>(DEFAULT_SWIPE_PREFS);
@@ -355,6 +359,12 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   }, [threads, selectedIds]);
 
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
+
+  // Keeps the "Updated N min ago" caption honest without re-rendering rows (rows are memoized).
+  useEffect(() => {
+    const timer = setInterval(() => setClock(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
 
   /** Dismissals are per device: the tip is global; status keys include the mailbox and status. */
   const commitDismissals = (change: (current: InboxDismissals) => InboxDismissals): void => {
@@ -499,6 +509,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     setError(null);
     setOfflineMode(false);
     setSelectedIds(new Set());
+    setLastLoadedAt(null);
     setLabelOpen(false);
     setMoveOpen(false);
     dismissUndoBar();
@@ -584,6 +595,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
       }
       setOfflineMode(false);
       setError(null);
+      setLastLoadedAt(Date.now());
       return true;
     } catch (cause) {
       if (requestSeq.current !== seq) return false;
@@ -925,6 +937,30 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     }
   };
 
+  /**
+   * Swipe archive/trash. Same lock as batch and Undo, so a swipe can never race an old Undo on the
+   * same thread. The Undo bar opens after the server confirms the move (Gmail "1 archived · Undo").
+   */
+  const moveOne = async (thread: Thread, target: MoveTarget): Promise<void> => {
+    if (!busy.acquire()) return;
+    const ids = [thread.threadId];
+    const snapshot = threadsRef.current;
+    if (undoConflicts(undoBarRef.current, ids)) dismissUndoBar();
+    requestSeq.current++;
+    setLoading(false);
+    setBatchActing(true);
+    try {
+      const failed = await updateThreads(ids, { folder: target });
+      if (!mounted.current || signedOut.current || scopeRef.current !== scope) return;
+      if (!failed) showUndoBar(moveNotice(1, target), ids, snapshot);
+      haptic(failed ? 'warning' : 'success');
+      void loadInboxUnread();
+    } finally {
+      busy.release();
+      if (mounted.current) setBatchActing(false);
+    }
+  };
+
   const handleAction = (action: ThreadAction, thread: Thread): void => {
     if (busy.held || isSelectionMode) return;
     const ids = [thread.threadId];
@@ -942,20 +978,10 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
         void updateThreads(ids, { pinned: !thread.pinned });
         return;
       case 'archive':
-        if (thread.folder === 'ARCHIVE') return;
-        showUndoBar('Conversation archived', ids);
-        void updateThreads(ids, { folder: 'ARCHIVE' }).then((failed) => {
-          if (failed > 0) dismissUndoBar();
-          return loadInboxUnread();
-        });
+        if (thread.folder !== 'ARCHIVE') void moveOne(thread, 'ARCHIVE');
         return;
       case 'trash':
-        if (thread.folder === 'TRASH') return;
-        showUndoBar('Conversation moved to Trash', ids);
-        void updateThreads(ids, { folder: 'TRASH' }).then((failed) => {
-          if (failed > 0) dismissUndoBar();
-          return loadInboxUnread();
-        });
+        if (thread.folder !== 'TRASH') void moveOne(thread, 'TRASH');
         return;
       default:
         return;
@@ -1343,7 +1369,13 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             >
               <X size={22} color={colors.text} />
             </TouchableOpacity>
-            <Text style={styles.selectionCount}>{selectedIds.size} selected</Text>
+            <Text
+              style={styles.selectionCount}
+              accessibilityLiveRegion="polite"
+              accessibilityLabel={selectionAnnouncement(selectedIds.size, threads.length)}
+            >
+              {selectedIds.size} selected
+            </Text>
             <View style={styles.flexFill} />
             <TouchableOpacity
               onPress={handleSelectAll}
@@ -1494,7 +1526,9 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
               <ChevronDown size={16} color={colors.headerTextSecondary} />
             </View>
             <Text style={styles.accountCaption} numberOfLines={1}>
-              {activeAccount?.email ?? 'QuantMail'}
+              {[activeAccount?.email ?? 'QuantMail', offlineMode ? 'Offline' : updatedCaption(lastLoadedAt, Math.max(clock, lastLoadedAt ?? 0))]
+                .filter(Boolean)
+                .join(' \u00b7 ')}
             </Text>
           </TouchableOpacity>
 
@@ -1515,6 +1549,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             disabled={syncing || refreshing}
             accessibilityRole="button"
             accessibilityLabel="Sync mailbox"
+            accessibilityHint={updatedCaption(lastLoadedAt, Math.max(clock, lastLoadedAt ?? 0)) ?? undefined}
           >
             {syncing ? (
               <ActivityIndicator size="small" color={colors.headerText} />

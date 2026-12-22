@@ -25,3 +25,13 @@ export function tabKeyTarget(key: string, index: number, count: number): number 
   if (key === 'End') return count - 1;
   return null;
 }
+
+/**
+ * Compact tab count: exact up to `cap`, then "<cap>+", the capped-count pattern on
+ * Superhuman Mail's focus tabs (mobbin 15245f27). Non-finite or negative input renders nothing.
+ */
+export function compactCount(count: number | undefined, cap = 99): string | null {
+  if (typeof count !== 'number' || !Number.isFinite(count) || count < 0) return null;
+  const whole = Math.floor(count);
+  return whole > cap ? `${cap}+` : String(whole);
+}

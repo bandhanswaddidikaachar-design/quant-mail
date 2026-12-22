@@ -8,6 +8,8 @@ import {
   collapseOlder,
   expandAll,
   formatAddress,
+  hasQuotedHtml,
+  HIDE_QUOTED_CSS,
   messageActionRoutes,
   messageSnippet,
   parseDetectedStart,
@@ -16,8 +18,75 @@ import {
   reconcileExpansion,
   recipientLine,
   settleAdd,
+  splitQuotedText,
   toggleMessage,
 } from '@/lib/thread-reader';
+
+describe('quoted history folding', () => {
+  it('folds an On ... wrote: block and keeps the new text', () => {
+    const body = 'Thanks, Friday works.\n\nOn Tue, 23 Dec 2026 at 15:00, Ann <ann@x.test> wrote:\n> Can we meet?\n> Ann';
+    expect(splitQuotedText(body)).toEqual({
+      fresh: 'Thanks, Friday works.',
+      quoted: 'On Tue, 23 Dec 2026 at 15:00, Ann <ann@x.test> wrote:\n> Can we meet?\n> Ann',
+    });
+  });
+
+  it('folds an Outlook header block and an Original Message separator', () => {
+    const outlook = 'Done.\r\n\r\nFrom: Ann <ann@x.test>\r\nSent: Tuesday\r\nTo: Bob\r\nSubject: Hi';
+    expect(splitQuotedText(outlook).fresh).toBe('Done.');
+    const original = 'Ok\n-----Original Message-----\nFrom: Ann';
+    expect(splitQuotedText(original)).toEqual({ fresh: 'Ok', quoted: '-----Original Message-----\nFrom: Ann' });
+  });
+
+  it('folds trailing > lines only when they run to the end', () => {
+    expect(splitQuotedText('Yes.\n> earlier\n>\n> more').fresh).toBe('Yes.');
+    const inline = 'See below\n> point one\nMy answer to point one';
+    expect(splitQuotedText(inline)).toEqual({ fresh: inline, quoted: '' });
+  });
+
+  it('never hides a forwarded message, a body that is only a quote, or a From: line without headers', () => {
+    const fwd = 'FYI\n\n---------- Forwarded message ----------\nFrom: Ann\nDate: Tue';
+    expect(splitQuotedText(fwd).quoted).toBe('');
+    expect(splitQuotedText('On Tue, Ann wrote:\n> hi').quoted).toBe('');
+    expect(splitQuotedText('Quote: from: the boss said hi').quoted).toBe('');
+    expect(splitQuotedText('From: my phone\nok').quoted).toBe('');
+    const apple = 'See below\n\nBegin forwarded message:\n\nFrom: Sam\nDate: Tue\nhello';
+    expect(splitQuotedText(apple)).toEqual({ fresh: apple, quoted: '' });
+    expect(splitQuotedText('Begin forwarded message\n\nFrom: Sam\nSent: Tue\nhi').quoted).toBe('');
+    expect(splitQuotedText('I forwarded it yesterday.\n\nOn Tue, Ann wrote:\n> hi').fresh).toBe('I forwarded it yesterday.');
+  });
+
+  it('detects quoted html markers from the major clients and nothing else', () => {
+    expect(hasQuotedHtml('<div dir="ltr">Thanks</div><div class="gmail_quote"><blockquote>x</blockquote></div>')).toBe(true);
+    expect(hasQuotedHtml('<p>Ok</p><blockquote type="cite">x</blockquote>')).toBe(true);
+    expect(hasQuotedHtml('<p>Hi</p><div id="divRplyFwdMsg">x</div>')).toBe(true);
+    expect(hasQuotedHtml('<p>Hi</p><div class="moz-cite-prefix">On ...</div>')).toBe(true);
+    expect(hasQuotedHtml('<p>a</p><blockquote>a pull quote in a newsletter</blockquote>')).toBe(false);
+    expect(hasQuotedHtml('<p class="gmail_quotes_are_great">x</p>')).toBe(false);
+  });
+
+  it('does not fold a Gmail or Apple forward, because the forwarded text is the content', () => {
+    const gmailForward =
+      '<div dir="ltr">FYI</div><br><div class="gmail_quote"><div class="gmail_attr">---------- Forwarded message ---------<br>From: Ann</div>Body</div>';
+    expect(hasQuotedHtml(gmailForward)).toBe(false);
+    expect(hasQuotedHtml('<p>see below</p><blockquote type="cite">Begin forwarded message:<br>From: Ann</blockquote>')).toBe(false);
+    expect(hasQuotedHtml('<p>x</p><div class="gmail_quote">--------&nbsp;Forwarded message --------</div>')).toBe(false);
+  });
+
+  it('does not fold a body that is only a quote', () => {
+    expect(hasQuotedHtml('<div class="gmail_quote"><blockquote>Only quoted text</blockquote></div>')).toBe(false);
+    expect(hasQuotedHtml('<div dir="ltr"><br>&nbsp;<div class="gmail_quote">x</div></div>')).toBe(false);
+    expect(hasQuotedHtml('<style>p{}</style><blockquote type="cite">x</blockquote>')).toBe(false);
+    expect(hasQuotedHtml('<div><blockquote type="cite">x</blockquote></div>')).toBe(false);
+  });
+
+  it('hides quoted html with a CSS-only rule', () => {
+    expect(HIDE_QUOTED_CSS).toContain('.gmail_quote');
+    expect(HIDE_QUOTED_CSS).toContain('blockquote[type="cite"]');
+    expect(HIDE_QUOTED_CSS).toMatch(/\{ display: none !important; \}$/);
+    expect(HIDE_QUOTED_CSS).not.toMatch(/<|script|url\(/i);
+  });
+});
 
 const msgs = (...spec: Array<[string, boolean?]>) => spec.map(([id, unread]) => ({ id, unread: Boolean(unread) }));
 

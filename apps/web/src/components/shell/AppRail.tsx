@@ -2,15 +2,17 @@
 
 import { useRef, type KeyboardEvent } from 'react';
 import { SUITE_MODULES, type SuiteModule } from '@/lib/app-shell';
-import { MODULE_LABEL, ModuleIcon } from './icons';
+import { MODULE_LABEL, ModuleIcon, SettingsIcon } from './icons';
 
 interface AppRailProps {
   active: SuiteModule;
   onSelect: (module: SuiteModule) => void;
   badges?: Partial<Record<SuiteModule, number>>;
+  /** Low-weight footer entry. Omit to render no footer. */
+  onOpenSettings?: () => void;
 }
 
-export default function AppRail({ active, onSelect, badges }: AppRailProps) {
+export default function AppRail({ active, onSelect, badges, onOpenSettings }: AppRailProps) {
   const refs = useRef<Array<HTMLAnchorElement | null>>([]);
 
   const onKeyDown = (event: KeyboardEvent<HTMLAnchorElement>, index: number) => {
@@ -59,6 +61,13 @@ export default function AppRail({ active, onSelect, badges }: AppRailProps) {
           </a>
         );
       })}
+      {onOpenSettings ? (
+        <div className="qm-rail-foot">
+          <button type="button" className="qm-rail-item qm-rail-settings" onClick={onOpenSettings} aria-label="Settings" data-tip="Settings">
+            <SettingsIcon />
+          </button>
+        </div>
+      ) : null}
     </nav>
   );
 }

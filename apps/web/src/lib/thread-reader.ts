@@ -110,6 +110,82 @@ export function attachmentKey(messageId: string, attachmentId: string | undefine
 }
 
 /* ------------------------------------------------------------------ */
+/* Quoted history folding                                              */
+/* ------------------------------------------------------------------ */
+
+// "On <date>, <name> wrote:" in the common client languages' English form, and Outlook's header block.
+const ATTRIBUTION_RE = /^\s*On\b.{0,200}\bwrote:\s*$/i;
+const ORIGINAL_MESSAGE_RE = /^\s*-{2,}\s*Original Message\s*-{2,}\s*$/i;
+const FORWARD_RE = /^\s*(?:-{5,}\s*Forwarded message\s*-{5,}|Begin forwarded message:?)\s*$/i;
+
+export interface SplitText {
+  /** What the sender wrote in this message. */
+  fresh: string;
+  /** Quoted earlier messages, shown only on request. Empty when nothing was found. */
+  quoted: string;
+}
+
+/**
+ * Splits a plain-text body at the start of its trailing quoted history: an "On ... wrote:" line,
+ * an Outlook "Original Message"/"From:" header block, or a run of "> " lines that reaches the end.
+ * Forwarded messages are never folded (they are the content). If folding would hide everything,
+ * nothing is folded.
+ */
+export function splitQuotedText(body: string): SplitText {
+  const lines = body.split(/\r?\n/);
+  if (lines.some((line) => FORWARD_RE.test(line))) return { fresh: body, quoted: '' };
+  let cut = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i] ?? '';
+    if (ATTRIBUTION_RE.test(line)) { cut = i; break; }
+    if (ORIGINAL_MESSAGE_RE.test(line)) { cut = i; break; }
+    if (/^\s*From:\s/i.test(line) && lines.slice(i + 1, i + 5).some((next) => /^\s*(Sent|Date):\s/i.test(next ?? ''))) {
+      cut = i;
+      break;
+    }
+    if (/^\s*>/.test(line) && lines.slice(i).every((rest) => /^\s*(>|$)/.test(rest ?? ''))) { cut = i; break; }
+  }
+  if (cut <= 0) return { fresh: body, quoted: '' };
+  const fresh = lines.slice(0, cut).join('\n').replace(/\s+$/, '');
+  if (!fresh.trim()) return { fresh: body, quoted: '' };
+  return { fresh, quoted: lines.slice(cut).join('\n') };
+}
+
+/** Markers of quoted history in sanitized HTML from Gmail, Apple Mail, Outlook and Thunderbird. */
+const QUOTED_HTML_RE =
+  /class="[^"]*\b(?:gmail_quote|moz-cite-prefix|yahoo_quoted)\b|<blockquote\b[^>]*\btype="cite"|id="(?:divRplyFwdMsg|appendonsend)"/i;
+
+const FORWARDED_HTML_RE = /-{3,}\s*(?:&nbsp;|\s)*Forwarded message|Begin forwarded message/i;
+
+/**
+ * True when the sanitized HTML ends in quoted history that can be hidden. It is false for forwarded
+ * messages (the forwarded text is the content) and when no visible text comes before the first
+ * quote marker, so a body that is only a quote is never folded away.
+ */
+export function hasQuotedHtml(html: string): boolean {
+  const marker = QUOTED_HTML_RE.exec(html);
+  if (!marker) return false;
+  if (FORWARDED_HTML_RE.test(html)) return false;
+  const tagStart = html.lastIndexOf('<', marker.index);
+  const before = html.slice(0, tagStart < 0 ? marker.index : tagStart);
+  const visible = before
+    .replace(/<(style|script|head)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/\s+/g, '');
+  return visible.length > 0;
+}
+
+/**
+ * Stylesheet that hides quoted history inside the sandboxed message frame. CSS only: the frame
+ * runs no script, and the sanitizer keeps `class`, `id` and `type`, which these selectors read.
+ */
+export const HIDE_QUOTED_CSS = [
+  '.gmail_quote, .gmail_extra, .yahoo_quoted, .moz-cite-prefix, blockquote[type="cite"]',
+  '#divRplyFwdMsg, #divRplyFwdMsg ~ *, #appendonsend ~ *',
+].join(', ') + ' { display: none !important; }';
+
+/* ------------------------------------------------------------------ */
 /* Per-message actions                                                 */
 /* ------------------------------------------------------------------ */
 

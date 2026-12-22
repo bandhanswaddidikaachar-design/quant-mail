@@ -23,6 +23,7 @@ import {
   type QuantyDraftAssistResult,
   type QuantyThreadSummaryResult,
 } from '@/lib/api-ai';
+import { isSuggestionStale, suggestionCopyText, type DraftSnapshot } from '@/lib/quanty-preview';
 
 const QUOTA_BANNER_TEXT = 'Quanty AI daily limit reached — try again after reset.';
 const UNAVAILABLE_BANNER_TEXT = 'Quanty AI is temporarily unavailable.';
@@ -335,15 +336,27 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
   const [customPrompt, setCustomPrompt] = useState('');
   const [result, setResult] = useState<QuantyDraftAssistResult | null>(null);
   const [applied, setApplied] = useState(false);
+  /** Subject and body as they were when the current suggestion was requested. */
+  const [requested, setRequested] = useState<DraftSnapshot | null>(null);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+  }, []);
 
   const loading = busyAction !== null;
   const canRun = body.trim().length > 0;
+  // Edits made while Quanty was writing would be replaced by Apply, so the preview says so first.
+  const stale = Boolean(result?.ok && requested && isSuggestionStale(requested, { subject, body }));
 
   const run = useCallback(
     async (mode: DraftAssistMode, actionKey: string, custom?: string) => {
       if (loading || !canRun) return;
       setBusyAction(actionKey);
       setApplied(false);
+      setCopyState('idle');
+      setRequested({ subject: subject ?? '', body });
       try {
         const input: DraftAssistInput = {
           mode,
@@ -379,7 +392,21 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
   const discardResult = useCallback(() => {
     setResult(null);
     setApplied(false);
+    setCopyState('idle');
   }, []);
+
+  const copyResult = useCallback(async () => {
+    if (!result?.ok) return;
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(suggestionCopyText(result, subject));
+      setCopyState('copied');
+    } catch {
+      setCopyState('failed');
+    }
+    if (copyTimer.current) clearTimeout(copyTimer.current);
+    copyTimer.current = setTimeout(() => setCopyState('idle'), 2000);
+  }, [result, subject]);
 
   const failure = result && !result.ok ? result : null;
   const quotaLimited = failure?.code === 'AI_QUOTA_EXCEEDED';
@@ -483,9 +510,25 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
               Quanty suggestion
             </strong>
             <div className="qm-ai-preview-actions">
-              <button type="button" className="qm-ai-primary" onClick={applyResult} disabled={loading}>
+              <button
+                type="button"
+                className="qm-ai-primary"
+                onClick={applyResult}
+                disabled={loading}
+                aria-describedby={stale ? 'qm-ai-preview-stale' : undefined}
+              >
                 <Check size={15} aria-hidden="true" />
-                <span>Apply</span>
+                <span>{stale ? 'Apply anyway' : 'Apply'}</span>
+              </button>
+              <button
+                type="button"
+                className="qm-ai-ghost"
+                onClick={() => void copyResult()}
+                disabled={loading}
+                aria-label="Copy Quanty suggestion"
+              >
+                <Copy size={15} aria-hidden="true" />
+                <span>{copyState === 'copied' ? 'Copied' : 'Copy'}</span>
               </button>
               <button type="button" className="qm-ai-ghost" onClick={discardResult} disabled={loading}>
                 <X size={15} aria-hidden="true" />
@@ -493,6 +536,21 @@ export function ComposeQuantyBar({ subject, body, onApply, replyContext }: Compo
               </button>
             </div>
           </div>
+          <span className="sr-only" role="status" aria-live="polite">
+            {copyState === 'copied' ? 'Suggestion copied' : copyState === 'failed' ? 'Copy failed. Select the text and copy it manually.' : ''}
+          </span>
+          {copyState === 'failed' ? (
+            <div className="qm-ai-banner qm-ai-banner-error">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>Copy failed. Select the text and copy it manually.</span>
+            </div>
+          ) : null}
+          {stale ? (
+            <div id="qm-ai-preview-stale" className="qm-ai-banner qm-ai-banner-warn">
+              <AlertTriangle size={15} aria-hidden="true" />
+              <span>You edited the draft while Quanty was writing. Apply replaces those edits.</span>
+            </div>
+          ) : null}
           {result.subject !== subject ? (
             <div className="qm-ai-preview-subject">Subject: {result.subject}</div>
           ) : null}

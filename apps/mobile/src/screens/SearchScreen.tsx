@@ -1,46 +1,57 @@
 /**
  * QuantMail Mobile - Search
  *  - Autofocused field with clear and cancel
- *  - 300 ms debounced query against GET /v1/mail/threads (q, unread, hasAttachment)
+ *  - 300 ms debounced query against GET /v1/mail/threads (q, unread, hasAttachments, flaggedOnly, pinned, mentions)
  *  - People from GET /v1/contacts; falls back to matching thread participants if that call fails
- *  - Recent searches stored on the device
+ *  - Filter pills (Unread, Flagged, Attachments, Mentions me, Pinned) in the header; All clears them
+ *  - Horizontal People strip; tapping a person searches their address
+ *  - Recent searches stored on the device, each removable
  *  - Highlighted matches and explicit loading / error / no-results states
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, RefreshControl, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { AccessibilityInfo, ActivityIndicator, FlatList, RefreshControl, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import type { RootTabParamList } from '../types';
-import { Clock, Mail, Paperclip, Search, User, XCircle } from 'lucide-react-native';
+import { Clock, Mail, Paperclip, Search, X, XCircle } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { storage } from '../lib/storage';
 import { avatarColor, formatMailDate, initialsFor, threadSenderName } from '../lib/mail-utils';
-import { ContactSuggestion, errorText, searchContacts, SearchThread, searchThreads } from '../lib/api-settings';
+import { ContactSuggestion, errorText, searchContacts, SearchThread } from '../lib/api-settings';
+import { apiClient } from '../lib/api-client';
+import {
+  addRecent,
+  buildSearchParams,
+  dedupePeople,
+  EMPTY_FILTERS,
+  hasActiveFilter,
+  parseRecents,
+  peopleFromParticipants,
+  type PersonCandidate,
+  personShortLabel,
+  removeRecent,
+  resultSummary,
+  searchKey,
+  SEARCH_FILTER_PILLS,
+  type SearchFilterKey,
+  type SearchFilters,
+  threadResultLabel,
+  toggleFilter,
+} from '../lib/search-core';
 
 const RECENTS_KEY = 'quantmail:search:recents';
-const RECENTS_MAX = 8;
 const DEBOUNCE_MS = 300;
 const RESULT_LIMIT = 40;
 const PEOPLE_MAX = 5;
 
 type SearchStatus = 'idle' | 'loading' | 'done' | 'error';
 
-interface Filters {
-  unread: boolean;
-  hasAttachment: boolean;
-}
-
-interface PersonRow {
-  email: string;
-  name?: string;
-  count?: number;
-}
+type PersonRow = PersonCandidate;
 
 type ListRow =
   | { key: string; kind: 'header'; title: string }
-  | { key: string; kind: 'person'; person: PersonRow }
   | { key: string; kind: 'thread'; thread: SearchThread };
 
 /** Renders text with every case-insensitive occurrence of `needle` highlighted. */
@@ -87,32 +98,26 @@ function Highlighted({
   );
 }
 
-function parseRecents(raw: string | null): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((v) => typeof v === 'string') : [];
-  } catch {
-    return [];
-  }
+/**
+ * Thread search with every filter the /v1/mail/threads route reads (search-core.buildSearchParams).
+ * api-settings.searchThreads only forwards unread and hasAttachments, so flagged, pinned and
+ * mentions go through the same endpoint here.
+ */
+async function fetchSearchThreads(query: string, filters: SearchFilters): Promise<SearchThread[]> {
+  const res = await apiClient.call<{ threads?: SearchThread[] }>('/v1/mail/threads', {
+    params: buildSearchParams(query, filters, RESULT_LIMIT),
+  });
+  return Array.isArray(res?.threads) ? res.threads : [];
 }
 
-function participantsMatching(threads: SearchThread[], q: string): PersonRow[] {
-  const needle = q.toLowerCase();
-  const counts = new Map<string, number>();
-  for (const thread of threads) {
-    for (const address of thread.participants ?? []) {
-      if (address.toLowerCase().includes(needle)) counts.set(address, (counts.get(address) ?? 0) + 1);
-    }
-  }
-  return Array.from(counts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, PEOPLE_MAX)
-    .map(([email, count]) => ({ email, count }));
+function announce(message: string): void {
+  // accessibilityLiveRegion is Android-only; VoiceOver needs an explicit announcement.
+  const info = AccessibilityInfo as { announceForAccessibility?: (text: string) => void };
+  info.announceForAccessibility?.(message);
 }
 
 function fromContacts(contacts: ContactSuggestion[]): PersonRow[] {
-  return contacts.slice(0, PEOPLE_MAX).map((c) => ({ email: c.email, name: c.name, count: c.count }));
+  return dedupePeople(contacts.map((c) => ({ email: c.email, name: c.name, count: c.count })), PEOPLE_MAX);
 }
 
 export const SearchScreen: React.FC = () => {
@@ -127,7 +132,8 @@ export const SearchScreen: React.FC = () => {
   const initialQuery = route.params?.query;
   const [query, setQuery] = useState(initialQuery ?? '');
   const [debouncedQuery, setDebouncedQuery] = useState(initialQuery?.trim() ?? '');
-  const [filters, setFilters] = useState<Filters>({ unread: false, hasAttachment: false });
+  const [filters, setFilters] = useState<SearchFilters>(EMPTY_FILTERS);
+  const [summary, setSummary] = useState('');
   const [focused, setFocused] = useState(false);
   const [recents, setRecents] = useState<string[]>([]);
   const [results, setResults] = useState<SearchThread[]>([]);
@@ -150,7 +156,7 @@ export const SearchScreen: React.FC = () => {
     if (initialQuery === undefined) return;
     setQuery(initialQuery);
     setDebouncedQuery(initialQuery.trim());
-    setFilters({ unread: false, hasAttachment: false });
+    setFilters(EMPTY_FILTERS);
     navigation.setParams({ query: undefined });
   }, [initialQuery, navigation]);
 
@@ -180,11 +186,12 @@ export const SearchScreen: React.FC = () => {
     return () => clearTimeout(timer);
   }, [query]);
 
-  const hasFilter = filters.unread || filters.hasAttachment;
+  const hasFilter = hasActiveFilter(filters);
+  const currentKey = searchKey(debouncedQuery, filters);
 
   useEffect(() => {
     const seq = ++requestSeq.current;
-    const key = JSON.stringify([debouncedQuery, filters.unread, filters.hasAttachment]);
+    const key = currentKey;
     const sameSearch = key === lastSearch.current;
     lastSearch.current = key;
     if (!debouncedQuery && !hasFilter) {
@@ -193,6 +200,7 @@ export const SearchScreen: React.FC = () => {
       setResults([]);
       setPeople([]);
       setError(null);
+      setSummary('');
       setStatus('idle');
       return;
     }
@@ -204,12 +212,7 @@ export const SearchScreen: React.FC = () => {
       setStatus('loading');
     }
     setError(null);
-    const threadsReq = searchThreads({
-      q: debouncedQuery || undefined,
-      unread: filters.unread,
-      hasAttachment: filters.hasAttachment,
-      limit: RESULT_LIMIT,
-    });
+    const threadsReq = fetchSearchThreads(debouncedQuery, filters);
     const contactsReq = debouncedQuery ? searchContacts(debouncedQuery) : Promise.resolve<ContactSuggestion[]>([]);
 
     Promise.allSettled([threadsReq, contactsReq]).then(([threadsRes, contactsRes]) => {
@@ -217,25 +220,44 @@ export const SearchScreen: React.FC = () => {
       pending.current = false;
       setRefreshing(false);
       if (threadsRes.status === 'rejected') {
-        setError(errorText(threadsRes.reason, 'Search request failed.'));
+        const message = errorText(threadsRes.reason, 'Search request failed.');
+        setError(message);
         setStatus('error');
+        announce(message);
         return;
       }
       const threads = threadsRes.value;
+      let nextPeople: PersonRow[] = [];
+      if (debouncedQuery) {
+        nextPeople =
+          contactsRes.status === 'fulfilled' && contactsRes.value.length > 0
+            ? fromContacts(contactsRes.value)
+            : peopleFromParticipants(threads.map((thread) => thread.participants), debouncedQuery, PEOPLE_MAX);
+      }
       setResults(threads);
-      if (!debouncedQuery) setPeople([]);
-      else if (contactsRes.status === 'fulfilled' && contactsRes.value.length > 0) setPeople(fromContacts(contactsRes.value));
-      else setPeople(participantsMatching(threads, debouncedQuery));
+      setPeople(nextPeople);
       setStatus('done');
+      const spoken = resultSummary(threads.length, nextPeople.length, RESULT_LIMIT);
+      setSummary(spoken);
+      if (!sameSearch) announce(spoken);
     });
-  }, [debouncedQuery, filters.unread, filters.hasAttachment, hasFilter, retryToken]);
+    // currentKey covers the query and every filter.
+  }, [currentKey, hasFilter, retryToken]);
 
   const persistRecent = (term: string) => {
-    const value = term.trim();
-    if (!value) return;
+    if (!term.trim()) return;
     setRecents((prev) => {
-      const next = [value, ...prev.filter((r) => r.toLowerCase() !== value.toLowerCase())].slice(0, RECENTS_MAX);
+      const next = addRecent(prev, term);
       storage.setItem(RECENTS_KEY, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  };
+
+  const forgetRecent = (term: string) => {
+    setRecents((prev) => {
+      const next = removeRecent(prev, term);
+      if (next.length === 0) storage.removeItem(RECENTS_KEY).catch(() => {});
+      else storage.setItem(RECENTS_KEY, JSON.stringify(next)).catch(() => {});
       return next;
     });
   };
@@ -263,97 +285,101 @@ export const SearchScreen: React.FC = () => {
 
   const rows = useMemo<ListRow[]>(() => {
     const out: ListRow[] = [];
-    if (people.length > 0) {
-      out.push({ key: 'h-people', kind: 'header', title: 'People' });
-      people.forEach((person) => out.push({ key: `p-${person.email}`, kind: 'person', person }));
-    }
     if (results.length > 0) {
       out.push({ key: 'h-messages', kind: 'header', title: 'Messages' });
       results.forEach((thread) => out.push({ key: `t-${thread.threadId}`, kind: 'thread', thread }));
     }
     return out;
-  }, [people, results]);
+  }, [results]);
 
-  const renderPerson = (person: PersonRow) => (
-    <TouchableOpacity
-      style={styles.row}
-      activeOpacity={0.7}
-      accessibilityRole="button"
-      accessibilityLabel={`Search mail from ${person.name || person.email}`}
-      onPress={() => {
-        persistRecent(debouncedQuery || query);
-        setQuery(person.email);
-      }}
-    >
-      <View style={[styles.avatar, { backgroundColor: avatarColor(person.email) }]}>
-        {person.name ? (
-          <Text style={styles.avatarText}>{initialsFor(person.name)}</Text>
-        ) : (
-          <User size={16} color={colors.headerText} />
-        )}
+  const searchPerson = (person: PersonRow) => {
+    persistRecent(debouncedQuery || query);
+    setQuery(person.email);
+  };
+
+  /** Horizontal people strip (Outlook iOS search: avatars with the name underneath). */
+  const renderPeople = () =>
+    people.length === 0 ? null : (
+      <View style={styles.peopleSection}>
+        <Text style={styles.sectionHeaderText} accessibilityRole="header">
+          People
+        </Text>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={styles.peopleStrip}
+        >
+          {people.map((person) => (
+            <TouchableOpacity
+              key={person.email}
+              style={styles.personTile}
+              activeOpacity={0.7}
+              accessibilityRole="button"
+              accessibilityLabel={`Search mail from ${person.name || person.email}`}
+              onPress={() => searchPerson(person)}
+            >
+              <View style={[styles.personAvatar, { backgroundColor: avatarColor(person.email) }]}>
+                <Text style={styles.personAvatarText}>{initialsFor(person.name || person.email)}</Text>
+              </View>
+              <Text style={styles.personLabel} numberOfLines={1}>
+                {personShortLabel(person)}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </ScrollView>
       </View>
-      <View style={styles.rowBody}>
-        {person.name ? (
+    );
+
+  const renderThread = (thread: SearchThread) => {
+    const sender = threadSenderName(thread) || 'Unknown sender';
+    const date = thread.lastMessageAt ? formatMailDate(thread.lastMessageAt) : '';
+    return (
+      <TouchableOpacity
+        style={styles.row}
+        activeOpacity={0.7}
+        onPress={() => openThread(thread)}
+        accessibilityRole="button"
+        accessibilityLabel={threadResultLabel({
+          unread: thread.unread === true,
+          flagged: thread.flagged === true,
+          hasAttachments: thread.hasAttachments === true,
+          sender,
+          subject: thread.subject,
+          date,
+        })}
+        accessibilityHint="Opens the conversation"
+      >
+        <View style={styles.unreadDotSlot}>{thread.unread ? <View style={styles.unreadDot} /> : null}</View>
+        <View style={[styles.threadAvatar, { backgroundColor: avatarColor(sender || thread.threadId) }]}>
+          <Text style={styles.avatarText}>{initialsFor(sender || '?')}</Text>
+        </View>
+        <View style={styles.rowBody}>
+          <View style={styles.threadHeaderRow}>
+            <Text style={[styles.senderText, thread.unread ? styles.unreadText : null]} numberOfLines={1}>
+              {sender}
+            </Text>
+            {thread.hasAttachments ? <Paperclip size={12} color={colors.muted} /> : null}
+            <Text style={styles.metaText}>{date}</Text>
+          </View>
           <Highlighted
-            text={person.name}
+            text={thread.subject || '(no subject)'}
             needle={debouncedQuery}
-            style={styles.personName}
+            style={[styles.subjectText, thread.unread ? styles.unreadText : null]}
             highlightStyle={styles.highlight}
             numberOfLines={1}
           />
-        ) : null}
-        <Highlighted
-          text={person.email}
-          needle={debouncedQuery}
-          style={person.name ? styles.metaText : styles.personName}
-          highlightStyle={styles.highlight}
-          numberOfLines={1}
-        />
-      </View>
-      {typeof person.count === 'number' ? (
-        <Text style={styles.metaText}>
-          {person.count} {person.count === 1 ? 'thread' : 'threads'}
-        </Text>
-      ) : null}
-    </TouchableOpacity>
-  );
-
-  const renderThread = (thread: SearchThread) => (
-    <TouchableOpacity
-      style={styles.row}
-      activeOpacity={0.7}
-      onPress={() => openThread(thread)}
-      accessibilityRole="button"
-    >
-      <View style={styles.unreadDotSlot}>{thread.unread ? <View style={styles.unreadDot} /> : null}</View>
-      <View style={[styles.threadAvatar, { backgroundColor: avatarColor(threadSenderName(thread) || thread.threadId) }]}>
-        <Text style={styles.avatarText}>{initialsFor(threadSenderName(thread) || '?')}</Text>
-      </View>
-      <View style={styles.rowBody}>
-        <View style={styles.threadHeaderRow}>
-          <Text style={[styles.senderText, thread.unread ? styles.unreadText : null]} numberOfLines={1}>
-            {threadSenderName(thread) || 'Unknown sender'}
-          </Text>
-          {thread.hasAttachments ? <Paperclip size={12} color={colors.muted} /> : null}
-          <Text style={styles.metaText}>{thread.lastMessageAt ? formatMailDate(thread.lastMessageAt) : ''}</Text>
+          <Highlighted
+            text={thread.snippet}
+            needle={debouncedQuery}
+            style={styles.snippetText}
+            highlightStyle={styles.highlight}
+            numberOfLines={2}
+          />
         </View>
-        <Highlighted
-          text={thread.subject || '(no subject)'}
-          needle={debouncedQuery}
-          style={[styles.subjectText, thread.unread ? styles.unreadText : null]}
-          highlightStyle={styles.highlight}
-          numberOfLines={1}
-        />
-        <Highlighted
-          text={thread.snippet}
-          needle={debouncedQuery}
-          style={styles.snippetText}
-          highlightStyle={styles.highlight}
-          numberOfLines={2}
-        />
-      </View>
-    </TouchableOpacity>
-  );
+      </TouchableOpacity>
+    );
+  };
 
   const trimmedQuery = query.trim();
   const awaitingDebounce = trimmedQuery !== debouncedQuery;
@@ -366,7 +392,9 @@ export const SearchScreen: React.FC = () => {
           <View style={styles.centerBox}>
             <Search size={36} color={colors.border} />
             <Text style={styles.emptyTitle}>Search your email</Text>
-            <Text style={styles.emptySubtitle}>Search by sender, subject or message text across your accounts.</Text>
+            <Text style={styles.emptySubtitle}>
+              Search by sender, subject or message text, or tap a filter such as Unread, Flagged or Mentions me.
+            </Text>
           </View>
         );
       }
@@ -379,19 +407,42 @@ export const SearchScreen: React.FC = () => {
           contentContainerStyle={{ paddingBottom: insets.bottom + 80 }}
           ListHeaderComponent={
             <View style={styles.sectionHeader}>
-              <Text style={styles.sectionHeaderText}>Recent searches</Text>
-              <TouchableOpacity onPress={clearRecents} hitSlop={8} accessibilityRole="button">
+              <Text style={styles.sectionHeaderText} accessibilityRole="header">
+                Recent searches
+              </Text>
+              <TouchableOpacity
+                onPress={clearRecents}
+                style={styles.textButton}
+                accessibilityRole="button"
+                accessibilityLabel="Clear all recent searches"
+              >
                 <Text style={styles.clearRecentsText}>Clear</Text>
               </TouchableOpacity>
             </View>
           }
           renderItem={({ item }: { item: string }) => (
-            <TouchableOpacity style={styles.row} activeOpacity={0.7} onPress={() => setQuery(item)}>
-              <Clock size={16} color={colors.muted} />
-              <Text style={styles.recentText} numberOfLines={1}>
-                {item}
-              </Text>
-            </TouchableOpacity>
+            <View style={styles.recentRow}>
+              <TouchableOpacity
+                style={styles.recentMain}
+                activeOpacity={0.7}
+                onPress={() => setQuery(item)}
+                accessibilityRole="button"
+                accessibilityLabel={`Search for ${item}`}
+              >
+                <Clock size={16} color={colors.muted} />
+                <Text style={styles.recentText} numberOfLines={1}>
+                  {item}
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.iconButton}
+                onPress={() => forgetRecent(item)}
+                accessibilityRole="button"
+                accessibilityLabel={`Remove ${item} from recent searches`}
+              >
+                <X size={16} color={colors.muted} />
+              </TouchableOpacity>
+            </View>
           )}
         />
       );
@@ -412,8 +463,8 @@ export const SearchScreen: React.FC = () => {
         <Text style={styles.emptyTitle}>No results</Text>
         <Text style={styles.emptySubtitle}>
           {debouncedQuery
-            ? `Nothing matched "${debouncedQuery}". Try a different sender, subject or keyword.`
-            : 'No messages match these filters.'}
+            ? `Nothing matched "${debouncedQuery}". Try a different sender, subject or keyword${hasFilter ? ', or turn a filter off' : ''}.`
+            : 'No messages match these filters. Turn a filter off to see more.'}
         </Text>
       </View>
     );
@@ -422,13 +473,28 @@ export const SearchScreen: React.FC = () => {
       <FlatList
         data={rows}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={colors.accent} />}
-        ListHeaderComponent={error ? (
-          <TouchableOpacity onPress={refresh} style={styles.retryButton} accessibilityRole="button">
-            <Text style={styles.emptySubtitle}>{error}</Text>
-            <Text style={styles.retryText}>Try again</Text>
-          </TouchableOpacity>
-        ) : null}
-        ListEmptyComponent={status === 'done' ? noResults : null}
+        ListHeaderComponent={
+          <View>
+            {error ? (
+              <TouchableOpacity
+                onPress={refresh}
+                style={styles.retryButton}
+                accessibilityRole="button"
+                accessibilityLabel={`${error} Try again`}
+              >
+                <Text style={styles.emptySubtitle}>{error}</Text>
+                <Text style={styles.retryText}>Try again</Text>
+              </TouchableOpacity>
+            ) : null}
+            {status === 'done' && summary ? (
+              <Text style={styles.summaryText} accessibilityLiveRegion="polite">
+                {summary}
+              </Text>
+            ) : null}
+            {renderPeople()}
+          </View>
+        }
+        ListEmptyComponent={status === 'done' && people.length === 0 ? noResults : null}
         keyExtractor={(item: ListRow) => item.key}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
@@ -437,73 +503,103 @@ export const SearchScreen: React.FC = () => {
           if (item.kind === 'header') {
             return (
               <View style={styles.sectionHeader}>
-                <Text style={styles.sectionHeaderText}>{item.title}</Text>
+                <Text style={styles.sectionHeaderText} accessibilityRole="header">
+                  {item.title}
+                </Text>
               </View>
             );
           }
-          if (item.kind === 'person') return renderPerson(item.person);
           return renderThread(item.thread);
         }}
       />
     );
   };
 
-  const toggleFilter = (key: keyof Filters) => setFilters((f) => ({ ...f, [key]: !f[key] }));
+  const onToggle = (key: SearchFilterKey) => setFilters((f) => toggleFilter(f, key));
   const showCancel = focused || query.length > 0;
 
   return (
     <View style={styles.container}>
       <View style={[styles.header, { paddingTop: insets.top }]}>
-      <View style={styles.headerRow}>
-        <View style={styles.inputWrapper}>
-          <Search size={18} color={colors.headerTextSecondary} />
-          <TextInput
-            ref={inputRef}
-            style={styles.input}
-            placeholder="Search mail"
-            placeholderTextColor={colors.headerTextSecondary}
-            value={query}
-            onChangeText={setQuery}
-            onFocus={() => setFocused(true)}
-            onBlur={() => setFocused(false)}
-            onSubmitEditing={() => persistRecent(query)}
-            returnKeyType="search"
-            autoCapitalize="none"
-            autoCorrect={false}
-            accessibilityLabel="Search emails"
-          />
-          {query.length > 0 ? (
-            <TouchableOpacity onPress={clearQuery} hitSlop={8} accessibilityLabel="Clear search">
-              <XCircle size={18} color={colors.headerTextSecondary} />
+        <View style={styles.headerRow}>
+          <View style={styles.inputWrapper}>
+            <Search size={18} color={colors.headerTextSecondary} />
+            <TextInput
+              ref={inputRef}
+              style={styles.input}
+              placeholder="Search mail"
+              placeholderTextColor={colors.headerTextSecondary}
+              value={query}
+              onChangeText={setQuery}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+              onSubmitEditing={() => persistRecent(query)}
+              returnKeyType="search"
+              autoCapitalize="none"
+              autoCorrect={false}
+              accessibilityLabel="Search emails"
+            />
+            {query.length > 0 ? (
+              <TouchableOpacity
+                onPress={clearQuery}
+                style={styles.clearButton}
+                accessibilityRole="button"
+                accessibilityLabel="Clear search"
+              >
+                <XCircle size={18} color={colors.headerTextSecondary} />
+              </TouchableOpacity>
+            ) : null}
+          </View>
+          {showCancel ? (
+            <TouchableOpacity
+              onPress={cancelSearch}
+              style={styles.textButton}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel search"
+            >
+              <Text style={styles.cancelText}>Cancel</Text>
             </TouchableOpacity>
           ) : null}
         </View>
-        {showCancel ? (
-          <TouchableOpacity onPress={cancelSearch} hitSlop={8} accessibilityRole="button">
-            <Text style={styles.cancelText}>Cancel</Text>
-          </TouchableOpacity>
-        ) : null}
-      </View>
-      </View>
 
-      <View style={styles.chips}>
-        <TouchableOpacity
-          style={[styles.chip, filters.unread ? styles.chipActive : null]}
-          onPress={() => toggleFilter('unread')}
-          accessibilityRole="button"
-          accessibilityState={{ selected: filters.unread }}
+        {/* Filter pills sit in the header like Outlook iOS; tapping an active pill removes it. */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={styles.chips}
+          accessibilityRole="toolbar"
+          accessibilityLabel="Search filters"
         >
-          <Text style={[styles.chipText, filters.unread ? styles.chipTextActive : null]}>Unread</Text>
-        </TouchableOpacity>
-        <TouchableOpacity
-          style={[styles.chip, filters.hasAttachment ? styles.chipActive : null]}
-          onPress={() => toggleFilter('hasAttachment')}
-          accessibilityRole="button"
-          accessibilityState={{ selected: filters.hasAttachment }}
-        >
-          <Paperclip size={12} color={filters.hasAttachment ? colors.brand : colors.textSecondary} />
-          <Text style={[styles.chipText, filters.hasAttachment ? styles.chipTextActive : null]}>Attachments</Text>
-        </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.chip, !hasFilter ? styles.chipActive : null]}
+            onPress={() => setFilters(EMPTY_FILTERS)}
+            accessibilityRole="button"
+            accessibilityState={{ selected: !hasFilter }}
+            accessibilityLabel="All mail, no filters"
+          >
+            <Text style={[styles.chipText, !hasFilter ? styles.chipTextActive : null]}>All</Text>
+          </TouchableOpacity>
+          {SEARCH_FILTER_PILLS.map((pill) => {
+            const active = filters[pill.key];
+            return (
+              <TouchableOpacity
+                key={pill.key}
+                style={[styles.chip, active ? styles.chipActive : null]}
+                onPress={() => onToggle(pill.key)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
+                accessibilityLabel={active ? `${pill.label} filter on` : `${pill.label} filter off`}
+                accessibilityHint={active ? 'Double tap to remove this filter' : 'Double tap to filter results'}
+              >
+                {pill.key === 'hasAttachment' ? (
+                  <Paperclip size={12} color={active ? colors.headerBackground : colors.headerText} />
+                ) : null}
+                <Text style={[styles.chipText, active ? styles.chipTextActive : null]}>{pill.label}</Text>
+              </TouchableOpacity>
+            );
+          })}
+        </ScrollView>
       </View>
 
       {renderBody()}
@@ -547,35 +643,103 @@ const useStyles = makeStyles((c) => ({
     fontSize: typography.fontSizes.base,
     fontWeight: typography.fontWeights.medium,
   },
+  textButton: {
+    minHeight: 44,
+    minWidth: 44,
+    paddingHorizontal: spacing.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  clearButton: {
+    width: 44,
+    height: 44,
+    marginRight: -spacing.md,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  iconButton: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   chips: {
     flexDirection: 'row',
     gap: spacing.sm,
     paddingHorizontal: spacing.base,
-    paddingVertical: spacing.sm,
-    borderBottomWidth: 1,
-    borderBottomColor: c.borderSubtle,
+    paddingBottom: spacing.sm,
   },
   chip: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-    borderWidth: 1,
-    borderColor: c.border,
+    minHeight: 44,
     borderRadius: radii.full,
-    paddingHorizontal: spacing.md,
-    paddingVertical: spacing.xs,
+    paddingHorizontal: spacing.base,
+    backgroundColor: c.headerChip,
   },
   chipActive: {
-    borderColor: c.accent,
-    backgroundColor: c.accentSubtle,
+    backgroundColor: c.headerText,
   },
   chipText: {
-    color: c.textSecondary,
+    color: c.headerText,
     fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.medium,
   },
   chipTextActive: {
-    color: c.accent,
-    fontWeight: typography.fontWeights.medium,
+    color: c.headerBackground,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  peopleSection: {
+    paddingTop: spacing.base,
+    gap: spacing.sm,
+  },
+  peopleStrip: {
+    paddingHorizontal: spacing.base,
+    gap: spacing.base,
+  },
+  personTile: {
+    width: 64,
+    minHeight: 44,
+    alignItems: 'center',
+    gap: spacing.xs,
+  },
+  personAvatar: {
+    width: 52,
+    height: 52,
+    borderRadius: radii.full,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  personAvatarText: {
+    color: c.headerText,
+    fontSize: typography.fontSizes.base,
+    fontWeight: typography.fontWeights.semibold,
+  },
+  personLabel: {
+    maxWidth: 64,
+    color: c.text,
+    fontSize: typography.fontSizes.xs,
+    textAlign: 'center',
+  },
+  summaryText: {
+    color: c.muted,
+    fontSize: typography.fontSizes.xs,
+    paddingHorizontal: spacing.base,
+    paddingTop: spacing.sm,
+  },
+  recentRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingRight: spacing.xs,
+  },
+  recentMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.md,
+    minHeight: 44,
+    paddingHorizontal: spacing.base,
   },
   sectionHeader: {
     flexDirection: 'row',
@@ -583,7 +747,7 @@ const useStyles = makeStyles((c) => ({
     justifyContent: 'space-between',
     paddingHorizontal: spacing.base,
     paddingTop: spacing.lg,
-    paddingBottom: spacing.sm,
+    paddingBottom: spacing.xs,
   },
   sectionHeaderText: {
     color: c.textSecondary,
@@ -598,19 +762,13 @@ const useStyles = makeStyles((c) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.md,
+    minHeight: 44,
     paddingHorizontal: spacing.base,
     paddingVertical: spacing.md,
   },
   rowBody: {
     flex: 1,
     minWidth: 0,
-  },
-  avatar: {
-    width: 32,
-    height: 32,
-    borderRadius: radii.full,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   avatarText: {
     color: c.headerText,
@@ -623,10 +781,6 @@ const useStyles = makeStyles((c) => ({
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  personName: {
-    color: c.text,
-    fontSize: typography.fontSizes.base,
   },
   unreadDotSlot: {
     width: 8,
@@ -695,7 +849,9 @@ const useStyles = makeStyles((c) => ({
     textAlign: 'center',
   },
   retryButton: {
+    minHeight: 44,
     marginTop: spacing.sm,
+    marginHorizontal: spacing.base,
     borderWidth: 1,
     borderColor: c.border,
     borderRadius: radii.lg,

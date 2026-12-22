@@ -508,6 +508,25 @@
   .qm-rail-item::after { display: none; }
 }
 
+/* Settings lives in the rail footer on desktop (Superhuman Mail 64339eb3 pattern), so the top-bar gear is hidden there. */
+.qm-rail-foot {
+  display: grid;
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.qm-rail-settings {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+}
+
+@media (min-width: 768px) {
+  .qm-topbar-settings { display: none; }
+}
+
 .qm-rail-badge {
   position: absolute;
   top: 3px;

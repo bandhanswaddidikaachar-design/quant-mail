@@ -60,6 +60,16 @@ import {
   dockedKeyboardTop,
   keyboardOverlap,
 } from '../lib/compose-layout';
+import {
+  ComposeMode,
+  ccBlockStartsOpen,
+  collapsedAddressSummary,
+  composeTitle,
+  bodyAfterQuote,
+  bodyWithSignature,
+  hasSendableRecipient,
+  signatureSeed,
+} from '../lib/compose-header';
 import { countOutbox, enqueueOutboxItem, isOfflineError } from '../lib/offline-cache';
 import type { SendMailRequest } from '../lib/api-compose';
 import {
@@ -187,7 +197,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
   const [toInput, setToInput] = useState('');
   const [ccInput, setCcInput] = useState('');
   const [bccInput, setBccInput] = useState('');
-  const [showCcBcc, setShowCcBcc] = useState<boolean>((params.cc?.length ?? 0) > 0);
+  const [showCcBcc, setShowCcBcc] = useState<boolean>(ccBlockStartsOpen(params.cc));
   const [subject, setSubject] = useState<string>(params.subject ?? '');
   const [body, setBody] = useState<string>(params.body ?? '');
   const [selection, setSelection] = useState({ start: 0, end: 0 });
@@ -231,6 +241,10 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
   const saveChain = useRef<Promise<unknown>>(Promise.resolve());
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hydratedThread = useRef<string | null>(null);
+  // Signature block seeded into an untouched body; the reply quote is placed below it.
+  const seededSignature = useRef('');
+  // Quote inserted by thread hydration, so a later signature seed can go above it.
+  const hydratedQuote = useRef('');
   const draftThreadId = useRef<string | undefined>(params.threadId);
   const replyMeta = useRef<{ inReplyTo?: string; references: string[] }>({
     inReplyTo: params.inReplyTo,
@@ -417,11 +431,13 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         if (!current.subject) {
           setSubject(subjectWithPrefix(result.thread.subject || params.subject || '', forward ? 'Fwd' : 'Re'));
         }
-        if (!current.body.trim()) {
-          const quoted = forward ? quoteMessage(last) : `\n${quoteMessage(last)}`;
-          setBody(quoted);
-          setSelection({ start: 0, end: 0 });
-        }
+        const quoted = forward ? quoteMessage(last) : `\n${quoteMessage(last)}`;
+        const seed = seededSignature.current;
+        hydratedQuote.current = quoted;
+        seededSignature.current = '';
+        // Seeing the seed first in `latest` is not guaranteed, so merge against the live state.
+        if (bodyAfterQuote(current.body, seed, quoted) !== null) setSelection({ start: 0, end: 0 });
+        setBody((prev) => bodyAfterQuote(prev, seed, quoted) ?? prev);
         if (!forward) {
           const priorRefs = Array.isArray(last.references) ? last.references : [];
           replyMeta.current = {
@@ -920,6 +936,15 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         if (cancelled) return;
         const text = typeof prefs.signature === 'string' ? prefs.signature.trim() : '';
         setSignature(prefs.signatureEnabled === false ? '' : text);
+        // Apple Mail 23cc90b2 shows the signature already in a new message. Only an explicit
+        // signatureEnabled === true seeds it (the server default is off), and never into a reopened
+        // draft, a file reply or a body the user or a mailto link already filled in.
+        const seed = signatureSeed(text, prefs.signatureEnabled);
+        if (seed && !params.draftId && !params.fileIds?.length) {
+          seededSignature.current = seed;
+          // Functional update so a body typed or quoted since the last render is respected.
+          setBody((prev) => bodyWithSignature(prev, seed, hydratedQuote.current));
+        }
       })
       .catch(() => undefined);
     return () => {
@@ -1056,8 +1081,13 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
     );
   }
 
-  const canSend = !sending && !attaching && !toast && !!activeAccount && (to.length > 0 || toInput.trim().length > 0);
+  // Dimmed until a To address is valid (Apple Mail 23cc90b2); send() still names invalid ones.
+  const hasRecipient = hasSendableRecipient(to, toInput, isValidEmail);
+  const canSend = !sending && !attaching && !toast && !!activeAccount && hasRecipient;
   const multipleAccounts = accounts.length > 1;
+  const composeMode: ComposeMode = params.mode ?? (params.threadId || params.inReplyTo ? 'reply' : 'new');
+  const title = composeTitle(subject, composeMode);
+  const fromEmail = activeAccount?.email ?? (accountsLoaded ? 'No connected account' : 'Loading');
   const sideInsets = composeSideInsets(insets);
   const statusLabel = queuedOffline
     ? 'Saved to outbox'
@@ -1091,12 +1121,18 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
           <X size={22} color={colors.text} />
         </TouchableOpacity>
         <View style={styles.headerStatus}>
-          <Text
-            style={[styles.statusText, draftStatus === 'error' && styles.statusError]}
-            numberOfLines={1}
-          >
-            {statusLabel}
+          <Text style={styles.headerTitle} numberOfLines={1} accessibilityRole="header">
+            {title}
           </Text>
+          {statusLabel ? (
+            <Text
+              style={[styles.statusText, draftStatus === 'error' && styles.statusError]}
+              numberOfLines={1}
+              accessibilityLiveRegion="polite"
+            >
+              {statusLabel}
+            </Text>
+          ) : null}
         </View>
         <TouchableOpacity
           style={[styles.sendButton, !canSend && styles.sendPillDisabled]}
@@ -1106,6 +1142,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
           disabled={!canSend}
           accessibilityRole="button"
           accessibilityLabel={scheduledAt ? 'Schedule message' : 'Send message'}
+          accessibilityHint={!hasRecipient && !sending ? 'Add a valid recipient to send' : undefined}
           accessibilityState={{ disabled: !canSend, busy: sending }}
         >
           {sending ? (
@@ -1124,74 +1161,99 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
       >
-        <TouchableOpacity
-          style={styles.fromRow}
-          onPress={() => setAccountMenuOpen(true)}
-          disabled={!multipleAccounts || sending}
-          accessibilityRole={multipleAccounts ? 'button' : 'text'}
-          accessibilityLabel={`From ${activeAccount?.email ?? 'no account'}`}
-        >
-          <Text style={styles.fromLabel}>From</Text>
-          <Text style={styles.fromValue} numberOfLines={1}>
-            {activeAccount?.email ?? (accountsLoaded ? 'No connected account' : 'Loading')}
-          </Text>
-          {multipleAccounts ? <ChevronDown size={14} color={colors.muted} /> : null}
-        </TouchableOpacity>
-
-        <View style={styles.toRow}>
-          <View style={styles.toField}>
-            <RecipientField
-              label="To"
-              values={to}
-              onChange={(values) => {
-                touch();
-                setTo(values);
-              }}
-              input={toInput}
-              onInputChange={setToInput}
-              autoFocus={to.length === 0 && !params.threadId && !params.draftId}
-              disabled={sending}
-              suggest={suggestContacts}
-            />
-          </View>
-          <TouchableOpacity
-            style={styles.ccToggle}
-            onPress={() => setShowCcBcc((current) => !current)}
-            accessibilityRole="button"
-            accessibilityLabel={showCcBcc ? 'Hide Cc and Bcc' : 'Show Cc and Bcc'}
-          >
-            <Text style={styles.ccToggleText}>{showCcBcc ? 'Hide' : 'Cc/Bcc'}</Text>
-          </TouchableOpacity>
+        <View style={styles.addressRow}>
+          <RecipientField
+            label="To"
+            values={to}
+            onChange={(values) => {
+              touch();
+              setTo(values);
+            }}
+            input={toInput}
+            onInputChange={setToInput}
+            autoFocus={to.length === 0 && !params.threadId && !params.draftId}
+            disabled={sending}
+            suggest={suggestContacts}
+          />
         </View>
 
+        {/* Apple Mail 23cc90b2 / Gmail 12d32abb: Cc, Bcc and From fold into one row under To. */}
         {showCcBcc ? (
           <View>
-            <RecipientField
-              label="Cc"
-              values={cc}
-              onChange={(values) => {
-                touch();
-                setCc(values);
-              }}
-              input={ccInput}
-              onInputChange={setCcInput}
-              disabled={sending}
-              suggest={suggestContacts}
-            />
-            <RecipientField
-              label="Bcc"
-              values={bcc}
-              onChange={(values) => {
-                touch();
-                setBcc(values);
-              }}
-              input={bccInput}
-              onInputChange={setBccInput}
-              disabled={sending}
-              suggest={suggestContacts}
-            />
+            <View style={styles.addressRow}>
+              <RecipientField
+                label="Cc"
+                values={cc}
+                onChange={(values) => {
+                  touch();
+                  setCc(values);
+                }}
+                input={ccInput}
+                onInputChange={setCcInput}
+                disabled={sending}
+                suggest={suggestContacts}
+              />
+            </View>
+            <View style={styles.addressRow}>
+              <RecipientField
+                label="Bcc"
+                values={bcc}
+                onChange={(values) => {
+                  touch();
+                  setBcc(values);
+                }}
+                input={bccInput}
+                onInputChange={setBccInput}
+                disabled={sending}
+                suggest={suggestContacts}
+              />
+            </View>
+            <View style={[styles.fromRow, styles.addressRow]}>
+              <TouchableOpacity
+                style={styles.fromButton}
+                onPress={() => setAccountMenuOpen(true)}
+                disabled={!multipleAccounts || sending}
+                accessibilityRole={multipleAccounts ? 'button' : 'text'}
+                accessibilityLabel={`From ${activeAccount?.email ?? 'no account'}`}
+                accessibilityHint={multipleAccounts ? 'Choose the account to send from' : undefined}
+              >
+                <Text style={styles.fromLabel}>From</Text>
+                <Text style={styles.fromValue} numberOfLines={1}>
+                  {fromEmail}
+                </Text>
+                {multipleAccounts ? <ChevronDown size={16} color={colors.muted} /> : null}
+              </TouchableOpacity>
+              {cc.length === 0 && bcc.length === 0 && !ccInput.trim() && !bccInput.trim() ? (
+                <TouchableOpacity
+                  style={styles.iconButton}
+                  onPress={() => setShowCcBcc(false)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Hide Cc, Bcc and From"
+                >
+                  <View style={styles.flipped}>
+                    <ChevronDown size={16} color={colors.muted} />
+                  </View>
+                </TouchableOpacity>
+              ) : null}
+            </View>
           </View>
-        ) : null}
+        ) : (
+          <TouchableOpacity
+            style={[styles.fromRow, styles.addressRow]}
+            onPress={() => {
+              tick();
+              setShowCcBcc(true);
+            }}
+            disabled={sending}
+            accessibilityRole="button"
+            accessibilityLabel={`Show Cc, Bcc and From. Sending from ${activeAccount?.email ?? 'no account'}`}
+          >
+            <Text style={styles.collapsedSummary} numberOfLines={1}>
+              {collapsedAddressSummary(activeAccount?.email ?? null)}
+            </Text>
+            <ChevronDown size={16} color={colors.muted} />
+          </TouchableOpacity>
+        )}
 
         <View style={styles.subjectRow}>
           <TextInput
@@ -1670,7 +1732,15 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
   headerStatus: {
     flex: 1,
     minWidth: 0,
+    alignItems: 'center',
     paddingHorizontal: spacing.xs,
+  },
+  headerTitle: {
+    maxWidth: '100%',
+    color: colors.text,
+    fontSize: typography.fontSizes.md,
+    fontWeight: typography.fontWeights.semibold,
+    textAlign: 'center',
   },
   statusText: {
     color: colors.muted,
@@ -1752,6 +1822,14 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     minHeight: 44,
     paddingVertical: spacing.sm,
   },
+  fromButton: {
+    flex: 1,
+    minWidth: 0,
+    minHeight: MIN_TOUCH_TARGET,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+  },
   fromLabel: {
     width: 40,
     color: colors.muted,
@@ -1764,28 +1842,24 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     color: colors.text,
     fontSize: typography.fontSizes.base,
   },
-  toRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-  },
-  toField: {
-    flex: 1,
-  },
-  ccToggle: {
-    minHeight: 44,
+  addressRow: {
+    minHeight: MIN_TOUCH_TARGET,
     justifyContent: 'center',
-    paddingHorizontal: spacing.sm,
-  },
-  ccToggleText: {
-    color: colors.accent,
-    fontSize: typography.fontSizes.sm,
-    fontWeight: typography.fontWeights.semibold,
-  },
-  subjectRow: {
-    borderTopWidth: 1,
     borderBottomWidth: 1,
     borderColor: colors.borderSubtle,
-    marginTop: spacing.xs,
+  },
+  flipped: {
+    transform: [{ rotate: '180deg' }],
+  },
+  collapsedSummary: {
+    flex: 1,
+    minWidth: 0,
+    color: colors.muted,
+    fontSize: typography.fontSizes.base,
+  },
+  subjectRow: {
+    borderBottomWidth: 1,
+    borderColor: colors.borderSubtle,
   },
   subjectInput: {
     color: colors.text,

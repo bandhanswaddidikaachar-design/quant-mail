@@ -123,7 +123,7 @@ export default function CommandPalette({
               id: 'module-mail',
               label: 'Go to Mail',
               section: 'Workspace' as const,
-              hint: 'G M',
+              hint: '',
               icon: Mail,
               keywords: ['mail', 'inbox', 'email', 'go', 'navigate'],
               run: () => {
@@ -135,7 +135,7 @@ export default function CommandPalette({
               id: 'module-calendar',
               label: 'Go to Calendar',
               section: 'Workspace' as const,
-              hint: 'G C',
+              hint: '',
               icon: CalendarDays,
               keywords: ['calendar', 'events', 'schedule', 'agenda', 'go', 'navigate'],
               run: () => {
@@ -147,7 +147,7 @@ export default function CommandPalette({
               id: 'module-people',
               label: 'Go to People',
               section: 'Workspace' as const,
-              hint: 'G P',
+              hint: '',
               icon: Users,
               keywords: ['people', 'contacts', 'address book', 'go', 'navigate'],
               run: () => {
@@ -159,7 +159,7 @@ export default function CommandPalette({
               id: 'module-files',
               label: 'Go to Files',
               section: 'Workspace' as const,
-              hint: 'G F',
+              hint: '',
               icon: FolderOpen,
               keywords: ['files', 'attachments', 'documents', 'drive', 'go', 'navigate'],
               run: () => {
@@ -185,7 +185,7 @@ export default function CommandPalette({
         id: 'inbox',
         label: 'Go to Inbox',
         section: 'Quick Actions',
-        hint: 'G I',
+        hint: '',
         icon: Inbox,
         keywords: ['inbox', 'go', 'navigate', 'mailbox'],
         run: () => {
@@ -197,7 +197,7 @@ export default function CommandPalette({
         id: 'starred',
         label: 'Go to Starred',
         section: 'Quick Actions',
-        hint: 'G S',
+        hint: '',
         icon: Star,
         keywords: ['starred', 'flagged', 'important', 'go', 'star'],
         run: () => {
@@ -209,7 +209,7 @@ export default function CommandPalette({
         id: 'sent',
         label: 'Go to Sent',
         section: 'Quick Actions',
-        hint: 'G T',
+        hint: '',
         icon: Send,
         keywords: ['sent', 'outbox', 'go', 'navigate'],
         run: () => {
@@ -223,7 +223,7 @@ export default function CommandPalette({
               id: 'ask-quanty',
               label: 'Ask Quanty Assistant',
               section: 'Quick Actions' as const,
-              hint: 'Q',
+              hint: '',
               icon: Sparkles,
               keywords: ['quanty', 'ai', 'assistant', 'mcp', 'briefing', 'summarize', 'draft'],
               run: () => {
@@ -253,7 +253,7 @@ export default function CommandPalette({
         id: 'settings',
         label: 'Open Settings',
         section: 'Quick Actions',
-        hint: 'S',
+        hint: '',
         icon: Settings,
         keywords: ['settings', 'preferences', 'config', 'account', 'theme', 'aliases'],
         run: () => {
@@ -265,7 +265,7 @@ export default function CommandPalette({
         id: 'toggle-density',
         label: 'Toggle Density',
         section: 'Quick Actions',
-        hint: 'V D',
+        hint: '',
         icon: LayoutGrid,
         keywords: ['density', 'layout', 'compact', 'cozy', 'roomy', 'toggle'],
         run: () => {
@@ -277,7 +277,7 @@ export default function CommandPalette({
         id: 'mark-all-read',
         label: 'Mark all read',
         section: 'Quick Actions',
-        hint: 'Shift+I',
+        hint: '',
         icon: CheckCheck,
         keywords: ['mark', 'read', 'all', 'clear', 'unread'],
         run: () => {
@@ -289,7 +289,7 @@ export default function CommandPalette({
         id: 'drafts',
         label: 'Go to Drafts',
         section: 'Mailbox',
-        hint: 'G D',
+        hint: '',
         icon: FileEdit,
         keywords: ['drafts', 'unsent', 'go'],
         run: () => {
@@ -301,7 +301,7 @@ export default function CommandPalette({
         id: 'archive',
         label: 'Go to Archive',
         section: 'Mailbox',
-        hint: 'G A',
+        hint: '',
         icon: Archive,
         keywords: ['archive', 'archived', 'go'],
         run: () => {
@@ -313,7 +313,7 @@ export default function CommandPalette({
         id: 'spam',
         label: 'Go to Spam',
         section: 'Mailbox',
-        hint: 'G !',
+        hint: '',
         icon: ShieldAlert,
         keywords: ['spam', 'junk', 'phishing', 'go'],
         run: () => {
@@ -325,7 +325,7 @@ export default function CommandPalette({
         id: 'trash',
         label: 'Go to Trash',
         section: 'Mailbox',
-        hint: 'G #',
+        hint: '',
         icon: Trash2,
         keywords: ['trash', 'deleted', 'bin', 'go'],
         run: () => {

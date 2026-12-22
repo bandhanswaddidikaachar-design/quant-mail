@@ -1,0 +1,116 @@
+/* Suite search: scope chips, query highlight, result time, removable recent searches.
+   Loaded after shell.css; selectors are scoped under .qm-search-panel so they win on specificity. */
+
+.qm-search-panel .qm-search-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.qm-search-panel .qm-search-scope-chip {
+  min-height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.qm-search-panel .qm-search-scope-chip:hover {
+  color: var(--text);
+  background: var(--selected);
+}
+
+.qm-search-panel .qm-search-scope-chip.on {
+  border-color: var(--brand);
+  background: var(--brand);
+  color: var(--brand-text);
+}
+
+.qm-search-panel .qm-search-scope-chip:focus-visible,
+.qm-search-panel .qm-search-forget:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+.qm-search-panel .qm-search-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.qm-search-panel .qm-search-line .qm-search-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.qm-search-panel .qm-search-when {
+  flex: none;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.qm-search-panel .qm-search-mark {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--brand) 24%, transparent);
+  color: inherit;
+  font-weight: 600;
+}
+
+.qm-search-panel .qm-search-forget {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+}
+
+.qm-search-panel .qm-search-item:hover .qm-search-forget,
+.qm-search-panel .qm-search-item.active .qm-search-forget {
+  opacity: 1;
+}
+
+.qm-search-panel .qm-search-forget:hover {
+  background: var(--selected);
+  color: var(--text);
+}
+
+/* Touch screens have no hover and need 44px targets. */
+@media (hover: none), (pointer: coarse) {
+  .qm-search-panel .qm-search-scope-chip {
+    min-height: 44px;
+    padding: 0 16px;
+    font-size: 13px;
+  }
+
+  .qm-search-panel .qm-search-forget {
+    width: 44px;
+    height: 44px;
+    margin: -11px -10px -11px 0;
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qm-search-panel .qm-search-scope-chip {
+    transition: none;
+  }
+}

@@ -60,7 +60,8 @@ import {
 } from '@/lib/api-mail';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { dateGroupHeaders } from '@/lib/date-groups';
-import { nextRowIndex, rovingTabIndex, tabKeyTarget } from '@/lib/list-focus';
+import { compactCount, nextRowIndex, rovingTabIndex, tabKeyTarget } from '@/lib/list-focus';
+import { snoozeUndoGroups } from '@/lib/snooze-undo';
 import { undoGroupsFor } from '@/lib/mail-undo';
 import {
   finishMailGesture,
@@ -711,14 +712,17 @@ export default function MailList({
       operation: (id: string) => Promise<void>,
       message: string,
       clearSelection: boolean,
-      undo?: { target: MoveFolder; previousById: Map<string, string | null | undefined> },
+      undo?:
+        | { target: MoveFolder; previousById: Map<string, string | null | undefined> }
+        | { groups: Map<MoveFolder, string[]>; doneMessage: string },
     ): Promise<boolean> => {
       if (ids.length === 0 || batchBusy) return false;
       setBatchBusy(true);
       try {
         await Promise.all(ids.map((id) => operation(id)));
         if (undo) {
-          const groups = undoGroupsFor(undo.previousById, undo.target);
+          const groups = 'groups' in undo ? undo.groups : undoGroupsFor(undo.previousById, undo.target);
+          const doneMessage = 'groups' in undo ? undo.doneMessage : 'Move undone';
           if (groups.size > 0) {
             onNotify?.(
               message,
@@ -731,7 +735,7 @@ export default function MailList({
                       [...groups].flatMap(([folder, threadIds]) => threadIds.map((id) => moveThread(id, folder))),
                     );
                     unhideThreads(ids);
-                    onNotify?.('Move undone', 'ok');
+                    onNotify?.(doneMessage, 'ok');
                   } catch (cause) {
                     onNotify?.(apiErrorMessage(cause, 'Undo'), 'error');
                   } finally {
@@ -860,11 +864,15 @@ export default function MailList({
         minute: '2-digit',
       });
       hideThreads(ids);
+      const previousById = new Map<string, string | null | undefined>(
+        selectedThreads.map((thread) => [thread.threadId, thread.folder] as const),
+      );
       void runBatch(
         ids,
         (id) => snoozeThreadUntil(id, until.toISOString()),
         ids.length === 1 ? `Snoozed until ${label}` : `${ids.length} threads snoozed`,
         true,
+        { groups: snoozeUndoGroups(previousById), doneMessage: 'Snooze undone' },
       ).then((ok) => {
         if (!ok) unhideThreads(ids);
       });
@@ -1224,11 +1232,13 @@ export default function MailList({
       const until = snoozeTarget(preset);
       const label = until.toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' });
       hideThreads([threadId]);
-      void runBatch([threadId], (id) => snoozeThreadUntil(id, until.toISOString()), `Snoozed until ${label}`, false).then((ok) => {
+      const previous = displayThreads.find((thread) => thread.threadId === threadId)?.folder;
+      const undo = { groups: snoozeUndoGroups(new Map([[threadId, previous]])), doneMessage: 'Snooze undone' };
+      void runBatch([threadId], (id) => snoozeThreadUntil(id, until.toISOString()), `Snoozed until ${label}`, false, undo).then((ok) => {
         if (!ok) unhideThreads([threadId]);
       });
     },
-    [hideThreads, runBatch, unhideThreads],
+    [displayThreads, hideThreads, runBatch, unhideThreads],
   );
 
   const clearLongPress = useCallback(() => {
@@ -1861,9 +1871,9 @@ export default function MailList({
                         onClick={() => onFocusChange(tab.value)}
                       >
                         <span>{tab.label}</span>
-                        {typeof count === 'number' ? (
-                          <span className="focus-tab-count" aria-label={`${count} conversations`}>
-                            {count}
+                        {compactCount(count) !== null ? (
+                          <span className="focus-tab-count" aria-label={`${count} conversations`} title={`${count} conversations`}>
+                            {compactCount(count)}
                           </span>
                         ) : null}
                       </button>
@@ -1893,27 +1903,27 @@ export default function MailList({
               {onFiltersChange && filtersActive ? (
                 <div className="active-filter-strip" role="group" aria-label="Active filters">
                   {filters.unread ? (
-                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ unread: false })}>
+                    <button type="button" className="filter-chip on" aria-label="Remove Unread filter" onClick={() => updateFilters({ unread: false })}>
                       Unread <X size={11} aria-hidden />
                     </button>
                   ) : null}
                   {filters.hasAttachment ? (
-                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ hasAttachment: false })}>
+                    <button type="button" className="filter-chip on" aria-label="Remove Has files filter" onClick={() => updateFilters({ hasAttachment: false })}>
                       Has files <X size={11} aria-hidden />
                     </button>
                   ) : null}
                   {filters.flagged ? (
-                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ flagged: false })}>
+                    <button type="button" className="filter-chip on" aria-label="Remove Flagged filter" onClick={() => updateFilters({ flagged: false })}>
                       Flagged <X size={11} aria-hidden />
                     </button>
                   ) : null}
                   {filters.pinned ? (
-                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ pinned: false })}>
+                    <button type="button" className="filter-chip on" aria-label="Remove Pinned filter" onClick={() => updateFilters({ pinned: false })}>
                       Pinned <X size={11} aria-hidden />
                     </button>
                   ) : null}
                   {filters.mentions ? (
-                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ mentions: false })}>
+                    <button type="button" className="filter-chip on" aria-label="Remove @Mentions filter" onClick={() => updateFilters({ mentions: false })}>
                       @Mentions <X size={11} aria-hidden />
                     </button>
                   ) : null}
@@ -1921,6 +1931,7 @@ export default function MailList({
                     <button
                       type="button"
                       className="filter-chip on"
+                      aria-label={`Remove From: ${filters.from.trim()} filter`}
                       onClick={() => {
                         setFromDraft('');
                         updateFilters({ from: '' });
@@ -1930,7 +1941,7 @@ export default function MailList({
                     </button>
                   ) : null}
                   {filters.label ? (
-                    <button type="button" className="filter-chip on" onClick={() => updateFilters({ label: '' })}>
+                    <button type="button" className="filter-chip on" aria-label={`Remove ${resolveLabel(filters.label)?.name ?? filters.label} filter`} onClick={() => updateFilters({ label: '' })}>
                       {resolveLabel(filters.label)?.name ?? filters.label} <X size={11} aria-hidden />
                     </button>
                   ) : null}

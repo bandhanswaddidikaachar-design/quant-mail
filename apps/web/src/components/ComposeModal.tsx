@@ -41,7 +41,18 @@ import {
   type ComposeSendPayload,
   type ContactSuggestion,
 } from '@/lib/api-compose';
-import { buildReplyContext, findReplyTarget, invalidRecipients, minimizedBodyText, optionId, shouldAutosave } from '@/lib/compose-assist';
+import {
+  buildReplyContext,
+  findReplyTarget,
+  firstInvalidField,
+  minimizedBodyText,
+  optionId,
+  quickScheduleTime,
+  resolvedTimeLabel,
+  shouldAutosave,
+  trapFocusIndex,
+  type RecipientFieldName,
+} from '@/lib/compose-assist';
 import type { NotifyKind } from './ThreadView';
 import { ComposeQuantyBar } from './AiAssistBar';
 
@@ -90,6 +101,9 @@ type ScheduleMode = 'now' | 'plus1h' | 'tomorrow' | 'custom';
 type MenuName = 'send' | 'importance' | 'link' | null;
 
 const SLOT_DAYS = 7;
+
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [contenteditable="true"], [tabindex]:not([tabindex="-1"])';
 const SLOT_LIMIT = 6;
 
 /* ------------------------------------------------------------------ */
@@ -366,7 +380,8 @@ function RecipientField({ id, label, values, onChange, autoFocus, trailing, onSu
               } else if (event.key === 'Enter' || event.key === 'Tab') {
                 if (suggestions.length > 0 && text.trim()) {
                   event.preventDefault();
-                  pick(suggestions[active] ?? suggestions[0]);
+                  const choice = suggestions[active] ?? suggestions[0];
+                  if (choice) pick(choice);
                 } else if (text.trim()) {
                   event.preventDefault();
                   commit(text);
@@ -385,6 +400,7 @@ function RecipientField({ id, label, values, onChange, autoFocus, trailing, onSu
             aria-expanded={suggestions.length > 0}
             aria-autocomplete="list"
             aria-controls={`${id}-list`}
+            aria-invalid={values.some((value) => !isValidEmail(value)) || undefined}
             aria-activedescendant={suggestions.length > 0 ? optionId(id, active) : undefined}
           />
           {suggestions.length > 0 ? (
@@ -442,7 +458,8 @@ export default function ComposeModal({
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>('now');
   const [customSchedule, setCustomSchedule] = useState(() => toLocalInput(tomorrowAtNine()));
   const [importance, setImportance] = useState<ComposeImportance>('normal');
-  const [showCcBcc, setShowCcBcc] = useState(false);
+  const [showCc, setShowCc] = useState(false);
+  const [showBcc, setShowBcc] = useState(false);
   const [sending, setSending] = useState(false);
   const [busyAction, setBusyAction] = useState<'slots' | null>(null);
   /** Plain-text message being answered, sent to Quanty draft assist as replyContext. */
@@ -454,6 +471,8 @@ export default function ComposeModal({
   const [session, setSession] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [menu, setMenu] = useState<MenuName>(null);
+  /** Clock reading taken when the send menu opens, so the resolved times it shows stay put while it is open. */
+  const [menuNow, setMenuNow] = useState(() => new Date());
   const [expanded, setExpanded] = useState(false);
   const [minimized, setMinimized] = useState(false);
   const [confirmClose, setConfirmClose] = useState(false);
@@ -486,6 +505,24 @@ export default function ComposeModal({
   /** Synchronous guard so a second Send/Save before re-render is ignored. */
   const inFlightRef = useRef(false);
   const uid = useMemo(() => `qc-${Math.random().toString(36).slice(2, 8)}`, []);
+
+  /** Moves focus to a recipient input after React has rendered it. */
+  const focusField = useCallback(
+    (field: RecipientFieldName) => {
+      window.setTimeout(() => document.getElementById(`${uid}-${field}`)?.focus(), 0);
+    },
+    [uid],
+  );
+
+  /** Cc and Bcc open separately, each with its own link on the To row. */
+  const revealField = useCallback(
+    (field: RecipientFieldName) => {
+      if (field === 'cc') setShowCc(true);
+      if (field === 'bcc') setShowBcc(true);
+      focusField(field);
+    },
+    [focusField],
+  );
 
   const touch = useCallback(() => {
     touchedRef.current = true;
@@ -552,7 +589,8 @@ export default function ComposeModal({
     setScheduleMode('now');
     setCustomSchedule(toLocalInput(tomorrowAtNine()));
     setImportance('normal');
-    setShowCcBcc((prefill?.cc ?? []).length > 0 || (prefill?.bcc ?? []).length > 0);
+    setShowCc((prefill?.cc ?? []).length > 0);
+    setShowBcc((prefill?.bcc ?? []).length > 0);
     setError(null);
     setSending(false);
     setBusyAction(null);
@@ -654,8 +692,8 @@ export default function ComposeModal({
   }, [open]);
 
   const scheduledAt = useCallback((): string | undefined => {
-    if (scheduleMode === 'plus1h') return new Date(Date.now() + 3_600_000).toISOString();
-    if (scheduleMode === 'tomorrow') return tomorrowAtNine().toISOString();
+    if (scheduleMode === 'plus1h') return quickScheduleTime('plus1h', new Date()).toISOString();
+    if (scheduleMode === 'tomorrow') return quickScheduleTime('tomorrow', new Date()).toISOString();
     if (scheduleMode === 'custom') {
       const parsed = new Date(customSchedule);
       return Number.isNaN(parsed.getTime()) ? undefined : parsed.toISOString();
@@ -748,9 +786,10 @@ export default function ComposeModal({
       setError('Add at least one recipient.');
       return;
     }
-    const badAddress = invalidRecipients([...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])])[0];
-    if (badAddress) {
-      setError(`"${badAddress}" is not a valid email address.`);
+    const invalid = firstInvalidField({ to: payload.to, cc: payload.cc ?? [], bcc: payload.bcc ?? [] });
+    if (invalid) {
+      setError(`"${invalid.address}" is not a valid email address.`);
+      revealField(invalid.field);
       return;
     }
     if (payload.scheduledAt && new Date(payload.scheduledAt).getTime() <= Date.now()) {
@@ -796,7 +835,7 @@ export default function ComposeModal({
           },
         });
       } else if (outcome.kind === 'scheduled' || payload.scheduledAt) {
-        const when = payload.scheduledAt ? new Date(payload.scheduledAt).toLocaleString() : null;
+        const when = payload.scheduledAt ? resolvedTimeLabel(new Date(payload.scheduledAt), new Date()) : null;
         onSent(when ? `Scheduled for ${when}` : 'Scheduled');
       } else {
         onSent('Email sent');
@@ -808,7 +847,7 @@ export default function ComposeModal({
       inFlightRef.current = false;
       setSending(false);
     }
-  }, [buildPayload, onClose, onSent, sending]);
+  }, [buildPayload, onClose, onSent, revealField, sending]);
 
   sendRef.current = () => {
     void handleSend();
@@ -1010,13 +1049,7 @@ export default function ComposeModal({
   const scheduleLabel = (): string => {
     const iso = scheduledAt();
     if (!iso) return 'Pick a date and time';
-    return new Date(iso).toLocaleString(undefined, {
-      weekday: 'short',
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-    });
+    return resolvedTimeLabel(new Date(iso), new Date());
   };
 
   if (!open) return null;
@@ -1035,7 +1068,23 @@ export default function ComposeModal({
         className={`qc-window${dragging ? ' is-dragging' : ''}`}
         role="dialog"
         aria-label={title}
+        aria-modal={expanded && !minimized ? true : undefined}
         onKeyDown={(event) => {
+          // Popped out over the backdrop, the window is modal: Tab and Shift+Tab stay inside it.
+          // Docked in the corner it stays non-modal so the mailbox remains reachable.
+          if (event.key === 'Tab' && expanded && !minimized && rootRef.current) {
+            const focusable = Array.from(rootRef.current.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
+              (el) => el.offsetParent !== null,
+            );
+            const current = focusable.indexOf(document.activeElement as HTMLElement);
+            const atEdge = current === -1 || (event.shiftKey ? current === 0 : current === focusable.length - 1);
+            if (atEdge) {
+              event.preventDefault();
+              const next = trapFocusIndex(focusable.length, current, event.shiftKey);
+              if (next >= 0) focusable[next]?.focus();
+            }
+            return;
+          }
           if (event.key === 'Escape' && !event.defaultPrevented) {
             event.preventDefault();
             if (menu) setMenu(null);
@@ -1176,13 +1225,23 @@ export default function ComposeModal({
                 autoFocus={(prefill?.to ?? []).length === 0}
                 onSubmitShortcut={() => sendRef.current()}
                 trailing={
-                  <button type="button" className="qc-link-btn" onClick={() => setShowCcBcc((value) => !value)} aria-expanded={showCcBcc}>
-                    {showCcBcc ? 'Hide Cc and Bcc' : 'Cc and Bcc'}
-                  </button>
+                  showCc && showBcc ? undefined : (
+                    <span className="qc-cc-links">
+                      {showCc ? null : (
+                        <button type="button" className="qc-link-btn" onClick={() => revealField('cc')} aria-label="Add Cc recipients">
+                          Cc
+                        </button>
+                      )}
+                      {showBcc ? null : (
+                        <button type="button" className="qc-link-btn" onClick={() => revealField('bcc')} aria-label="Add Bcc recipients">
+                          Bcc
+                        </button>
+                      )}
+                    </span>
+                  )
                 }
               />
-              {showCcBcc ? (
-                <>
+              {showCc ? (
                   <RecipientField
                     id={`${uid}-cc`}
                     label="Cc"
@@ -1193,6 +1252,8 @@ export default function ComposeModal({
                     }}
                     onSubmitShortcut={() => sendRef.current()}
                   />
+              ) : null}
+              {showBcc ? (
                   <RecipientField
                     id={`${uid}-bcc`}
                     label="Bcc"
@@ -1203,11 +1264,14 @@ export default function ComposeModal({
                     }}
                     onSubmitShortcut={() => sendRef.current()}
                   />
-                </>
               ) : null}
 
               <div className="qc-row">
+                <label className="qc-row-label" htmlFor={`${uid}-subject`}>
+                  Subject
+                </label>
                 <input
+                  id={`${uid}-subject`}
                   className="qc-subject"
                   value={subject}
                   onChange={(event) => {
@@ -1216,7 +1280,6 @@ export default function ComposeModal({
                     setSubject(event.target.value);
                   }}
                   placeholder="Add a subject"
-                  aria-label="Subject"
                   spellCheck
                 />
               </div>
@@ -1427,7 +1490,10 @@ export default function ComposeModal({
                 <button
                   type="button"
                   className="qc-send-caret"
-                  onClick={() => setMenu((current) => (current === 'send' ? null : 'send'))}
+                  onClick={() => {
+                    setMenuNow(new Date());
+                    setMenu((current) => (current === 'send' ? null : 'send'));
+                  }}
                   aria-haspopup="menu"
                   aria-expanded={menu === 'send'}
                   aria-label="Schedule send options"
@@ -1448,12 +1514,13 @@ export default function ComposeModal({
                       checked={scheduleMode === 'plus1h'}
                       onRun={() => chooseSchedule('plus1h')}
                       label="In 1 hour"
+                      detail={resolvedTimeLabel(quickScheduleTime('plus1h', menuNow), menuNow)}
                     />
                     <MenuItem
                       checked={scheduleMode === 'tomorrow'}
                       onRun={() => chooseSchedule('tomorrow')}
                       label="Tomorrow morning"
-                      detail="9:00 AM"
+                      detail={resolvedTimeLabel(quickScheduleTime('tomorrow', menuNow), menuNow)}
                     />
                     <MenuItem
                       checked={scheduleMode === 'custom'}

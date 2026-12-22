@@ -1,11 +1,12 @@
 ﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Text, View } from 'react-native';
+import { Alert, Text, TouchableOpacity, View } from 'react-native';
 // Deep import: the package entry also exports Node-only modules (node:sqlite).
 import { sanitizeMailHtml } from '@quant-os/quant-mail/src/html-sanitizer';
 import { makeStyles } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { openExternalUrl, rn } from '../lib/mail-utils';
 import { FALLBACK_IMAGE_RATIO, MAX_IMAGE_HEIGHT, imageRatio, isTrackingPixel } from '../lib/html-image';
+import { quotedTailIndex, splitPlainQuoted } from '../lib/thread-reader';
 
 export interface HtmlMessageViewProps {
   html?: string | null;
@@ -381,6 +382,14 @@ function MessageImage({
   );
 }
 
+function blockPlainText(block: Block): string {
+  if (block.kind === 'paragraph' || block.kind === 'heading' || block.kind === 'list') {
+    return block.runs.map((run) => run.text).join('');
+  }
+  if (block.kind === 'code') return block.text;
+  return '';
+}
+
 export function HtmlMessageView({
   html,
   text,
@@ -389,20 +398,31 @@ export function HtmlMessageView({
   onOpenLink,
 }: HtmlMessageViewProps): React.ReactNode {
   const styles = useStyles();
+  const [showQuoted, setShowQuoted] = useState(false);
   const prepared = useMemo(() => {
     const source = (html ?? '').trim();
     if (!source) {
-      const blocks: Block[] = text.trim()
-        ? [{ kind: 'paragraph', runs: [{ text, style: {} }] }]
+      const split = splitPlainQuoted(text ?? '');
+      const blocks: Block[] = split.visible.trim()
+        ? [{ kind: 'paragraph', runs: [{ text: split.visible, style: {} }] }]
         : [];
-      return { document: { blocks, truncated: false }, blocked: 0 };
+      const folded: Block[] = split.quoted
+        ? [{ kind: 'paragraph', quote: true, runs: [{ text: split.quoted, style: {} }] }]
+        : [];
+      return { document: { blocks: [...blocks, ...folded], truncated: false }, blocked: 0, foldAt: split.quoted ? blocks.length : -1 };
     }
     const trackerScan = sanitizeMailHtml(source, { blockRemoteImages: false });
     const renderable = allowRemoteImages
       ? trackerScan
       : sanitizeMailHtml(source, { blockRemoteImages: true });
     const document = parseHtml(renderable.safeHtml ?? renderable.html ?? '');
-    return { document, blocked: trackerScan.blockedTrackersCount ?? trackerScan.blockedImages ?? 0 };
+    const foldAt = quotedTailIndex(
+      document.blocks.map((block) => ({
+        quote: block.kind === 'paragraph' && block.quote === true,
+        text: blockPlainText(block),
+      })),
+    );
+    return { document, blocked: trackerScan.blockedTrackersCount ?? trackerScan.blockedImages ?? 0, foldAt };
   }, [html, text, allowRemoteImages]);
 
   const blockedCallback = useRef<((count: number) => void) | undefined>(onBlockedImagesChange);
@@ -463,57 +483,78 @@ export function HtmlMessageView({
     );
   }
 
+  const renderBlock = (block: Block, index: number): React.ReactNode => {
+    if (block.kind === 'heading') {
+      return (
+        <Text key={index} selectable style={[styles.heading, headingStyle(block.level)]}>
+          {renderRuns(block.runs)}
+        </Text>
+      );
+    }
+    if (block.kind === 'paragraph') {
+      if (block.quote) {
+        return (
+          <View key={index} style={styles.quote}>
+            <Text selectable style={[styles.paragraph, styles.quoteText]}>
+              {renderRuns(block.runs)}
+            </Text>
+          </View>
+        );
+      }
+      return (
+        <Text key={index} selectable style={styles.paragraph}>
+          {renderRuns(block.runs)}
+        </Text>
+      );
+    }
+    if (block.kind === 'list') {
+      return (
+        <View key={index} style={styles.listRow}>
+          <Text style={styles.listMarker}>{block.marker}</Text>
+          <Text selectable style={[styles.paragraph, styles.listText]}>
+            {renderRuns(block.runs)}
+          </Text>
+        </View>
+      );
+    }
+    if (block.kind === 'code') {
+      return (
+        <View key={index} style={styles.codeBlock}>
+          <Text selectable style={styles.codeText}>
+            {block.text}
+          </Text>
+        </View>
+      );
+    }
+    if (block.kind === 'image') {
+      if (!allowRemoteImages) return null;
+      return <MessageImage key={`${index}-${block.uri}`} uri={block.uri} alt={block.alt} styles={styles} />;
+    }
+    return <View key={index} style={styles.divider} />;
+  };
+
+  const blocks = prepared.document.blocks;
+  const foldAt = prepared.foldAt;
+  const head = foldAt >= 0 ? blocks.slice(0, foldAt) : blocks;
+  const folded = foldAt >= 0 ? blocks.slice(foldAt) : [];
+
   return (
     <View style={styles.container}>
-      {prepared.document.blocks.map((block, index) => {
-        if (block.kind === 'heading') {
-          return (
-            <Text key={index} selectable style={[styles.heading, headingStyle(block.level)]}>
-              {renderRuns(block.runs)}
-            </Text>
-          );
-        }
-        if (block.kind === 'paragraph') {
-          if (block.quote) {
-            return (
-              <View key={index} style={styles.quote}>
-                <Text selectable style={[styles.paragraph, styles.quoteText]}>
-                  {renderRuns(block.runs)}
-                </Text>
-              </View>
-            );
-          }
-          return (
-            <Text key={index} selectable style={styles.paragraph}>
-              {renderRuns(block.runs)}
-            </Text>
-          );
-        }
-        if (block.kind === 'list') {
-          return (
-            <View key={index} style={styles.listRow}>
-              <Text style={styles.listMarker}>{block.marker}</Text>
-              <Text selectable style={[styles.paragraph, styles.listText]}>
-                {renderRuns(block.runs)}
-              </Text>
-            </View>
-          );
-        }
-        if (block.kind === 'code') {
-          return (
-            <View key={index} style={styles.codeBlock}>
-              <Text selectable style={styles.codeText}>
-                {block.text}
-              </Text>
-            </View>
-          );
-        }
-        if (block.kind === 'image') {
-          if (!allowRemoteImages) return null;
-          return <MessageImage key={`${index}-${block.uri}`} uri={block.uri} alt={block.alt} styles={styles} />;
-        }
-        return <View key={index} style={styles.divider} />;
-      })}
+      {head.map((block, index) => renderBlock(block, index))}
+      {folded.length > 0 ? (
+        <>
+          <TouchableOpacity
+            style={styles.quoteToggle}
+            onPress={() => setShowQuoted((value) => !value)}
+            accessibilityRole="button"
+            accessibilityLabel={showQuoted ? 'Hide quoted text' : 'Show quoted text'}
+            accessibilityState={{ expanded: showQuoted }}
+          >
+            <Text style={styles.quoteToggleText}>{showQuoted ? 'Hide quoted text' : '••• Show quoted text'}</Text>
+          </TouchableOpacity>
+          {showQuoted ? folded.map((block, index) => renderBlock(block, head.length + index)) : null}
+        </>
+      ) : null}
       {prepared.document.truncated ? (
         <Text style={styles.truncated}>Message truncated for performance.</Text>
       ) : null}
@@ -553,6 +594,17 @@ const useStyles = makeStyles((colors) => ({
   link: {
     color: colors.accent,
     textDecorationLine: 'underline',
+  },
+  quoteToggle: {
+    minHeight: 44,
+    alignSelf: 'flex-start',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.xs,
+  },
+  quoteToggleText: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
   },
   quote: {
     borderLeftWidth: 3,

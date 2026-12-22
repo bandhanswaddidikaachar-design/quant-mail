@@ -4,10 +4,14 @@ import {
   buildReplyContext,
   findReplyTarget,
   htmlToPlainText,
+  firstInvalidField,
   invalidRecipients,
   minimizedBodyText,
   optionId,
+  quickScheduleTime,
+  resolvedTimeLabel,
   shouldAutosave,
+  trapFocusIndex,
 } from './compose-assist';
 
 const message = {
@@ -75,6 +79,55 @@ describe('combobox and recipients', () => {
 
   it('lists invalid addresses', () => {
     expect(invalidRecipients(['a@b.co', 'nope', 'x@y'])).toEqual(['nope', 'x@y']);
+  });
+});
+
+describe('firstInvalidField', () => {
+  it('returns null when every address is valid', () => {
+    expect(firstInvalidField({ to: ['a@b.co'], cc: ['c@d.co'], bcc: [] })).toBeNull();
+  });
+
+  it('checks To, then Cc, then Bcc', () => {
+    expect(firstInvalidField({ to: ['a@b.co'], cc: ['bad-cc'], bcc: ['bad-bcc'] })).toEqual({ field: 'cc', address: 'bad-cc' });
+    expect(firstInvalidField({ to: ['bad-to'], cc: ['bad-cc'], bcc: [] })).toEqual({ field: 'to', address: 'bad-to' });
+    expect(firstInvalidField({ to: [], cc: [], bcc: ['x@y'] })).toEqual({ field: 'bcc', address: 'x@y' });
+  });
+});
+
+describe('quick schedule times', () => {
+  const now = new Date(2026, 11, 23, 15, 45);
+
+  it('resolves one hour from now and tomorrow at 9:00 local time', () => {
+    expect(quickScheduleTime('plus1h', now).getTime()).toBe(now.getTime() + 3_600_000);
+    const tomorrow = quickScheduleTime('tomorrow', now);
+    expect([tomorrow.getFullYear(), tomorrow.getMonth(), tomorrow.getDate(), tomorrow.getHours(), tomorrow.getMinutes()]).toEqual([2026, 11, 24, 9, 0]);
+  });
+
+  it('rolls over month and year ends', () => {
+    const t = quickScheduleTime('tomorrow', new Date(2026, 11, 31, 23, 30));
+    expect([t.getFullYear(), t.getMonth(), t.getDate(), t.getHours()]).toEqual([2027, 0, 1, 9]);
+  });
+
+  it('labels today, tomorrow with weekday, and later dates with month and day', () => {
+    expect(resolvedTimeLabel(new Date(2026, 11, 23, 16, 45), now, 'en-US')).toBe('Today, 4:45 PM');
+    expect(resolvedTimeLabel(new Date(2026, 11, 24, 9, 0), now, 'en-US')).toBe('Tomorrow, Thu 9:00 AM');
+    expect(resolvedTimeLabel(new Date(2026, 11, 26, 9, 0), now, 'en-US')).toBe('Sat, Dec 26, 9:00 AM');
+  });
+
+  it('says Tomorrow when one hour from late evening crosses midnight', () => {
+    const late = new Date(2026, 11, 23, 23, 30);
+    expect(resolvedTimeLabel(quickScheduleTime('plus1h', late), late, 'en-US')).toBe('Tomorrow, Thu 12:30 AM');
+  });
+});
+
+describe('trapFocusIndex', () => {
+  it('wraps forward and backward and enters from outside', () => {
+    expect(trapFocusIndex(3, 2, false)).toBe(0);
+    expect(trapFocusIndex(3, 0, true)).toBe(2);
+    expect(trapFocusIndex(3, 1, false)).toBe(2);
+    expect(trapFocusIndex(3, -1, false)).toBe(0);
+    expect(trapFocusIndex(3, -1, true)).toBe(2);
+    expect(trapFocusIndex(0, -1, false)).toBe(-1);
   });
 });
 

@@ -61,7 +61,6 @@ export function SubScreenShell({
           onPress={onBack}
           accessibilityRole="button"
           accessibilityLabel="Back"
-          hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
         >
           <ChevronLeft size={24} color={colors.textSecondary} />
         </TouchableOpacity>
@@ -74,12 +73,12 @@ export function SubScreenShell({
               <ActivityIndicator size="small" color={colors.accent} />
             ) : (
               <TouchableOpacity
+                style={styles.doneHit}
                 onPress={onDone}
                 disabled={doneDisabled}
                 accessibilityRole="button"
                 accessibilityLabel={doneLabel}
                 accessibilityState={{ disabled: doneDisabled }}
-                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
               >
                 <Check size={22} color={doneDisabled ? colors.textDisabled : colors.accent} />
               </TouchableOpacity>
@@ -109,14 +108,20 @@ const useStyles = makeStyles((c) => ({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: spacing.base,
-    paddingVertical: spacing.md,
+    paddingVertical: spacing.xs,
     backgroundColor: c.surface,
     borderBottomWidth: 1,
     borderBottomColor: c.borderSubtle,
   },
   headerSide: {
     width: 56,
-    minHeight: 28,
+    minHeight: 44,
+    justifyContent: 'center',
+  },
+  doneHit: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'flex-end',
     justifyContent: 'center',
   },
   headerRight: {
@@ -177,6 +182,8 @@ export const useFieldStyles = makeStyles((c) => ({
     gap: spacing.sm,
   },
   chip: {
+    minHeight: 44,
+    justifyContent: 'center',
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.sm,
     borderRadius: radii.full,

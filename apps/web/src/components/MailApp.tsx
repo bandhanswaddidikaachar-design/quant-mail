@@ -2242,7 +2242,7 @@ export default function MailApp() {
         }
       />
       <div className="qm-suite-body" data-docked={docked || undefined}>
-        <AppRail active={view} onSelect={(next) => navigateModule(next)} badges={{ mail: counts.inboxUnread }} />
+        <AppRail active={view} onSelect={(next) => navigateModule(next)} badges={{ mail: counts.inboxUnread }} onOpenSettings={() => openSettings()} />
         <main className="qm-suite-main">
           {view === 'calendar' ? <CalendarApp {...suiteProps} /> : null}
           {view === 'people' ? <PeopleApp {...suiteProps} /> : null}

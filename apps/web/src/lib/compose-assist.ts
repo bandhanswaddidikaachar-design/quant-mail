@@ -72,6 +72,48 @@ export function invalidRecipients(values: readonly string[]): string[] {
   return values.filter((value) => !isValidEmail(value));
 }
 
+export type RecipientFieldName = 'to' | 'cc' | 'bcc';
+
+export type QuickSchedule = 'plus1h' | 'tomorrow';
+
+/** The send time a quick schedule option resolves to: one hour from now, or tomorrow at 9:00 local time. */
+export function quickScheduleTime(mode: QuickSchedule, now: Date): Date {
+  if (mode === 'plus1h') return new Date(now.getTime() + 3_600_000);
+  const date = new Date(now);
+  date.setDate(date.getDate() + 1);
+  date.setHours(9, 0, 0, 0);
+  return date;
+}
+
+/** "Today, 3:45 PM", "Tomorrow, Thu 9:00 AM" or "Fri, Jan 3, 9:00 AM": the day word plus a clock time. */
+export function resolvedTimeLabel(when: Date, now: Date, locale?: string): string {
+  const time = new Intl.DateTimeFormat(locale, { hour: 'numeric', minute: '2-digit' }).format(when);
+  const dayStart = (value: Date) => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
+  const days = Math.round((dayStart(when) - dayStart(now)) / 86_400_000);
+  if (days === 0) return `Today, ${time}`;
+  if (days === 1) return `Tomorrow, ${new Intl.DateTimeFormat(locale, { weekday: 'short' }).format(when)} ${time}`;
+  return `${new Intl.DateTimeFormat(locale, { weekday: 'short', month: 'short', day: 'numeric' }).format(when)}, ${time}`;
+}
+
+/** Index to focus after Tab or Shift+Tab inside a trapped panel, wrapping at both ends. -1 means nothing focusable. */
+export function trapFocusIndex(count: number, current: number, backwards: boolean): number {
+  if (count <= 0) return -1;
+  if (current < 0) return backwards ? count - 1 : 0;
+  if (backwards) return current === 0 ? count - 1 : current - 1;
+  return current === count - 1 ? 0 : current + 1;
+}
+
+/** First invalid address in To, then Cc, then Bcc, so Send can focus the field that holds it. */
+export function firstInvalidField(
+  fields: Readonly<Record<RecipientFieldName, readonly string[]>>,
+): { field: RecipientFieldName; address: string } | null {
+  for (const field of ['to', 'cc', 'bcc'] as const) {
+    const address = invalidRecipients(fields[field])[0];
+    if (address !== undefined) return { field, address };
+  }
+  return null;
+}
+
 /** Autosave runs only for unsaved edits with content, never while another save or a send is running, and never after close. */
 export function shouldAutosave(state: {
   dirty: boolean;

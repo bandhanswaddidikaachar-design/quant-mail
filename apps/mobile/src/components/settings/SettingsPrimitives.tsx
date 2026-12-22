@@ -6,11 +6,13 @@ import { radii, spacing, typography } from '../../theme/spacing';
 
 export interface SettingsSectionProps {
   title?: string;
+  /** One-line explanation under the section title (Wealthsimple / Manus section descriptions). */
+  description?: string;
   children: React.ReactNode;
   footer?: string;
 }
 
-export function SettingsSection({ title, children, footer }: SettingsSectionProps): React.ReactNode {
+export function SettingsSection({ title, description, children, footer }: SettingsSectionProps): React.ReactNode {
   const styles = useStyles();
   return (
     <View style={styles.sectionWrap}>
@@ -19,6 +21,7 @@ export function SettingsSection({ title, children, footer }: SettingsSectionProp
           {title}
         </Text>
       ) : null}
+      {description ? <Text style={styles.sectionDescription}>{description}</Text> : null}
       <View style={styles.sectionCard}>{children}</View>
       {footer ? <Text style={styles.sectionFooter}>{footer}</Text> : null}
     </View>
@@ -105,8 +108,9 @@ export function ObsidianSwitch({
 }: ObsidianSwitchProps): React.ReactNode {
   const styles = useStyles();
   return (
+    // The visible track stays 46x28; the touchable is 52x44 so the tap target meets 44pt.
     <TouchableOpacity
-      style={[styles.switchTrack, value ? styles.switchTrackOn : styles.switchTrackOff, disabled && styles.rowDisabled]}
+      style={[styles.switchHit, disabled && styles.rowDisabled]}
       onPress={() => onValueChange(!value)}
       disabled={disabled}
       activeOpacity={0.8}
@@ -114,7 +118,9 @@ export function ObsidianSwitch({
       accessibilityLabel={accessibilityLabel}
       accessibilityState={{ checked: value, disabled }}
     >
-      <View style={[styles.switchThumb, value ? styles.switchThumbOn : styles.switchThumbOff]} />
+      <View style={[styles.switchTrack, value ? styles.switchTrackOn : styles.switchTrackOff]}>
+        <View style={[styles.switchThumb, value ? styles.switchThumbOn : styles.switchThumbOff]} />
+      </View>
     </TouchableOpacity>
   );
 }
@@ -147,7 +153,6 @@ export function SheetHeader({
         onPress={onClose}
         accessibilityRole="button"
         accessibilityLabel="Close"
-        hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
       >
         <X size={20} color={colors.textSecondary} />
       </TouchableOpacity>
@@ -160,11 +165,12 @@ export function SheetHeader({
             <ActivityIndicator size="small" color={colors.accent} />
           ) : (
             <TouchableOpacity
+              style={styles.sheetActionHit}
               onPress={onAction}
               disabled={actionDisabled}
               accessibilityRole="button"
+              accessibilityLabel={actionLabel}
               accessibilityState={{ disabled: actionDisabled }}
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             >
               <Text style={[styles.sheetAction, actionDisabled && styles.sheetActionDisabled]}>{actionLabel}</Text>
             </TouchableOpacity>
@@ -196,9 +202,9 @@ export function InlineState({ loading, error, empty, onRetry }: InlineStateProps
   if (error) {
     return (
       <View style={styles.stateWrap}>
-        <Text style={styles.stateError}>{error}</Text>
+        <Text style={styles.stateError} accessibilityRole="alert" accessibilityLiveRegion="polite">{error}</Text>
         {onRetry ? (
-          <TouchableOpacity onPress={onRetry} accessibilityRole="button" style={styles.stateRetry}>
+          <TouchableOpacity onPress={onRetry} accessibilityRole="button" accessibilityLabel="Try again" style={styles.stateRetry}>
             <Text style={styles.stateRetryText}>Try again</Text>
           </TouchableOpacity>
         ) : null}
@@ -226,6 +232,14 @@ const useStyles = makeStyles((c) => ({
     marginBottom: spacing.sm,
     paddingHorizontal: spacing.xs,
   },
+  sectionDescription: {
+    fontSize: typography.fontSizes.xs,
+    color: c.muted,
+    lineHeight: typography.lineHeights.xs,
+    marginTop: -spacing.xs,
+    marginBottom: spacing.sm,
+    paddingHorizontal: spacing.xs,
+  },
   sectionCard: {
     backgroundColor: c.surface,
     borderRadius: radii.lg,
@@ -243,7 +257,7 @@ const useStyles = makeStyles((c) => ({
     alignItems: 'center',
     paddingHorizontal: spacing.base,
     paddingVertical: spacing.md,
-    minHeight: 48,
+    minHeight: 52,
   },
   rowDivider: {
     borderBottomWidth: 1,
@@ -289,6 +303,12 @@ const useStyles = makeStyles((c) => ({
     color: c.muted,
     maxWidth: 160,
   },
+  switchHit: {
+    minWidth: 52,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   switchTrack: {
     width: 46,
     height: 28,
@@ -326,7 +346,13 @@ const useStyles = makeStyles((c) => ({
   },
   sheetHeaderSide: {
     width: 64,
-    minHeight: 28,
+    minHeight: 44,
+    justifyContent: 'center',
+  },
+  sheetActionHit: {
+    minHeight: 44,
+    minWidth: 44,
+    alignItems: 'flex-end',
     justifyContent: 'center',
   },
   sheetHeaderRight: {
@@ -364,7 +390,8 @@ const useStyles = makeStyles((c) => ({
   },
   stateRetry: {
     marginTop: spacing.sm,
-    paddingVertical: spacing.xs,
+    minHeight: 44,
+    justifyContent: 'center',
     paddingHorizontal: spacing.md,
   },
   stateRetryText: {

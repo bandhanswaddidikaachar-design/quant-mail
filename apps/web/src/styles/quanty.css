@@ -180,3 +180,71 @@
 @media (max-width: 767px) {
   .qm-quanty-stop-inline { min-height: 44px; }
 }
+
+/* Wave 63: structured assistant replies (headings, numbered lists, code, safe links), as in the
+   Superhuman Ask AI panel: section headings, short paragraphs, bullets, one action row per reply. */
+.qm-chat-prose .qm-chat-heading {
+  margin: 4px 0 0;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.4;
+  color: var(--text);
+}
+.qm-chat-prose h4.qm-chat-heading { font-size: 13px; color: var(--muted); }
+.qm-chat-prose ol {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.qm-chat-prose li::marker { color: var(--muted); }
+.qm-chat-prose strong { font-weight: 650; }
+.qm-chat-prose a {
+  color: var(--brand-hover);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  overflow-wrap: anywhere;
+}
+.qm-chat-prose .qm-chat-code {
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--card-raised);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+}
+.qm-chat-prose .qm-chat-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-soft);
+  background: var(--card-raised);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 280px;
+  overflow: auto;
+}
+.qm-chat-prose .qm-chat-rule {
+  width: 100%;
+  margin: 2px 0;
+  border: 0;
+  border-top: 1px solid var(--border-soft);
+}
+
+/* One quiet action row under each reply (Copy). Visible on keyboard focus, not only on hover. */
+.qm-chat-reply-tools {
+  display: flex;
+  gap: 2px;
+  margin-top: -2px;
+}
+.qm-quanty-drawer .qm-chat-reply-tool {
+  width: 32px;
+  height: 32px;
+  color: var(--muted);
+}
+.qm-quanty-drawer .qm-chat-reply-tool:hover { color: var(--text); }
+@media (max-width: 767px) {
+  .qm-quanty-drawer .qm-chat-reply-tool { width: 44px; height: 44px; }
+}

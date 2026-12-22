@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   INBOX_DISMISSALS_KEY, createMutationLock, undoConflicts, STATUS_DISMISS_MS, applyLabelChange, batchLabel, buildUndoItems, dismissAnnouncement,
   dismissStatus, emptyDismissals, forgetStatus, isStatusDismissed, labelChange, labelState, loadDismissals,
-  mapBatch, moveNotice, moveTargets, parseDismissals, saveDismissals, shouldStarAll,
+  mapBatch, moveNotice, moveTargets, parseDismissals, saveDismissals, selectionAnnouncement, shouldStarAll,
+  updatedCaption,
 } from '../apps/mobile/src/lib/inbox-triage.js';
 
 const NOW = 1_700_000_000_000;
@@ -194,5 +195,33 @@ describe('batch label', () => {
     expect(applyLabelChange(['keep', 'lbl_1'], { add: ['LBL_1'] })).toEqual(['keep', 'lbl_1']);
     expect(applyLabelChange(['keep', 'lbl_1', 'Work'], labelChange('all', work))).toEqual(['keep']);
     expect(applyLabelChange(undefined, { add: ['a'], remove: ['a'] })).toEqual([]);
+  });
+});
+
+describe('freshness caption and selection announcement', () => {
+  const T = 1_700_000_000_000;
+  it('is empty before the first successful load', () => {
+    expect(updatedCaption(null, T)).toBeNull();
+    expect(updatedCaption(Number.NaN, T)).toBeNull();
+  });
+
+  it('steps from just now to minutes, hours and a day', () => {
+    expect(updatedCaption(T, T)).toBe('Updated just now');
+    expect(updatedCaption(T, T + 59_999)).toBe('Updated just now');
+    expect(updatedCaption(T, T + 60_000)).toBe('Updated 1 min ago');
+    expect(updatedCaption(T, T + 59 * 60_000)).toBe('Updated 59 min ago');
+    expect(updatedCaption(T, T + 60 * 60_000)).toBe('Updated 1 h ago');
+    expect(updatedCaption(T, T + 24 * 3_600_000)).toBe('Updated over a day ago');
+  });
+
+  it('treats a clock that moved backwards as just now', () => {
+    expect(updatedCaption(T, T - 5_000)).toBe('Updated just now');
+  });
+
+  it('announces counts and the select-all state', () => {
+    expect(selectionAnnouncement(1, 10)).toBe('1 conversation selected');
+    expect(selectionAnnouncement(3, 10)).toBe('3 conversations selected');
+    expect(selectionAnnouncement(10, 10)).toBe('All 10 conversations selected');
+    expect(selectionAnnouncement(1, 1)).toBe('1 conversation selected');
   });
 });

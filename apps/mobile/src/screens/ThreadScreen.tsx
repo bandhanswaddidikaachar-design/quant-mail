@@ -93,11 +93,19 @@ import {
   senderAddressOf,
   senderNameOf,
   snoozePresets,
-  subjectWithPrefix,
   threadMessages,
 } from '../lib/mail-utils';
 import type { SnoozePreset } from '../lib/mail-utils';
 import { HtmlMessageView } from '../components/HtmlMessageView';
+import {
+  composeParamsFor,
+  contentBottomPadding,
+  folderDisplayName,
+  initialExpandedKeys,
+  isExpanded,
+  overridesForAll,
+  toggledOverrides,
+} from '../lib/thread-reader';
 
 type EditorNavigator = (screen: 'EventEditor', params?: RootStackParamList['EventEditor']) => void;
 
@@ -214,6 +222,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   const [quantyOpen, setQuantyOpen] = useState(false);
   const [copiedOtp, setCopiedOtp] = useState<string | null>(null);
   const [openingAttachment, setOpeningAttachment] = useState<string | null>(null);
+  const [dockHeight, setDockHeight] = useState(0);
   const [eventStates, setEventStates] = useState<Record<string, EventAddState>>({});
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -361,6 +370,14 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
 
   const latestIndex = messages.length - 1;
 
+  const messageKeyOf = (message: Message, index: number): string =>
+    message.id || message.messageId || `message-${index}`;
+
+  const defaultExpanded = useMemo(
+    () => initialExpandedKeys(messages.map((message, index) => ({ key: messageKeyOf(message, index), unread: message.unread }))),
+    [messages],
+  );
+
   const blockedTotal = useMemo(
     () => Object.values(blockedCounts).reduce((sum, count) => sum + count, 0),
     [blockedCounts],
@@ -371,7 +388,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   const labelChips = useMemo(() => {
     if (!thread) return [];
     const chips: Array<{ key: string; text: string; color: string }> = [
-      { key: 'folder', text: thread.folder, color: colors.textSecondary },
+      { key: 'folder', text: folderDisplayName(thread.folder), color: colors.textSecondary },
     ];
     if (thread.category) {
       chips.push({
@@ -381,7 +398,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
       });
     }
     if (thread.flagged) {
-      chips.push({ key: 'flag', text: 'STARRED', color: colors.warning });
+      chips.push({ key: 'flag', text: 'Starred', color: colors.warning });
     }
     if (thread.pinned) {
       chips.push({ key: 'pin', text: 'PINNED', color: colors.accent });
@@ -418,15 +435,15 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     setBlockedCounts((current) => (current[messageId] === count ? current : { ...current, [messageId]: count }));
   };
 
-  const isMessageExpanded = (key: string, index: number): boolean =>
-    expandedMessages[key] ?? index === latestIndex;
+  const isMessageExpanded = (key: string): boolean => isExpanded(key, expandedMessages, defaultExpanded);
 
-  const toggleMessage = (key: string, index: number) => {
-    setExpandedMessages((current) => ({
-      ...current,
-      [key]: !(current[key] ?? index === latestIndex),
-    }));
+  const toggleMessage = (key: string) => {
+    setExpandedMessages((current) => toggledOverrides(key, current, defaultExpanded));
   };
+
+  const allKeys = messages.map((message, index) => messageKeyOf(message, index));
+  const allExpanded = allKeys.length > 0 && allKeys.every((key) => isMessageExpanded(key));
+  const setAllExpanded = (expanded: boolean) => setExpandedMessages(overridesForAll(allKeys, expanded));
 
   const toggleRecipients = (key: string) => {
     setExpandedRecipients((current) => ({ ...current, [key]: !current[key] }));
@@ -673,42 +690,41 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     ]);
   };
 
-  const composeFromThread = (mode: 'reply' | 'replyAll' | 'forward', replyBody?: string) => {
+  /** Reply / Reply all / Forward for one message (defaults to the latest). Uses that message's ids and recipients. */
+  const composeFromThread = (mode: 'reply' | 'replyAll' | 'forward', replyBody?: string, target?: Message) => {
     if (!thread) return;
-    const last = messages[messages.length - 1];
-    const base = {
-      threadId: thread.threadId,
-      accountId: selectedAccountId ?? thread.accountIds?.[0],
-      inReplyTo: last?.messageId,
-      subject: subjectWithPrefix(thread.subject, mode === 'forward' ? 'Fwd' : 'Re'),
-      references: last ? [...(last.references ?? []), last.messageId].filter(Boolean) : [],
+    const message = target ?? messages[messages.length - 1];
+    const params = composeParamsFor(
       mode,
-    };
-    if (mode === 'forward') {
-      navigation.navigate('Compose', {
-        ...base,
-        to: [],
-        body: last ? quoteMessage(last) : '',
-      });
-      return;
-    }
-    const sender = last ? senderAddressOf(last) : thread.primarySender;
-    if (mode === 'replyAll' && last) {
-      const self = accounts.map((account) => account.email.toLowerCase());
-      const cc = Array.from(new Set([...recipientListOf(last), ...ccListOf(last)])).filter(
-        (address) =>
-          address &&
-          !self.includes(address.toLowerCase()) &&
-          address.toLowerCase() !== sender.toLowerCase(),
-      );
-      navigation.navigate('Compose', { ...base, to: sender ? [sender] : [], cc });
-      return;
-    }
-    navigation.navigate('Compose', {
-      ...base,
-      to: sender ? [sender] : [],
-      ...(replyBody ? { body: replyBody } : {}),
-    });
+      message
+        ? {
+            messageId: message.messageId,
+            references: message.references,
+            sender: senderAddressOf(message),
+            to: recipientListOf(message),
+            cc: ccListOf(message),
+            quoted: quoteMessage(message),
+          }
+        : { sender: thread.primarySender ?? '', to: [], cc: [], quoted: '' },
+      {
+        threadId: thread.threadId,
+        subject: thread.subject,
+        accountId: selectedAccountId ?? thread.accountIds?.[0],
+        selfAddresses: accounts.map((account) => account.email),
+      },
+      replyBody,
+    );
+    navigation.navigate('Compose', params);
+  };
+
+  const openMessageMenu = (message: Message) => {
+    const sender = senderNameOf(message);
+    Alert.alert(`Message from ${sender}`, undefined, [
+      { text: 'Reply', onPress: () => composeFromThread('reply', undefined, message) },
+      { text: 'Reply all', onPress: () => composeFromThread('replyAll', undefined, message) },
+      { text: 'Forward', onPress: () => composeFromThread('forward', undefined, message) },
+      { text: 'Cancel', style: 'cancel' },
+    ]);
   };
 
 
@@ -746,7 +762,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             accessibilityRole="button"
             accessibilityLabel="Delete"
           >
-            <Trash2 size={20} color={colors.danger} />
+            <Trash2 size={20} color={colors.textSecondary} />
           </TouchableOpacity>
           <TouchableOpacity
             style={styles.topIcon}
@@ -878,8 +894,8 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   ];
 
   const renderMessage = (message: Message, index: number) => {
-    const key = message.id || message.messageId || `message-${index}`;
-    const expanded = isMessageExpanded(key, index);
+    const key = messageKeyOf(message, index);
+    const expanded = isMessageExpanded(key);
     const sender = senderNameOf(message);
     const address = senderAddressOf(message);
     const date = messageDateOf(message);
@@ -896,10 +912,11 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           : colors.security.neutral;
 
     return (
-      <View key={key} style={styles.messageItem}>
+      <View key={key} style={[styles.messageItem, expanded && styles.messageCard]}>
+        <View style={styles.messageHeader}>
         <TouchableOpacity
           style={styles.messageRow}
-          onPress={() => toggleMessage(key, index)}
+          onPress={() => toggleMessage(key)}
           accessibilityRole="button"
           accessibilityState={{ expanded }}
           accessibilityLabel={`${expanded ? 'Collapse' : 'Expand'} message from ${sender}`}
@@ -925,6 +942,27 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             )}
           </View>
         </TouchableOpacity>
+        {expanded ? (
+          <View style={styles.messageActions}>
+            <TouchableOpacity
+              style={styles.messageAction}
+              onPress={() => composeFromThread('reply', undefined, message)}
+              accessibilityRole="button"
+              accessibilityLabel={`Reply to ${sender}`}
+            >
+              <Reply size={18} color={colors.textSecondary} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.messageAction}
+              onPress={() => openMessageMenu(message)}
+              accessibilityRole="button"
+              accessibilityLabel={`More actions for message from ${sender}`}
+            >
+              <EllipsisIcon size={18} color={colors.textSecondary} />
+            </TouchableOpacity>
+          </View>
+        ) : null}
+        </View>
 
         {expanded ? (
           <View style={styles.expandedBody}>
@@ -942,7 +980,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                     ]
                       .filter(Boolean)
                       .join('\n')
-                  : `to ${to[0] ?? 'undisclosed recipients'}${recipientTotal > 1 ? ` +${recipientTotal - 1}` : ''}`}
+                  : `To: ${to[0] ?? 'undisclosed recipients'}${recipientTotal > 1 ? ` +${recipientTotal - 1}` : ''} ›`}
               </Text>
             </TouchableOpacity>
 
@@ -1033,7 +1071,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         contentContainerStyle={[
           styles.scroll,
           {
-            paddingBottom: insets.bottom + (suggestions.length > 0 ? 136 : 88),
+            paddingBottom: contentBottomPadding(dockHeight, insets.bottom, suggestions.length > 0),
             paddingLeft: spacing.base + insets.left,
             paddingRight: spacing.base + insets.right,
           },
@@ -1041,6 +1079,19 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         keyboardShouldPersistTaps="handled"
       >
         <Text style={styles.subject}>{thread.subject || '(no subject)'}</Text>
+
+        {messages.length > 1 ? (
+          <TouchableOpacity
+            style={styles.expandAll}
+            onPress={() => setAllExpanded(!allExpanded)}
+            accessibilityRole="button"
+            accessibilityLabel={allExpanded ? 'Collapse all messages' : `Expand all ${messages.length} messages`}
+          >
+            <Text style={styles.expandAllText}>
+              {allExpanded ? 'Collapse all' : `Expand all (${messages.length})`}
+            </Text>
+          </TouchableOpacity>
+        ) : null}
 
         {labelChips.length > 0 || riskVisible ? (
           <View style={styles.chipRow}>
@@ -1275,6 +1326,10 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           },
         ]}
         pointerEvents="box-none"
+        onLayout={(event: { nativeEvent: { layout: { height: number } } }) => {
+          const height = Math.ceil(event.nativeEvent.layout.height);
+          setDockHeight((current) => (Math.abs(current - height) > 1 ? height : current));
+        }}
       >
         {toast ? (
           <View style={styles.toast} accessibilityLiveRegion="polite" accessibilityRole="alert">
@@ -1725,7 +1780,42 @@ const useStyles = makeStyles((colors) => ({
     borderBottomColor: colors.borderSubtle,
     paddingVertical: spacing.sm,
   },
+  messageCard: {
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderBottomColor: colors.border,
+    borderRadius: radii.lg,
+    backgroundColor: colors.surface,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+  },
+  messageHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  messageActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  messageAction: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.full,
+  },
+  expandAll: {
+    minHeight: MIN_TOUCH,
+    alignSelf: 'flex-start',
+    justifyContent: 'center',
+  },
+  expandAllText: {
+    color: colors.accent,
+    fontSize: typography.fontSizes.sm,
+    fontWeight: typography.fontWeights.semibold,
+  },
   messageRow: {
+    flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,

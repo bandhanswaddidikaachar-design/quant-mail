@@ -221,7 +221,7 @@
 }
 
 .qc-row-label {
-  flex: 0 0 36px;
+  flex: 0 0 52px;
   padding-top: 10px;
   color: var(--muted);
   font-size: 13px;
@@ -230,6 +230,12 @@
 .qc-row-trailing {
   flex-shrink: 0;
   padding-top: 8px;
+}
+
+/* Separate Cc and Bcc links on the To row. */
+.qc-cc-links {
+  display: inline-flex;
+  gap: 2px;
 }
 
 .qc-select {
@@ -976,8 +982,16 @@
   }
 
   .qc-chip-x {
+    position: relative;
     width: 28px;
     height: 28px;
+  }
+
+  /* 44px touch target without making the chip taller. */
+  .qc-chip-x::before {
+    content: '';
+    position: absolute;
+    inset: -8px;
   }
 
   .qc-editor {

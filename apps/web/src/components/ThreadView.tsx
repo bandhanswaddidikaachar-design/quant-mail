@@ -47,10 +47,13 @@ import {
   collapseOlder,
   expandAll,
   formatAddress,
+  hasQuotedHtml,
+  HIDE_QUOTED_CSS,
   messageActionRoutes,
   messageSnippet,
   reconcileExpansion,
   recipientLine,
+  splitQuotedText,
   toggleMessage,
   type DetectedEventLike,
   type ExpansionState,
@@ -152,7 +155,7 @@ function formatFullStamp(iso: string): string {
  * The CSP is defense in depth behind sanitizeMailHtml and the sandbox: no scripts, frames,
  * forms or fetches, and remote images only once the reader chose to show them.
  */
-const DOC_WRAPPER = (inner: string, allowRemoteImages: boolean): string => `<!DOCTYPE html><html><head><meta charset="utf-8" />
+const DOC_WRAPPER = (inner: string, allowRemoteImages: boolean, hideQuoted = false): string => `<!DOCTYPE html><html><head><meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src cid: data:${allowRemoteImages ? ' https: http:' : ''}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'" />
 <meta name="referrer" content="no-referrer" />
 <base target="_blank" />
@@ -173,28 +176,34 @@ const DOC_WRAPPER = (inner: string, allowRemoteImages: boolean): string => `<!DO
   a { color: #0b72b8; }
   pre { white-space: pre-wrap; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
   blockquote { margin: 0 0 0 12px; padding-left: 12px; border-left: 2px solid #d5d9dd; color: #5b6169; }
-</style></head><body>${inner}</body></html>`;
+${hideQuoted ? `  ${HIDE_QUOTED_CSS}\n` : ''}</style></head><body>${inner}</body></html>`;
 
 interface RenderedBody {
   mode: 'html' | 'text';
   content: string;
   /** Remote images and tracking pixels held back from this render. */
   blockedImages: number;
+  /** The message carries quoted history that can be folded away. */
+  hasQuoted: boolean;
 }
 
-function bodyFor(message: StoredMailMessage, allowRemoteImages: boolean): RenderedBody {
+function bodyFor(message: StoredMailMessage, allowRemoteImages: boolean, showQuoted: boolean): RenderedBody {
   if (message.htmlBody && message.htmlBody.trim()) {
     const { safeHtml, blockedTrackersCount } = sanitizeMailHtml(message.htmlBody, {
       blockRemoteImages: !allowRemoteImages,
     });
+    const hasQuoted = hasQuotedHtml(safeHtml);
     return {
       mode: 'html',
-      content: DOC_WRAPPER(safeHtml, allowRemoteImages),
+      content: DOC_WRAPPER(safeHtml, allowRemoteImages, hasQuoted && !showQuoted),
       blockedImages: blockedTrackersCount,
+      hasQuoted,
     };
   }
-  const text = message.body?.trim() ? message.body : '(empty message body)';
-  return { mode: 'text', content: text, blockedImages: 0 };
+  if (!message.body?.trim()) return { mode: 'text', content: '(empty message body)', blockedImages: 0, hasQuoted: false };
+  const split = splitQuotedText(message.body);
+  const hasQuoted = split.quoted.length > 0;
+  return { mode: 'text', content: hasQuoted && !showQuoted ? split.fresh : message.body, blockedImages: 0, hasQuoted };
 }
 
 /** Types a browser could render or run if a download were opened in place. */
@@ -361,6 +370,7 @@ export default function ThreadView({
   const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<string>>(() => new Set());
   const [expansion, setExpansion] = useState<ExpansionState>(EMPTY_EXPANSION);
   const [detailsOpen, setDetailsOpen] = useState<Set<string>>(() => new Set());
+  const [quotedShown, setQuotedShown] = useState<Set<string>>(() => new Set());
   const [downloading, setDownloading] = useState<Set<string>>(() => new Set());
   const [calendarRequest, setCalendarRequest] = useState<{
     event: DetectedEventLike;
@@ -406,6 +416,7 @@ export default function ThreadView({
     setReplyFocused(false);
     setImagesAllowedFor(new Set());
     setDetailsOpen(new Set());
+    setQuotedShown(new Set());
     setDownloading(new Set());
   }, [threadId]);
 
@@ -699,6 +710,7 @@ export default function ThreadView({
               disabled={!onPrev}
               aria-label="Previous conversation"
               title="Previous conversation (k)"
+              aria-keyshortcuts="k"
             >
               <ChevronUp size={16} aria-hidden />
             </button>
@@ -709,6 +721,7 @@ export default function ThreadView({
               disabled={!onNext}
               aria-label="Next conversation"
               title="Next conversation (j)"
+              aria-keyshortcuts="j"
             >
               <ChevronDown size={16} aria-hidden />
             </button>
@@ -736,6 +749,7 @@ export default function ThreadView({
             className="act"
             onClick={focusReply}
             title="Reply (r)"
+            aria-keyshortcuts="r"
           >
             <Reply size={15} aria-hidden />
             <span className="label">Reply</span>
@@ -758,7 +772,7 @@ export default function ThreadView({
               <span className="label">Ask Quanty</span>
             </button>
           ) : null}
-          <button type="button" className="act" onClick={onArchive} title="Archive (e)">
+          <button type="button" className="act" onClick={onArchive} title="Archive (e)" aria-keyshortcuts="e">
             <Archive size={15} aria-hidden />
             <span className="label">Archive</span>
           </button>
@@ -833,7 +847,7 @@ export default function ThreadView({
               </div>
             ) : null}
           </div>
-          <button type="button" className="act danger" onClick={onDelete} title="Delete (#)">
+          <button type="button" className="act danger" onClick={onDelete} title="Delete (#)" aria-keyshortcuts="#">
             <Trash2 size={15} aria-hidden />
             <span className="label">Delete</span>
           </button>
@@ -1015,7 +1029,8 @@ export default function ThreadView({
             const open = expansionView.expanded.has(message.id);
             const detailsShown = detailsOpen.has(message.id);
             const imagesAllowed = imagesAllowedFor.has(message.id);
-            const rendered = open ? bodyFor(message, imagesAllowed) : null;
+            const quotedOpen = quotedShown.has(message.id);
+            const rendered = open ? bodyFor(message, imagesAllowed, quotedOpen) : null;
             const messageAttachments = message.attachments ?? [];
             const attachmentCount = messageAttachments.length;
             const senderName = message.from.name?.trim() || '';
@@ -1070,6 +1085,17 @@ export default function ThreadView({
                     <span className="msg-date">{formatStamp(message.date)}</span>
                     <ChevronDown size={14} aria-hidden className={`msg-chevron${open ? ' is-open' : ''}`} />
                   </button>
+                  {open && routes.reply ? (
+                    <button
+                      type="button"
+                      className="msg-head-reply"
+                      aria-label={`Reply to ${senderLabel}`}
+                      title="Reply"
+                      onClick={() => (routes.reply === 'inline' ? focusReply() : onMessageAction?.('reply', message.id))}
+                    >
+                      <Reply size={16} aria-hidden />
+                    </button>
+                  ) : null}
                 </div>
                 {open && rendered ? (
                   <div id={panelId} className="msg-panel">
@@ -1133,6 +1159,26 @@ export default function ThreadView({
                     ) : (
                       <div className="msg-body">{rendered.content}</div>
                     )}
+                    {rendered.hasQuoted ? (
+                      <button
+                        type="button"
+                        className="msg-quoted-toggle"
+                        aria-expanded={quotedOpen}
+                        aria-label={quotedOpen ? 'Hide quoted text' : 'Show quoted text'}
+                        title={quotedOpen ? 'Hide quoted text' : 'Show quoted text'}
+                        onClick={() =>
+                          setQuotedShown((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(message.id)) next.delete(message.id);
+                            else next.add(message.id);
+                            return next;
+                          })
+                        }
+                      >
+                        <MoreHorizontal size={16} aria-hidden />
+                        <span className="msg-quoted-label">{quotedOpen ? 'Hide quoted text' : 'Show quoted text'}</span>
+                      </button>
+                    ) : null}
                     {attachmentCount > 0 ? (
                       <div className="attachments msg-attachments" role="group" aria-label={`Attachments in the message from ${senderLabel}`}>
                         <div className="attachments-head">
@@ -1178,7 +1224,7 @@ export default function ThreadView({
                           <button
                             type="button"
                             className="btn ghost sm"
-                            aria-label={`Reply to ${senderLabel}`}
+                            aria-label={`Reply to ${senderLabel} below the message`}
                             onClick={() => (routes.reply === 'inline' ? focusReply() : onMessageAction?.('reply', message.id))}
                           >
                             <Reply size={13} aria-hidden />
@@ -1290,19 +1336,20 @@ export default function ThreadView({
           {smartRepliesOff ? null : (
           <div className="reply-chips">
             {suggestionsLoading && suggestions.length === 0 ? (
-              <span className="chip ghost">Quanty is drafting smart replies...</span>
+              <span className="chip ghost">Loading suggested replies...</span>
             ) : null}
             {suggestions.map((suggestion) => (
               <button
                 key={suggestion}
                 type="button"
                 className="chip"
+                aria-label={`Use suggested reply: ${suggestion}`}
                 onClick={() => {
                   setReplyBody(suggestion);
                   replyRef.current?.focus();
                 }}
               >
-                <Sparkles size={11} aria-hidden />
+                <Reply size={11} aria-hidden />
                 <span>{suggestion}</span>
               </button>
             ))}
@@ -1334,7 +1381,7 @@ export default function ThreadView({
                     );
                 }}
               >
-                <Sparkles size={11} aria-hidden />
+                <Reply size={11} aria-hidden />
                 <span>Suggest replies</span>
               </button>
             ) : null}

@@ -33,6 +33,7 @@ import type { ComposePrefill } from './ComposeModal';
 import { CleanupCard } from './quanty/CleanupCard';
 import { MeetingCard } from './quanty/MeetingCard';
 import { ReplyFileCard } from './quanty/ReplyFileCard';
+import { parseQuantyMarkdown, quantyPlainText, type QuantyBlock, type QuantyInline } from './quanty/markdown';
 import { useQuantyActions } from './quanty/useQuantyActions';
 import {
   contextChanged,
@@ -78,59 +79,89 @@ export interface QuantyDrawerProps {
   notify: (message: string, kind?: NotifyKind) => void;
 }
 
-/** Renders plain text reply safely into paragraphs and bullet lists (no dangerouslySetInnerHTML). */
-function ReplyBody({ text }: { text: string }) {
-  const blocks = useMemo(() => {
-    const out: Array<{ kind: 'p' | 'ul'; items: string[] }> = [];
-    const lines = text.replace(/\r\n?/g, '\n').split('\n');
-    let listBuf: string[] = [];
-    let paraBuf: string[] = [];
+/**
+ * Renders a reply through the allowlisted markdown token tree in ./quanty/markdown.
+ * Only React text nodes and fixed elements; no dangerouslySetInnerHTML, links are https/mailto only.
+ */
+function InlineNodes({ nodes }: { nodes: readonly QuantyInline[] }) {
+  return (
+    <>
+      {nodes.map((node, i) => {
+        switch (node.kind) {
+          case 'text':
+            return <span key={i}>{node.text}</span>;
+          case 'code':
+            return <code key={i} className="qm-chat-code">{node.text}</code>;
+          case 'strong':
+            return <strong key={i}><InlineNodes nodes={node.children} /></strong>;
+          case 'em':
+            return <em key={i}><InlineNodes nodes={node.children} /></em>;
+          case 'link':
+            return (
+              <a key={i} href={node.href} target="_blank" rel="noopener noreferrer" title={node.href}>
+                <InlineNodes nodes={node.children} />
+              </a>
+            );
+        }
+      })}
+    </>
+  );
+}
 
-    const flushPara = () => {
-      if (paraBuf.length === 0) return;
-      out.push({ kind: 'p', items: [paraBuf.join(' ')] });
-      paraBuf = [];
-    };
-    const flushList = () => {
-      if (listBuf.length === 0) return;
-      out.push({ kind: 'ul', items: listBuf });
-      listBuf = [];
-    };
-
-    for (const raw of lines) {
-      const line = raw.trim();
-      if (!line) {
-        flushPara();
-        flushList();
-        continue;
-      }
-      if (/^[-•*]\s+/.test(line)) {
-        flushPara();
-        listBuf.push(line.replace(/^[-•*]\s+/, ''));
-      } else {
-        flushList();
-        paraBuf.push(line);
-      }
-    }
-    flushPara();
-    flushList();
-    return out;
-  }, [text]);
-
+function ReplyBody({ blocks }: { blocks: readonly QuantyBlock[] }) {
   return (
     <div className="qm-chat-prose">
-      {blocks.map((block, idx) =>
-        block.kind === 'ul' ? (
-          <ul key={idx}>
-            {block.items.map((item, i) => (
-              <li key={i}>{item}</li>
-            ))}
-          </ul>
-        ) : (
-          <p key={idx}>{block.items[0]}</p>
-        ),
-      )}
+      {blocks.map((block, idx) => {
+        switch (block.kind) {
+          case 'p':
+            return <p key={idx}><InlineNodes nodes={block.children} /></p>;
+          case 'h':
+            return block.level === 3
+              ? <h3 key={idx} className="qm-chat-heading"><InlineNodes nodes={block.children} /></h3>
+              : <h4 key={idx} className="qm-chat-heading"><InlineNodes nodes={block.children} /></h4>;
+          case 'ul':
+            return (
+              <ul key={idx}>
+                {block.items.map((item, i) => <li key={i}><InlineNodes nodes={item} /></li>)}
+              </ul>
+            );
+          case 'ol':
+            return (
+              <ol key={idx} start={block.start}>
+                {block.items.map((item, i) => <li key={i}><InlineNodes nodes={item} /></li>)}
+              </ol>
+            );
+          case 'hr':
+            return <hr key={idx} className="qm-chat-rule" />;
+          case 'pre':
+            return <pre key={idx} className="qm-chat-pre">{block.text}</pre>;
+        }
+      })}
     </div>
+  );
+}
+
+/** One assistant reply: rendered markdown plus a Copy action for the plain text. */
+function AssistantReply({
+  text, copied, onCopy,
+}: { text: string; copied: boolean; onCopy: (plain: string) => void }) {
+  const blocks = useMemo(() => parseQuantyMarkdown(text), [text]);
+  const plain = useMemo(() => quantyPlainText(blocks), [blocks]);
+  return (
+    <>
+      <ReplyBody blocks={blocks} />
+      <div className="qm-chat-reply-tools">
+        <button
+          type="button"
+          className="qm-quanty-icon-btn qm-chat-reply-tool"
+          onClick={() => onCopy(plain)}
+          aria-label={copied ? 'Reply copied' : 'Copy reply'}
+          title={copied ? 'Copied' : 'Copy reply'}
+        >
+          {copied ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
+        </button>
+      </div>
+    </>
   );
 }
 
@@ -575,7 +606,11 @@ function QuantyConversation({
                       <QuantyMark size={20} animated={false} />
                     </div>
                     <div className="qm-chat-assistant-col">
-                      <ReplyBody text={turn.content} />
+                      <AssistantReply
+                        text={turn.content}
+                        copied={copiedKey === `reply-${turn.id}`}
+                        onCopy={(plain) => void copyText(`reply-${turn.id}`, plain)}
+                      />
                       {staleCards ? (
                         <p className="qm-review-note">This review closed with the panel. Run the shortcut again to review it.</p>
                       ) : null}
@@ -800,7 +835,7 @@ function QuantyConversation({
               rows={1}
               value={input}
               onChange={(event) => setInput(event.target.value)}
-              placeholder="Ask Quanty…"
+              placeholder={activeThread ? 'Ask about this email, or find, draft, schedule…' : 'Find, draft, schedule, or ask anything…'}
               aria-label="Message Quanty"
               maxLength={4000}
               readOnly={sending}

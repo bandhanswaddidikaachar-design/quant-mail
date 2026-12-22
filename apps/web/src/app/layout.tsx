@@ -3,6 +3,7 @@ import './globals.css';
 import '../styles/mail.css';
 import '../styles/thread.css';
 import '../styles/shell.css';
+import '../styles/search.css';
 import '../styles/compose.css';
 import '../styles/settings.css';
 import '../styles/auth.css';

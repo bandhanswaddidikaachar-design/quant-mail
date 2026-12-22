@@ -96,6 +96,7 @@ import { AppearanceScreen } from './settings/AppearanceScreen';
 import { ChangePasswordScreen } from './settings/ChangePasswordScreen';
 import { SecurityScreen } from './settings/SecurityScreen';
 import { saveErrorText } from './settings/SubScreenShell';
+import { matchesSettingsQuery, settingsResultSummary } from '../lib/settings-search';
 
 /** Sub-screens rendered inside this screen (the navigator has no routes for them). */
 type PageName = 'signature' | 'autoReply' | 'calendar' | 'appearance' | 'password' | 'security' | null;
@@ -350,9 +351,12 @@ export const SettingsScreen: React.FC = () => {
 
   const closePage = () => setPage(null);
 
-  /** Settings search (Outlook 093): a row shows when the query is empty or matches any keyword. */
+  /**
+   * Settings search: a row shows when every word of the query appears in its section title or one
+   * of its keywords (lib/settings-search.ts), so "notifications sound" finds Notifications.
+   */
   const q = query.trim().toLowerCase();
-  const show = (...keywords: string[]) => q === '' || keywords.some((k) => k.toLowerCase().includes(q));
+  const show = (...keywords: string[]) => matchesSettingsQuery(query, keywords);
 
   const pickUndoSend = () => {
     Alert.alert('Undo send', 'How long QuantMail holds a message before sending it.', [
@@ -475,8 +479,8 @@ export const SettingsScreen: React.FC = () => {
   if (page === 'autoReply') return <AutoRepliesScreen {...pageProps} />;
   if (page === 'calendar') return <CalendarPrefsScreen {...pageProps} />;
   if (page === 'appearance') return <AppearanceScreen {...pageProps} />;
-    if (page === 'password') return <ChangePasswordScreen onBack={closePage} />;
-    if (page === 'security') return <SecurityScreen onBack={closePage} />;
+  if (page === 'password') return <ChangePasswordScreen onBack={closePage} />;
+  if (page === 'security') return <SecurityScreen onBack={closePage} />;
 
   interface Item {
     id: string;
@@ -484,12 +488,22 @@ export const SettingsScreen: React.FC = () => {
     render: (isLast: boolean) => React.ReactNode;
   }
 
+  /** Rows visible for the current search, counted while the groups render. */
+  let resultCount = 0;
+
   /** A grouped card whose rows are filtered by the settings search query. */
-  const group = (id: string, title: string | undefined, items: Item[], footer?: string): React.ReactNode => {
+  const group = (
+    id: string,
+    title: string | undefined,
+    items: Item[],
+    footer?: string,
+    description?: string,
+  ): React.ReactNode => {
     const visible = items.filter((it) => show(title ?? '', ...it.keys));
+    resultCount += visible.length;
     if (visible.length === 0) return null;
     return (
-      <SettingsSection key={id} title={title} footer={q ? undefined : footer}>
+      <SettingsSection key={id} title={title} description={q ? undefined : description} footer={q ? undefined : footer}>
         {visible.map((it, i) => (
           <React.Fragment key={it.id}>{it.render(i === visible.length - 1)}</React.Fragment>
         ))}
@@ -861,14 +875,15 @@ export const SettingsScreen: React.FC = () => {
   const sections = [
     group('accounts', 'Accounts', accountItems, 'Tap an address to make it your active mailbox.'),
     group('quanty', 'Quanty & AI', quantyItems),
-    group('mail', 'Mail', mailItems),
+    group('mail', 'Mail', mailItems, undefined, 'How mail is sorted, sent and shown on this account.'),
     group('calendar', 'Calendar', calendarItems),
     group('display', 'Display', displayItems),
-    group('privacy', 'Privacy & security', privacyItems),
+    group('privacy', 'Privacy & security', privacyItems, undefined, 'Devices, passkeys, blocked senders and your data.'),
     group('help', 'Help', helpItems),
     group('about', 'About', aboutItems),
   ];
   const signOutVisible = show('sign out', 'log out', 'logout');
+  const searchSummary = settingsResultSummary(query, resultCount + (signOutVisible && q !== '' ? 1 : 0));
 
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
@@ -898,15 +913,21 @@ export const SettingsScreen: React.FC = () => {
           />
           {query ? (
             <TouchableOpacity
+              style={styles.clearSearch}
               onPress={() => setQuery('')}
               accessibilityRole="button"
               accessibilityLabel="Clear search"
-              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             >
               <X size={16} color={colors.muted} />
             </TouchableOpacity>
           ) : null}
         </View>
+
+        {q !== '' ? (
+          <Text style={styles.searchSummary} accessibilityLiveRegion="polite" accessibilityRole="text">
+            {searchSummary}
+          </Text>
+        ) : null}
 
         {q === '' ? (
           <View style={styles.profileCard}>
@@ -968,7 +989,7 @@ export const SettingsScreen: React.FC = () => {
         ) : null}
 
         {q !== '' && !sections.some(Boolean) && !signOutVisible ? (
-          <InlineState empty={`No settings match “${query.trim()}”.`} />
+          <InlineState empty="Try another word, such as signature, theme or password." />
         ) : null}
       </ScrollView>
 
@@ -1168,18 +1189,33 @@ const useStyles = makeStyles((c) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    minHeight: 44,
     backgroundColor: c.surface,
     borderRadius: radii.full,
     borderWidth: 1,
     borderColor: c.borderSubtle,
-    paddingHorizontal: spacing.base,
-    paddingVertical: spacing.sm,
+    paddingLeft: spacing.base,
+    paddingRight: spacing.xs,
     marginBottom: spacing.lg,
+  },
+  clearSearch: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  searchSummary: {
+    color: c.muted,
+    fontSize: typography.fontSizes.sm,
+    marginTop: -spacing.sm,
+    marginBottom: spacing.md,
+    paddingHorizontal: spacing.xs,
   },
   searchInput: {
     flex: 1,
     color: c.text,
     fontSize: typography.fontSizes.base,
+    minHeight: 44,
     paddingVertical: 0,
   },
   stateBlock: {
@@ -1223,6 +1259,7 @@ const useStyles = makeStyles((c) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
+    minHeight: 44,
     backgroundColor: c.surface,
     borderWidth: 1,
     borderColor: c.border,

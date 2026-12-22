@@ -32,6 +32,11 @@
     "web": {
       "bundler": "metro"
     },
-    "plugins": ["expo-notifications", "./plugins/with-ios-deployment-target"]
+    "plugins": [
+      "expo-notifications",
+      "./plugins/with-ios-deployment-target",
+      "./plugins/with-ios-scene-delegate",
+      ["expo-build-properties", { "android": { "kotlinVersion": "1.9.25" } }]
+    ]
   }
 }
