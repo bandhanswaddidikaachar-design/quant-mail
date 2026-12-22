@@ -19,6 +19,7 @@ import {
   CalendarClock,
   Check,
   ChevronLeft,
+  ChevronRight,
   Download,
   Eye,
   Globe,
@@ -98,7 +99,7 @@ import { useDialogFocus } from '@/lib/use-dialog-focus';
 /* Navigation model                                                    */
 /* ------------------------------------------------------------------ */
 
-type GroupKey = 'account' | 'general' | 'mail' | 'calendar' | 'people';
+type GroupKey = 'account' | 'quanty' | 'general' | 'mail' | 'calendar' | 'people';
 
 export type SettingsPage =
   | 'account-profile'
@@ -128,7 +129,8 @@ export type SettingsPage =
 type IconType = typeof User;
 
 const GROUPS: Array<{ key: GroupKey; label: string }> = [
-  { key: 'account', label: 'Account' },
+  { key: 'account', label: 'Account & security' },
+  { key: 'quanty', label: 'Quanty & AI' },
   { key: 'general', label: 'General' },
   { key: 'mail', label: 'Mail' },
   { key: 'calendar', label: 'Calendar' },
@@ -139,35 +141,37 @@ interface PageDef {
   key: SettingsPage;
   group: GroupKey;
   label: string;
+  /** Short secondary line shown under the label in the settings nav. */
+  desc: string;
   icon: IconType;
-  /** Extra words the settings search matches besides the label. */
+  /** Extra words the settings search matches besides the label and description. */
   keywords: string;
 }
 
 const PAGES: PageDef[] = [
-  { key: 'account-profile', group: 'account', label: 'Your account', icon: User, keywords: 'profile name address email recovery sign out' },
-  { key: 'account-security', group: 'account', label: 'Password', icon: Lock, keywords: 'security change password sign in' },
-  { key: 'account-login-security', group: 'account', label: 'Security', icon: Shield, keywords: 'security sessions devices passkeys sign out' },
-  { key: 'account-accounts', group: 'account', label: 'Mail accounts', icon: Mail, keywords: 'connected accounts add account mailbox' },
-  { key: 'account-domain', group: 'account', label: 'Custom domain', icon: Globe, keywords: 'custom domain dns mx spf dkim dmarc verify api key app password sender' },
-  { key: 'general-language', group: 'general', label: 'Language and time', icon: Globe, keywords: 'language time zone region locale' },
-  { key: 'general-appearance', group: 'general', label: 'Appearance', icon: Palette, keywords: 'theme light dark system density roomy compact cozy comfortable' },
-  { key: 'general-notifications', group: 'general', label: 'Notifications', icon: Bell, keywords: 'sound desktop do not disturb dnd alerts' },
-  { key: 'general-accessibility', group: 'general', label: 'Accessibility', icon: Eye, keywords: 'high contrast keyboard shortcuts' },
-  { key: 'general-privacy', group: 'general', label: 'Privacy and data', icon: Shield, keywords: 'export download data privacy' },
-  { key: 'general-search', group: 'general', label: 'Search', icon: Search, keywords: 'search scope history deleted items recent searches clear' },
-  { key: 'general-quanty-mcp', group: 'general', label: 'Quanty & MCP', icon: Sparkles, keywords: 'quanty mcp ai assistant agent connector api key tools approval' },
-  { key: 'mail-layout', group: 'mail', label: 'Layout', icon: LayoutGrid, keywords: 'focused inbox conversation reading pane hover actions' },
-  { key: 'mail-compose', group: 'mail', label: 'Compose and reply', icon: PenLine, keywords: 'signature undo send' },
-  { key: 'mail-autoreply', group: 'mail', label: 'Automatic replies', icon: Reply, keywords: 'out of office vacation auto reply' },
-  { key: 'mail-swipe', group: 'mail', label: 'Swipe actions', icon: ArrowLeftRight, keywords: 'swipe left right archive delete' },
-  { key: 'mail-junk', group: 'mail', label: 'Junk email', icon: Ban, keywords: 'blocked senders spam block address domain' },
-  { key: 'mail-labels', group: 'mail', label: 'Labels', icon: Tag, keywords: 'labels colour color categories' },
-  { key: 'mail-rules', group: 'mail', label: 'Rules', icon: ListFilter, keywords: 'rules filters automatic sort move label flag forward inbox rule' },
-  { key: 'calendar-view', group: 'calendar', label: 'View', icon: Calendar, keywords: 'week start work hours work days default view time zone' },
-  { key: 'calendar-events', group: 'calendar', label: 'Events', icon: CalendarClock, keywords: 'event duration length reminder declined invitations week numbers' },
-  { key: 'calendar-shared', group: 'calendar', label: 'Shared calendars', icon: Share2, keywords: 'share calendar permission view edit shared with me delegate' },
-  { key: 'people-display', group: 'people', label: 'Display', icon: Users, keywords: 'name order first last contacts' },
+  { key: 'account-profile', group: 'account', label: 'Your account', desc: 'Profile and sign out', icon: User, keywords: 'profile name address email recovery sign out' },
+  { key: 'account-accounts', group: 'account', label: 'Mail accounts', desc: 'Connected mailboxes', icon: Mail, keywords: 'connected accounts add account mailbox' },
+  { key: 'account-security', group: 'account', label: 'Password', desc: 'Change sign-in password', icon: Lock, keywords: 'security change password sign in' },
+  { key: 'account-login-security', group: 'account', label: 'Security', desc: 'Sessions and passkeys', icon: Shield, keywords: 'security sessions devices passkeys sign out' },
+  { key: 'account-domain', group: 'account', label: 'Custom domain', desc: 'DNS, SPF, DKIM, DMARC', icon: Globe, keywords: 'custom domain dns mx spf dkim dmarc verify api key app password sender' },
+  { key: 'general-quanty-mcp', group: 'quanty', label: 'Quanty & MCP', desc: 'AI assistant, tools, API keys', icon: Sparkles, keywords: 'quanty mcp ai assistant agent connector api key tools approval' },
+  { key: 'general-language', group: 'general', label: 'Language and time', desc: 'Language and time zone', icon: Globe, keywords: 'language time zone region locale' },
+  { key: 'general-appearance', group: 'general', label: 'Appearance', desc: 'Theme and density', icon: Palette, keywords: 'theme light dark system density roomy compact cozy comfortable' },
+  { key: 'general-notifications', group: 'general', label: 'Notifications', desc: 'Alerts and quiet hours', icon: Bell, keywords: 'sound desktop do not disturb dnd alerts' },
+  { key: 'general-accessibility', group: 'general', label: 'Accessibility', desc: 'Contrast and shortcuts', icon: Eye, keywords: 'high contrast keyboard shortcuts' },
+  { key: 'general-privacy', group: 'general', label: 'Privacy and data', desc: 'Export and data controls', icon: Shield, keywords: 'export download data privacy' },
+  { key: 'general-search', group: 'general', label: 'Search', desc: 'History and search scope', icon: Search, keywords: 'search scope history deleted items recent searches clear' },
+  { key: 'mail-layout', group: 'mail', label: 'Layout', desc: 'Reading pane and inbox', icon: LayoutGrid, keywords: 'focused inbox conversation reading pane hover actions' },
+  { key: 'mail-compose', group: 'mail', label: 'Compose and reply', desc: 'Signature and undo send', icon: PenLine, keywords: 'signature undo send' },
+  { key: 'mail-autoreply', group: 'mail', label: 'Automatic replies', desc: 'Out of office replies', icon: Reply, keywords: 'out of office vacation auto reply' },
+  { key: 'mail-swipe', group: 'mail', label: 'Swipe actions', desc: 'Swipe gestures', icon: ArrowLeftRight, keywords: 'swipe left right archive delete' },
+  { key: 'mail-junk', group: 'mail', label: 'Junk email', desc: 'Blocked senders and spam', icon: Ban, keywords: 'blocked senders spam block address domain' },
+  { key: 'mail-labels', group: 'mail', label: 'Labels', desc: 'Colors and categories', icon: Tag, keywords: 'labels colour color categories' },
+  { key: 'mail-rules', group: 'mail', label: 'Rules', desc: 'Filters and auto-sort', icon: ListFilter, keywords: 'rules filters automatic sort move label flag forward inbox rule' },
+  { key: 'calendar-view', group: 'calendar', label: 'View', desc: 'Week start and work hours', icon: Calendar, keywords: 'week start work hours work days default view time zone' },
+  { key: 'calendar-events', group: 'calendar', label: 'Events', desc: 'Durations and reminders', icon: CalendarClock, keywords: 'event duration length reminder declined invitations week numbers' },
+  { key: 'calendar-shared', group: 'calendar', label: 'Shared calendars', desc: 'Sharing and permissions', icon: Share2, keywords: 'share calendar permission view edit shared with me delegate' },
+  { key: 'people-display', group: 'people', label: 'Display', desc: 'Name order and contacts', icon: Users, keywords: 'name order first last contacts' },
 ];
 
 const PAGE_KEYS = new Set<string>(PAGES.map((p) => p.key));
@@ -854,7 +858,7 @@ export default function SettingsModal({
     if (!needle) return PAGES;
     const words = needle.split(/\s+/);
     return PAGES.filter((p) => {
-      const hay = `${p.label} ${p.keywords} ${GROUPS.find((g) => g.key === p.group)?.label ?? ''}`.toLowerCase();
+      const hay = `${p.label} ${p.desc} ${p.keywords} ${GROUPS.find((g) => g.key === p.group)?.label ?? ''}`.toLowerCase();
       return words.every((w) => hay.includes(w));
     });
   }, [query]);
@@ -1907,8 +1911,15 @@ export default function SettingsModal({
         }}
       >
         <Icon aria-hidden />
-        <span className="qs-nav-label">{item.label}</span>
-        {showGroup ? <span className="qs-nav-group-tag">{GROUPS.find((g) => g.key === item.group)?.label}</span> : null}
+        <span className="qs-nav-text">
+          <span className="qs-nav-label">{item.label}</span>
+          <span className="qs-nav-desc">{item.desc}</span>
+        </span>
+        {showGroup ? (
+          <span className="qs-nav-group-tag">{GROUPS.find((g) => g.key === item.group)?.label}</span>
+        ) : (
+          <ChevronRight className="qs-nav-chevron" aria-hidden />
+        )}
       </button>
     );
   };
@@ -1952,6 +1963,25 @@ export default function SettingsModal({
           <p className="qs-sr-only" role="status">
             {query.trim() ? `${matches.length} settings found` : ''}
           </p>
+          {!query.trim() ? (
+            <button
+              type="button"
+              className="qs-nav-account"
+              onClick={() => {
+                setPage('account-profile');
+                setMobilePane('content');
+              }}
+            >
+              <span className="qs-avatar" aria-hidden>
+                {initialsOf(displayName)}
+              </span>
+              <span className="qs-nav-account-meta">
+                <span className="qs-nav-account-name">{displayName}</span>
+                <span className="qs-nav-account-email">{address || 'No address'}</span>
+              </span>
+              <ChevronRight className="qs-nav-account-chevron" aria-hidden />
+            </button>
+          ) : null}
           {query.trim() ? (
             matches.length === 0 ? (
               <div className="qs-nav-empty">No settings match “{query.trim()}”.</div>

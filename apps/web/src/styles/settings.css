@@ -1220,3 +1220,206 @@
     min-height: 44px;
   }
 }
+
+/* ---------- Wave 59: grouped settings nav, account card, mobile inset lists ---------- */
+.qs-nav-account {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% - 8px);
+  margin: 0 4px 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease, transform 140ms cubic-bezier(.2, .8, .2, 1);
+}
+
+.qs-nav-account:hover {
+  background: var(--card-hover);
+  border-color: var(--border);
+}
+
+.qs-nav-account:active {
+  transform: scale(0.98);
+}
+
+.qs-nav-account:focus-visible {
+  outline: 2px solid var(--ring, var(--brand));
+  outline-offset: -2px;
+}
+
+.qs-nav-account .qs-avatar {
+  width: 32px;
+  height: 32px;
+  font-size: 13px;
+}
+
+.qs-nav-account-meta {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.qs-nav-account-name {
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qs-nav-account-email {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qs-nav-account-chevron {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+}
+
+.qs-nav-item {
+  padding: 6px 10px;
+}
+
+.qs-nav-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.qs-nav-item .qs-nav-label {
+  flex: none;
+  font-size: 13.5px;
+}
+
+.qs-nav-desc {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qs-nav-item[aria-current='page'] .qs-nav-desc {
+  color: var(--text);
+  opacity: 0.75;
+}
+
+.qs-nav-chevron,
+.qs-nav-item svg.qs-nav-chevron {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .qs-nav {
+    padding: 12px 12px calc(20px + env(safe-area-inset-bottom, 0px));
+    background: var(--sidebar);
+  }
+  .qs-nav-head {
+    padding: 4px 4px 10px;
+  }
+  .qs-search {
+    margin: 0 0 4px;
+  }
+  .qs-nav-account {
+    width: 100%;
+    min-height: 60px;
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: var(--card-raised);
+  }
+  .qs-nav-account .qs-avatar {
+    width: 36px;
+    height: 36px;
+    font-size: 14px;
+  }
+  .qs-nav-account-name {
+    font-size: 15px;
+  }
+  .qs-nav-account-email {
+    font-size: 12px;
+  }
+  .qs-nav-account-chevron {
+    width: 18px;
+    height: 18px;
+  }
+  .qs-nav-section {
+    flex: none;
+    gap: 0;
+    margin-top: 6px;
+    overflow: hidden;
+    border: 1px solid var(--border-soft);
+    border-radius: 14px;
+    background: var(--card);
+  }
+  .qs-nav-section + .qs-nav-section {
+    margin-top: 12px;
+  }
+  .qs-nav-group {
+    padding: 12px 12px 6px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .qs-nav-item {
+    min-height: 52px;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: 0;
+  }
+  .qs-nav-section .qs-nav-item + .qs-nav-item {
+    border-top: 1px solid var(--border-soft);
+  }
+  .qs-nav-item svg {
+    width: 18px;
+    height: 18px;
+  }
+  .qs-nav-item .qs-nav-label {
+    font-size: 15px;
+  }
+  .qs-nav-desc {
+    font-size: 12.5px;
+  }
+  .qs-nav-chevron,
+  .qs-nav-item svg.qs-nav-chevron {
+    display: block;
+    flex: none;
+    width: 18px;
+    height: 18px;
+    color: var(--dim);
+  }
+  .qs-modal .qs-nav-item[aria-current='page'] {
+    background: var(--card-hover);
+    font-weight: 500;
+    box-shadow: inset 3px 0 0 var(--brand);
+  }
+  .qs-nav > .qs-nav-item {
+    flex: none;
+    margin-top: 4px;
+    border: 1px solid var(--border-soft);
+    border-radius: 12px;
+    background: var(--card);
+  }
+  .qs-nav > .qs-nav-item:hover {
+    background: var(--card-hover);
+  }
+}
