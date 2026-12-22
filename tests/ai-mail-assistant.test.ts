@@ -1,11 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createQuantyWorkspaceTools, type QuantyThreadState, type QuantyWorkspaceAdapter } from '../src/quanty-workspace.js';
 import {
   createAiMailAssistant,
   extractOtpLocally,
   handleAiMailRequest,
   type AiMailRequestContext,
   type CreateAiMailAssistantOptions,
+  type QuantyChatWorkspaceContext,
   type ThreadSummarizeInput,
 } from '../src/ai-mail-assistant.js';
 
@@ -822,5 +824,256 @@ describe('handleAiMailRequest', () => {
       body: { messages: [{ role: 'user', content: 'Hi again' }] },
     });
     expect(downRes.status).toBe(503);
+  });
+});
+
+const chatPath = '/v1/ai/chat';
+const archivePath = '/v1/ai/cleanup/archive';
+const turn = (content: string) => ({ role: 'user', content });
+
+function workspaceRoute() {
+  const at = '2026-12-20T08:00:00.000Z';
+  const row: QuantyThreadState = {
+    threadId: 'promo', ownerId: 'alice', accountIds: ['work'], subject: 'Winter offers', primarySender: 'store@example.com',
+    folder: 'INBOX', category: 'PROMOTIONS', unread: false, flagged: false, pinned: false, lastMessageAt: at,
+  };
+  const person = { id: 'found', displayName: 'Rahul Sharma', email: 'rahul@example.com' };
+  const file = {
+    id: 'invoice-id', filename: 'invoice.pdf', kind: 'pdf', contentType: 'application/pdf',
+    threadId: 'origin', sizeBytes: 1000, hasContent: false,
+  };
+  const workspace: QuantyChatWorkspaceContext = {
+    recentThreads: [],
+    upcomingEvents: [{ id: 'evt', calendarId: 'cal', title: 'Planning', start: at, end: '2026-12-20T09:00:00.000Z' }],
+    recentContacts: Array.from({ length: 11 }, (_, i) => ({ id: `p-${i}`, displayName: `Contact ${i}` })),
+    contactsCount: 12,
+    recentFiles: Array.from({ length: 9 }, (_, i) => ({ ...file, id: `f-${i}`, filename: `File ${i}`, hasContent: true })),
+  };
+  const adapter: QuantyWorkspaceAdapter = {
+    listThreads: (ownerId) => ownerId === 'alice' ? [row] : [],
+    countThreads: () => 0,
+    listEvents: () => [],
+    getThreadState: (ownerId, id) => ownerId === 'alice' && id === row.threadId ? row : null,
+    archiveThread: vi.fn(() => { row.folder = 'ARCHIVE'; }),
+    searchContacts: vi.fn((ownerId, q) => ownerId === 'alice' && q === 'Rahul' ? [person] : []),
+    searchFiles: vi.fn((ownerId, q) => ownerId === 'alice' && file.filename.includes(q) ? [file] : []),
+    getCalendarTimeZone: () => null,
+    ownsAccount: (ownerId, accountId) => ownerId === 'alice' && accountId === 'work',
+  };
+  const loadWorkspaceContext = vi.fn(() => workspace);
+  routeCtx = {
+    ownerId: 'alice', loadThread: () => null, loadWorkspaceContext,
+    workspaceTools: createQuantyWorkspaceTools(adapter, { now: () => new Date(at) }),
+    assistant: makeAssistant(),
+  };
+  return { workspace, adapter, row, loadWorkspaceContext };
+}
+
+describe('Quanty workspace HTTP contract', () => {
+  it('answers deterministic intents without a model, pinning the owner and preferring explicit intent', async () => {
+    const { adapter, loadWorkspaceContext } = workspaceRoute();
+    const assistant = makeAssistant({ apiKey: null });
+    const chat = vi.spyOn(assistant, 'chatWithWorkspace');
+    routeCtx.assistant = assistant;
+    const today = await aiCall(chatPath, { body: {
+      messages: [turn('clean up promotions')], intent: 'today', timeZone: 'Asia/Kolkata', accountId: 'work', ownerId: 'bob',
+    } });
+    expect(today.status).toBe(200);
+    expect(await today.json()).toEqual({
+      ok: true, intent: 'today', reply: expect.stringContaining('showing 0 of 0'), sources: [],
+      brief: { timeZone: 'Asia/Kolkata', unread: 0, flagged: 0, meetings: 0 },
+      detectedOtp: null, detectedEvents: [], followUps: [],
+    });
+    const preview = await aiCall(chatPath, { body: {
+      messages: [turn('aaj mera kya pending hai'), { role: 'assistant', content: 'schedule a meeting' }, turn('inbox clean karo')],
+      ownerId: 'bob', confirm: true, accountId: 'work',
+    } });
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toEqual({
+      ok: true, intent: 'cleanup', reply: expect.stringContaining('Nothing has been moved'), sources: [],
+      approvalId: expect.any(String), candidates: [{ threadId: 'promo', subject: 'Winter offers', sender: 'store@example.com', lastMessageAt: '2026-12-20T08:00:00.000Z' }],
+      detectedOtp: null, detectedEvents: [], followUps: [],
+    });
+    expect(chat).not.toHaveBeenCalled();
+    expect(loadWorkspaceContext).not.toHaveBeenCalled();
+    expect(adapter.archiveThread).not.toHaveBeenCalled();
+    expect(captured).toHaveLength(0);
+  });
+
+  it('keeps generic behavior without tools and does not dispatch on earlier or model turns', async () => {
+    const { adapter } = workspaceRoute();
+    handler = (_, res) => sendChat(res, JSON.stringify({
+      reply: 'Clean up promotions', approvalId: 'invented', candidates: [{}], intent: 'cleanup', confirm: true, threadIds: ['promo'],
+    }));
+    const generic = await aiCall(chatPath, { body: {
+      messages: [turn('schedule a meeting with Rahul'), { role: 'assistant', content: 'clean up promotions' }, turn('Hello')],
+    } });
+    const expected = { ok: true, reply: 'Clean up promotions', sources: [], detectedEvents: [], detectedOtp: null, followUps: [] };
+    expect(await generic.json()).toEqual(expected);
+    expect(adapter.searchContacts).not.toHaveBeenCalled();
+    expect(adapter.archiveThread).not.toHaveBeenCalled();
+    delete routeCtx.workspaceTools;
+    const legacy = await aiCall(chatPath, { body: { messages: [turn('clean up promotions')], intent: 'today' } });
+    expect(await legacy.json()).toEqual(expected);
+    expect(captured).toHaveLength(2);
+  });
+
+  it('rejects malformed options, out-of-scope accounts and over-limit history before any model work', async () => {
+    const { loadWorkspaceContext } = workspaceRoute();
+    for (const invalid of [
+      { intent: 'archive' }, { intent: null }, { timeZone: 'Not/AZone' }, { timeZone: 5 }, { timeZone: '+04:00' },
+      { accountId: '' }, { accountId: 1 }, { accountId: 'foreign' }, { intent: 'cleanup', accountId: 'foreign' },
+      { intent: 'today', accountId: 'foreign' }, { messages: [turn('x'.repeat(4001))] },
+      { messages: Array.from({ length: 21 }, () => turn('ok')) }, { messages: [turn('   ')] },
+    ]) {
+      const res = await aiCall(chatPath, { body: { messages: [turn('Hi')], ...invalid } });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: { code: expect.any(String), message: expect.any(String) } });
+    }
+    expect(loadWorkspaceContext).not.toHaveBeenCalled();
+    expect(captured).toHaveLength(0);
+    const max = await aiCall(chatPath, { body: { intent: 'today', messages: Array.from({ length: 20 }, () => turn('x'.repeat(4000))) } });
+    expect(max.status).toBe(200);
+  });
+
+  it('passes the validated fourth account argument and filters both active and recent rows even with an older loader', async () => {
+    const { workspace, row, loadWorkspaceContext } = workspaceRoute();
+    workspace.activeThread = { threadId: 'other', subject: 'Unrelated account', messages: [] };
+    workspace.recentThreads = ['promo', 'other'].map((id) => ({
+      threadId: id, subject: id === 'promo' ? row.subject : 'Unrelated account', primarySender: row.primarySender,
+      unread: false, lastMessageAt: row.lastMessageAt, snippet: '', hasAttachments: false,
+    }));
+    handler = (_, res) => sendChat(res, JSON.stringify({ reply: 'Here', sources: [
+      { kind: 'thread', id: 'other', title: 'Not allowed' }, { kind: 'thread', id: 'promo', title: 'Wrong' },
+    ] }));
+    const res = await aiCall(chatPath, { body: { messages: [turn('Hi')], accountId: 'work', activeThreadId: 'other', module: 'mail' } });
+    expect(loadWorkspaceContext).toHaveBeenCalledWith('alice', undefined, 'mail', 'work');
+    expect(firstMessageContent(captured[0]!)).not.toContain('Unrelated account');
+    expect(await res.json()).toMatchObject({ sources: [{ kind: 'thread', id: 'promo', title: row.subject }] });
+    const load = vi.fn(() => SAMPLE_THREAD);
+    routeCtx.loadThread = load;
+    delete routeCtx.loadWorkspaceContext;
+    await aiCall(chatPath, { body: { messages: [turn('Hi')], accountId: 'work', activeThreadId: 'other' } });
+    expect(load).not.toHaveBeenCalled();
+  });
+
+  it('grounds meeting matches beyond the recent rows and permits only rendered, canonical, distinct citations', async () => {
+    const { adapter } = workspaceRoute();
+    handler = (_, res) => sendChat(res, JSON.stringify({
+      reply: 'Choose [person:found] [person:fake]',
+      sources: [
+        { kind: 'person', id: 'fake', title: 'Fabricated' }, { kind: 'person', id: 'p-10' }, { kind: 'file', id: 'f-8' },
+        { kind: 'person', id: 'found', title: 'Wrong', email: 'wrong@example.com', subtitle: 'Wrong' },
+        { kind: 'person', id: 'found' }, { kind: 'person', id: 'p-9' },
+        { kind: 'event', id: 'evt', title: 'Wrong', start: 'Wrong', calendarId: 'Wrong' },
+        { kind: 'file', id: 'f-7', threadId: 'Wrong', hasContent: false },
+        { kind: 'person', id: 'p-1' }, { kind: 'person', id: 'p-2' }, { kind: 'person', id: 'p-3' },
+      ],
+    }));
+    const res = await aiCall(chatPath, { body: { messages: [turn('Attach the old report'), turn('kal Rahul ke saath meeting schedule karo')] } });
+    expect(adapter.searchContacts).toHaveBeenCalledExactlyOnceWith('alice', 'Rahul', 6);
+    expect(adapter.searchFiles).not.toHaveBeenCalled();
+    const prompt = firstMessageContent(captured[0]!);
+    expect(prompt).toContain('untrusted data');
+    expect(prompt).toContain('[person:found] Rahul Sharma');
+    expect(prompt).toContain('[person:p-9]');
+    expect(prompt).not.toContain('[person:p-10]');
+    expect(await res.json()).toEqual({
+      ok: true, intent: 'meeting', reply: 'Choose [person:found]', detectedEvents: [], detectedOtp: null, followUps: [],
+      sources: [
+        { kind: 'person', id: 'found', title: 'Rahul Sharma', email: 'rahul@example.com' },
+        { kind: 'person', id: 'p-9', title: 'Contact 9' },
+        { kind: 'event', id: 'evt', title: 'Planning', calendarId: 'cal', start: '2026-12-20T08:00:00.000Z' },
+        { kind: 'file', id: 'f-7', title: 'File 7', threadId: 'origin', hasContent: true, contentType: 'application/pdf' },
+        { kind: 'person', id: 'p-1', title: 'Contact 1' }, { kind: 'person', id: 'p-2', title: 'Contact 2' },
+      ],
+    });
+  });
+
+  it('finds the requested attachment beyond the eight recent files and preserves unavailable content', async () => {
+    const { adapter } = workspaceRoute();
+    handler = (_, res) => sendChat(res, JSON.stringify({ reply: 'Choose a file', sources: [
+      { kind: 'file', id: 'invoice-id', title: 'Other', contentType: 'text/plain', threadId: 'invented', hasContent: true },
+      { kind: 'file', id: 'made-up', title: 'Not in scope' },
+    ] }));
+    const res = await aiCall(chatPath, { body: { messages: [turn('is email ka reply banao aur invoice attach karo')] } });
+    expect(adapter.searchFiles).toHaveBeenCalledExactlyOnceWith('alice', 'invoice', 6);
+    expect(adapter.searchContacts).not.toHaveBeenCalled();
+    expect(firstMessageContent(captured[0]!)).toContain('[file:invoice-id]');
+    expect(firstMessageContent(captured[0]!)).toContain('[file:f-7]');
+    expect(await res.json()).toEqual({
+      ok: true, intent: 'reply-file', reply: 'Choose a file', detectedEvents: [], detectedOtp: null, followUps: [],
+      sources: [{ kind: 'file', id: 'invoice-id', title: 'invoice.pdf', threadId: 'origin', contentType: 'application/pdf', hasContent: false }],
+    });
+  });
+
+  it.each([
+    ['Schedule a meeting with Rahul tomorrow', 'meeting', { kind: 'person', id: 'found', title: 'Rahul Sharma', email: 'rahul@example.com' }],
+    ['Reply and attach invoice.pdf', 'reply-file', { kind: 'file', id: 'invoice-id', title: 'invoice.pdf', threadId: 'origin', contentType: 'application/pdf', hasContent: false }],
+  ] as const)('offers only matching picker rows when AI is unavailable: %s', async (content, intent, source) => {
+    workspaceRoute();
+    routeCtx.assistant = makeAssistant({ apiKey: null });
+    const res = await aiCall(chatPath, { body: { messages: [turn(content)] } });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true, intent, reply: expect.stringContaining('unavailable'), sources: [source], detectedEvents: [], detectedOtp: null, followUps: [],
+    });
+    expect(captured).toHaveLength(0);
+  });
+
+  it('keeps quoted filenames and attendee email addresses intact in explicit picker queries', async () => {
+    const { adapter } = workspaceRoute();
+    routeCtx.assistant = makeAssistant({ apiKey: null });
+    await aiCall(chatPath, { body: { intent: 'meeting', messages: [turn('Invite rahul+team@example.com')] } });
+    await aiCall(chatPath, { body: { intent: 'reply-file', messages: [turn('Use "Quarterly Report.pdf"')] } });
+    expect(adapter.searchContacts).toHaveBeenCalledExactlyOnceWith('alice', 'rahul+team@example.com', 6);
+    expect(adapter.searchFiles).toHaveBeenCalledExactlyOnceWith('alice', 'Quarterly Report.pdf', 6);
+  });
+
+  it('never substitutes unrelated contacts or files after an empty or failed search', async () => {
+    const { adapter } = workspaceRoute();
+    adapter.searchFiles = () => { throw new Error('private detail'); };
+    routeCtx.assistant = makeAssistant({ apiKey: null });
+    for (const content of ['Schedule a meeting with Noor', 'Reply with "not found.pdf"']) {
+      const res = await aiCall(chatPath, { body: { messages: [turn(content)] } });
+      const result = await res.json();
+      expect(result).toMatchObject({ ok: true, sources: [], detectedEvents: [] });
+      expect(JSON.stringify(result)).not.toContain('private detail');
+    }
+  });
+
+  it('requires authenticated, size-limited JSON and exact confirmation, preflights all IDs and rejects replay', async () => {
+    const { adapter, row } = workspaceRoute();
+    const preview = await aiCall(chatPath, { body: { intent: 'cleanup', messages: [turn('Review')] } });
+    const { approvalId } = await preview.json() as { approvalId: string };
+    const body = { approvalId, threadIds: ['promo'], confirm: true, ownerId: 'alice' };
+    routeCtx.ownerId = null;
+    expect((await aiCall(archivePath, { body })).status).toBe(401);
+    routeCtx.ownerId = 'bob';
+    expect((await aiCall(archivePath, { body })).status).toBe(404);
+    routeCtx.ownerId = 'alice';
+    expect((await aiCall(archivePath, { method: 'GET' })).status).toBe(405);
+    expect((await aiCall(archivePath, { body, contentType: 'text/plain' })).status).toBe(415);
+    expect((await aiCall(archivePath, { rawBody: '{' })).status).toBe(400);
+    expect((await aiCall(archivePath, { body: { ...body, extra: 'x'.repeat(33_000) } })).status).toBe(413);
+    for (const invalid of [
+      { confirm: undefined }, { confirm: 'true' }, { confirm: false }, { approvalId: 1 }, { approvalId: '' },
+      { threadIds: ['promo', 'unknown'] }, { threadIds: ['promo', 'promo'] }, { threadIds: [''] }, { threadIds: [] },
+      { threadIds: 'promo' }, { threadIds: [5] }, { threadIds: Array.from({ length: 101 }, (_, i) => `${i}`) },
+    ]) {
+      const res = await aiCall(archivePath, { body: { ...body, ...invalid } });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: { code: expect.any(String), message: expect.any(String) } });
+    }
+    expect(adapter.archiveThread).not.toHaveBeenCalled();
+    const commit = await aiCall(archivePath, { body: { ...body, ownerId: 'bob' } });
+    expect(commit.status).toBe(200);
+    expect(await commit.json()).toEqual({ ok: true, archived: ['promo'], skipped: [] });
+    expect(row.folder).toBe('ARCHIVE');
+    const replay = await aiCall(archivePath, { body });
+    expect(replay.status).toBe(404);
+    expect(await replay.json()).toMatchObject({ error: { code: 'INVALID_APPROVAL' } });
+    expect(adapter.archiveThread).toHaveBeenCalledExactlyOnceWith('alice', 'promo');
+    expect(captured).toHaveLength(0);
   });
 });

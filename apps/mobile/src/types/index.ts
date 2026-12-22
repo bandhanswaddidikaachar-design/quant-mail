@@ -30,7 +30,7 @@ export type PhishingVerdict = 'LEGITIMATE' | 'SUSPICIOUS' | 'PHISHING' | 'UNKNOW
 
 export type AccountProvider = 'QUANT_MOX' | 'GMAIL' | 'OUTLOOK' | 'IMAP' | 'CUSTOM';
 
-export type AccountStatus = 'ACTIVE' | 'ERROR' | 'PAUSED' | 'SYNCING';
+export type AccountStatus = 'ACTIVE' | 'ERROR' | 'PAUSED' | 'SYNCING' | 'NEEDS_REAUTH';
 
 // ============================================================================
 // Account Model
@@ -45,7 +45,13 @@ export interface Account {
   status: AccountStatus;
   serverHost?: string;
   serverPort?: number;
-  syncCursor?: unknown;
+  needsReauth?: boolean;
+  syncCursor?: {
+    lastSyncedAt?: string | null;
+    syncedMessageCount?: number;
+    lastError?: string | null;
+    hasMore?: boolean;
+  };
   createdAt: string;
   updatedAt: string;
 }
@@ -53,11 +59,15 @@ export interface Account {
 export interface AccountCreateInput {
   email: string;
   displayName: string;
-  provider: AccountProvider;
-  password?: string;
-  host?: string;
-  port?: number;
-  useTls?: boolean;
+  provider: 'CUSTOM_IMAP';
+  credentials: {
+    imapHost: string;
+    imapPort: number;
+    smtpHost: string;
+    smtpPort: number;
+    username: string;
+    password: string;
+  };
 }
 
 // ============================================================================
@@ -340,7 +350,7 @@ export interface EmailTemplateSnippet {
 // ============================================================================
 
 export type RootTabParamList = {
-  Mail: { folder?: Folder; category?: Category } | undefined;
+  Mail: { folder?: Folder; category?: Category; openQuanty?: boolean } | undefined;
   Calendar: { date?: string } | undefined;
   Search: { query?: string } | undefined;
   People: undefined;
@@ -349,7 +359,7 @@ export type RootTabParamList = {
 };
 
 export type RootStackParamList = {
-  MainTabs: undefined;
+  MainTabs: { screen: 'Search'; params: { query: string } } | { screen: 'Settings' } | undefined;
   ThreadDetail: { threadId: string; subject: string };
   EventDetail: { eventId: string; occurrenceStart?: string };
   EventEditor:
@@ -364,7 +374,7 @@ export type RootStackParamList = {
     | undefined;
   ContactDetail: { contactId: string };
   ContactEditor: { contactId?: string; email?: string; name?: string } | undefined;
-  FileViewer: { fileId: string; filename: string; contentType: string };
+  FileViewer: { fileId: string; filename?: string; contentType?: string };
   Compose:
     | {
         threadId?: string;
@@ -374,6 +384,7 @@ export type RootStackParamList = {
         cc?: string[];
         body?: string;
         references?: string[];
+        fileIds?: string[];
         mode?: 'reply' | 'replyAll' | 'forward';
         /** Resume an existing draft (GET /v1/mail/drafts/:id). */
         draftId?: string;

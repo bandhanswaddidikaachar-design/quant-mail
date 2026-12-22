@@ -78,6 +78,28 @@ describe('scroll-chrome hysteresis', () => {
     expect(s.hidden).toBe(false);
   });
 
+  it('lets locks and short content override hidden state, including beyond the new max', () => {
+    const hidden = stepScrollChrome(createScrollChromeState(), 380, { now: 500, maxScrollTop: 410 });
+    expect(hidden.hidden).toBe(true);
+    for (const options of [{ maxScrollTop: 90 }, { maxScrollTop: 400, lockedVisible: true }]) {
+      const shown = stepScrollChrome(hidden, 420, { ...options, now: 510 });
+      expect(shown).toMatchObject({ hidden: false, lastY: options.maxScrollTop, lastToggleAt: 510, accum: 0 });
+      expect(stepScrollChrome(shown, shown.lastY + 30, { now: 540 }).hidden).toBe(false);
+    }
+    const clamped = stepScrollChrome(hidden, 260, { now: 530, maxScrollTop: 260 });
+    expect(clamped).toMatchObject({ hidden: true, lastY: 260, lastToggleAt: 500 });
+    expect(stepScrollChrome(clamped, 0, { maxScrollTop: -3 }).lastY).toBe(0);
+  });
+
+  it('does not re-hide on the bounce after a forced top reveal', () => {
+    let state = stepScrollChrome(createScrollChromeState(), 210, { now: 500 });
+    state = stepScrollChrome(state, -15, { now: 501 });
+    state = stepScrollChrome(state, 5, { now: 510 });
+    state = stepScrollChrome(state, 82, { now: 530 });
+    expect(state).toMatchObject({ hidden: false, lastToggleAt: 501 });
+    expect(stepScrollChrome(state, 120, { now: 700 }).hidden).toBe(true);
+  });
+
   it('keeps chrome visible on short lists to prevent retract-clamp bounce', () => {
     let s = stepScrollChrome(createScrollChromeState(), 60, { maxScrollTop: 141 });
     expect(s.hidden).toBe(false);

@@ -80,7 +80,7 @@ const PROVIDER_LABELS: Record<string, string> = {
 };
 
 function statusTone(status: string, colors: ThemeColors): string {
-  if (status === 'ERROR' || status === 'SYNC_ERROR') return colors.danger;
+  if (status === 'ERROR' || status === 'SYNC_ERROR' || status === 'NEEDS_REAUTH') return colors.danger;
   if (status === 'PAUSED' || status === 'DISCONNECTED') return colors.muted;
   return colors.success;
 }

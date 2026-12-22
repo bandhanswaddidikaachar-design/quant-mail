@@ -62,15 +62,15 @@ import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { dateGroupHeaders } from '@/lib/date-groups';
 import { undoGroupsFor } from '@/lib/mail-undo';
 import {
-  PULL_TRIGGER_PX,
-  SWIPE_TRIGGER_PX,
-  computePullOffset,
-  computeSwipeOffset,
-  detectSwipeIntent,
-  resolveSwipeAction,
-  type SwipeIntent,
+  finishMailGesture,
+  resolveSwipePreferences,
+  startMailGesture,
+  stepMailGesture,
+  type MailGesture,
+  type SwipeAction,
+  type SwipePreferences,
 } from '@/lib/swipe-physics';
-import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
+import { createScrollChromeState, mailPaneMode, resetScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
 
 export type FocusFilter = '' | InboxFocus;
 
@@ -108,7 +108,7 @@ export interface ListPage {
   hasMore: boolean;
 }
 
-interface MailListProps {
+interface MailListProps extends SwipePreferences {
   title: string;
   subtitle: string;
   threads: MailThread[];
@@ -121,7 +121,10 @@ interface MailListProps {
   onQueryChange: (query: string) => void;
   onFocusChange: (focus: FocusFilter) => void;
   onSelect: (thread: MailThreadSummary) => void;
-  onRefresh: () => void;
+  onRefresh: () => void | Promise<unknown>;
+  /** Silent reload after a mutation, distinct from a user-requested provider sync. */
+  onRowsChanged?: () => void;
+  refreshing?: boolean;
   keyboardEnabled?: boolean;
   onNotify?: Notify;
   labels?: Label[];
@@ -179,7 +182,33 @@ const SNOOZE_PRESETS: Array<{ value: SnoozePreset; label: string }> = [
 
 type ThreadOverride = { unread?: boolean; flagged?: boolean; labels?: string[] };
 
-type RowMenu = { threadId: string; kind: 'snooze' | 'label' } | null;
+type RowMenu = { threadId: string; kind: 'snooze' | 'label' | 'move'; viaSwipe?: boolean } | null;
+
+function SwipePreview({ action, thread, ready, offset }: {
+  action: Exclude<SwipeAction, 'none'>;
+  thread: MailThread;
+  ready: boolean;
+  offset: number;
+}) {
+  const { Icon, label } = {
+    archive: { Icon: Archive, label: 'Archive' },
+    trash: { Icon: Trash2, label: 'Trash' },
+    flag: { Icon: Star, label: thread.flagged ? 'Unstar' : 'Star' },
+    read: { Icon: thread.unread ? MailOpen : Mail, label: thread.unread ? 'Read' : 'Unread' },
+    move: { Icon: FolderInput, label: 'Move' },
+    snooze: { Icon: Clock3, label: 'Snooze' },
+  }[action];
+  return (
+    <div
+      className={`swipe-bg swipe-bg-${offset < 0 ? 'left' : 'right'}${ready ? ' ready' : ''}`}
+      data-action={action}
+      aria-hidden
+    >
+      <Icon size={17} />
+      <span>{label}</span>
+    </div>
+  );
+}
 
 function sameLabels(a: string[] | undefined, b: string[] | undefined): boolean {
   const left = [...(a ?? [])].sort().join('\u0000');
@@ -325,6 +354,70 @@ function snoozeHint(preset: SnoozePreset): string {
   return target.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
+/** The phone shell has one chrome owner. Observe only shell changes, not individual messages. */
+export function useMailScrollChrome(
+  pane: 'list' | 'reader',
+  scroller: React.RefObject<HTMLDivElement | null>,
+  scope: string | null,
+  locked: boolean,
+  report?: (hidden: boolean) => void,
+  interrupt?: () => void,
+) {
+  const state = useRef(createScrollChromeState());
+  const canInteract = useRef(true);
+  const reportRef = useRef(report);
+  useEffect(() => { reportRef.current = report; }, [report]);
+
+  useEffect(() => {
+    const el = scroller.current;
+    const shell = el?.closest<HTMLElement>('.qm-suite');
+    const app = el?.closest<HTMLElement>('.app');
+    if (!el || !shell || !app) return;
+    const phone = window.matchMedia('(max-width: 767px)');
+    let mode: ReturnType<typeof mailPaneMode> | undefined;
+    const syncOwner = () => {
+      const next = mailPaneMode(pane, {
+        module: shell.dataset.module,
+        readerOpen: shell.dataset.readerOpen === 'true',
+        phone: phone.matches,
+        visible: !document.hidden && !app.hidden && el.clientHeight > 0,
+        locked: locked || app.classList.contains('nav-drawer-open') ||
+          !!shell.querySelector('[aria-modal="true"], .qc-root, .qm-ctx-menu, .qm-me-menu'),
+      });
+      if (next === mode) return;
+      mode = next;
+      canInteract.current = mode === 'active' || mode === 'desktop';
+      interrupt?.();
+      const offset = Math.min(el.scrollTop, el.scrollHeight - el.clientHeight);
+      state.current = resetScrollChromeState(state.current, offset);
+      if (mode === 'active' || mode === 'locked') reportRef.current?.(false);
+    };
+    const onScroll = () => {
+      if (mode !== 'active' || !el.clientHeight) return;
+      const prev = state.current;
+      const next = stepScrollChrome(prev, el.scrollTop, { maxScrollTop: el.scrollHeight - el.clientHeight });
+      state.current = next;
+      if (next.hidden !== prev.hidden) reportRef.current?.(next.hidden);
+    };
+    syncOwner();
+    const observer = new MutationObserver(syncOwner);
+    observer.observe(shell, { childList: true, attributeFilter: ['data-module', 'data-reader-open'] });
+    observer.observe(app, { attributeFilter: ['class', 'hidden'] });
+    const header = shell.querySelector('.qm-topbar');
+    if (header) observer.observe(header, { childList: true, subtree: true });
+    document.addEventListener('visibilitychange', syncOwner);
+    phone.addEventListener('change', syncOwner);
+    el.addEventListener('scroll', onScroll);
+    return () => {
+      observer.disconnect();
+      document.removeEventListener('visibilitychange', syncOwner);
+      phone.removeEventListener('change', syncOwner);
+      el.removeEventListener('scroll', onScroll);
+    };
+  }, [interrupt, locked, pane, scope, scroller]);
+  return canInteract;
+}
+
 export default function MailList({
   title,
   subtitle,
@@ -339,6 +432,11 @@ export default function MailList({
   onFocusChange,
   onSelect,
   onRefresh,
+  onRowsChanged,
+  refreshing = false,
+  swipeLeft,
+  swipeRight,
+  swipeActions,
   keyboardEnabled = true,
   onNotify,
   labels = [],
@@ -364,8 +462,9 @@ export default function MailList({
   const [batchBusy, setBatchBusy] = useState(false);
   const [starPending, setStarPending] = useState<Set<string>>(() => new Set());
   const [fromDraft, setFromDraft] = useState(filters.from);
-  const [swipeState, setSwipeState] = useState<{ threadId: string; offsetX: number } | null>(null);
-  const [pullOffset, setPullOffset] = useState(0);
+  const [preview, setPreview] = useState<MailGesture | null>(null);
+  const [refreshPending, setRefreshPending] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [searchFocused, setSearchFocused] = useState(false);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
@@ -375,20 +474,30 @@ export default function MailList({
   const filterSheetRef = useRef<HTMLDivElement | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const listScrollRef = useRef<HTMLDivElement | null>(null);
-  const scrollChromeRef = useRef(createScrollChromeState());
   const longPressTimerRef = useRef<number | null>(null);
-  const longPressFiredRef = useRef(false);
   const prevSelectedIdRef = useRef<string | null>(selectedId);
-  const swipeGestureRef = useRef<{
-    threadId: string;
-    startX: number;
-    startY: number;
-    intent: SwipeIntent;
-    offsetX: number;
-    folder: string;
-  } | null>(null);
+  const gestureRef = useRef<MailGesture | null>(null);
   const swipeSuppressClickRef = useRef(false);
-  const pullGestureRef = useRef<{ startY: number; pulling: boolean; offset: number } | null>(null);
+  const refreshInFlight = useRef(false);
+  const syncing = loading || refreshing || refreshPending;
+  const listError = error || (refreshFailed ? 'Could not refresh this list.' : null);
+  const sides = resolveSwipePreferences({ swipeLeft, swipeRight, swipeActions });
+
+  const refresh = useCallback(async () => {
+    if (loading || refreshing || refreshInFlight.current) return;
+    refreshInFlight.current = true;
+    setRefreshPending(true);
+    setRefreshFailed(false);
+    try {
+      await onRefresh();
+    } catch {
+      setRefreshFailed(true);
+    } finally {
+      refreshInFlight.current = false;
+      setRefreshPending(false);
+    }
+  }, [loading, onRefresh, refreshing]);
+  const rowsChanged = onRowsChanged ?? refresh;
 
   useEffect(() => {
     setFromDraft(filters.from);
@@ -595,7 +704,7 @@ export default function MailList({
                   } catch (cause) {
                     onNotify?.(apiErrorMessage(cause, 'Undo'), 'error');
                   } finally {
-                    onRefresh();
+                    rowsChanged();
                   }
                 },
               },
@@ -608,17 +717,17 @@ export default function MailList({
           onNotify?.(message, 'ok');
         }
         if (clearSelection) setSelectedIds(new Set());
-        onRefresh();
+        rowsChanged();
         return true;
       } catch (cause) {
         onNotify?.(apiErrorMessage(cause, message), 'error');
-        onRefresh();
+        rowsChanged();
         return false;
       } finally {
         setBatchBusy(false);
       }
     },
-    [batchBusy, onNotify, onRefresh, unhideThreads],
+    [batchBusy, onNotify, rowsChanged, unhideThreads],
   );
 
   const revertOverrides = useCallback((ids: string[]) => {
@@ -732,20 +841,35 @@ export default function MailList({
     [hideThreads, runBatch, selectedThreads, unhideThreads],
   );
 
-  const moveSelected = useCallback(
-    (category: MailCategory) => {
-      const ids = selectedThreads.map((thread) => thread.threadId);
-      if (ids.length === 0) return;
-      setOpenMenu(null);
-      const label = categoryMeta(category).label;
-      void runBatch(
-        ids,
-        (id) => reassignCategory(id, category, true),
-        ids.length === 1 ? `Moved to ${label}` : `${ids.length} threads moved to ${label}`,
-        true,
-      );
-    },
-    [runBatch, selectedThreads],
+  const renderMoveMenu = (targets: MailThread[], singleRow = false) => (
+    <div className={`batch-menu${singleRow ? ' row-menu' : ''}`} role="menu" aria-label="Move to category">
+      <span className="batch-menu-label">Move to</span>
+      {CATEGORY_META.map(({ value, icon: Icon, label }) => (
+        <button
+          key={value}
+          type="button"
+          role="menuitem"
+          className="batch-menu-item"
+          onClick={() => {
+            const ids = targets.map((thread) => thread.threadId);
+            setOpenMenu(null);
+            setRowMenu(null);
+            void runBatch(
+              ids,
+              (id) => reassignCategory(id, value, true),
+              ids.length === 1 ? `Moved to ${label}` : `${ids.length} threads moved to ${label}`,
+              !singleRow,
+            );
+          }}
+        >
+          <Icon size={13} aria-hidden />
+          <span>{label}</span>
+          {targets.length > 0 && targets.every((thread) => thread.category === value) ? (
+            <Check size={13} className="batch-menu-check" aria-hidden />
+          ) : null}
+        </button>
+      ))}
+    </div>
   );
 
   const toggleThreadStar = useCallback(
@@ -757,7 +881,7 @@ export default function MailList({
       setOverrides((current) => ({ ...current, [id]: { ...current[id], flagged: nextFlagged } }));
       try {
         await patchThreadState(id, { flagged: nextFlagged });
-        onRefresh();
+        rowsChanged();
       } catch (cause) {
         setOverrides((current) => {
           const next = { ...current };
@@ -773,7 +897,7 @@ export default function MailList({
         });
       }
     },
-    [onNotify, onRefresh, starPending],
+    [onNotify, rowsChanged, starPending],
   );
 
   const moveHighlight = useCallback(
@@ -1078,28 +1202,6 @@ export default function MailList({
     [hideThreads, runBatch, unhideThreads],
   );
 
-  useEffect(() => {
-    if (selectionCount > 0 || searchFocused) {
-      const wasHidden = scrollChromeRef.current.hidden;
-      scrollChromeRef.current = createScrollChromeState();
-      if (wasHidden) onChromeHiddenChange?.(false);
-    }
-  }, [onChromeHiddenChange, searchFocused, selectionCount]);
-
-  useEffect(() => {
-    scrollChromeRef.current = createScrollChromeState();
-    onChromeHiddenChange?.(false);
-  }, [onChromeHiddenChange, subtitle, title]);
-
-  useEffect(
-    () => () => {
-      if (longPressTimerRef.current !== null) {
-        window.clearTimeout(longPressTimerRef.current);
-      }
-    },
-    [],
-  );
-
   const clearLongPress = useCallback(() => {
     if (longPressTimerRef.current !== null) {
       window.clearTimeout(longPressTimerRef.current);
@@ -1107,139 +1209,126 @@ export default function MailList({
     }
   }, []);
 
-  const handleListScroll = useCallback(
-    (event: React.UIEvent<HTMLDivElement>) => {
-      const el = event.currentTarget;
-      const prev = scrollChromeRef.current;
-      const next = stepScrollChrome(prev, el.scrollTop, {
-        lockedVisible: selectionCount > 0 || searchFocused,
-        maxScrollTop: el.scrollHeight - el.clientHeight,
-      });
-      scrollChromeRef.current = next;
-      if (next.hidden !== prev.hidden) {
-        onChromeHiddenChange?.(next.hidden);
-      }
-    },
-    [onChromeHiddenChange, searchFocused, selectionCount],
+  const cancelGesture = useCallback(() => {
+    clearLongPress();
+    if (!gestureRef.current) return;
+    gestureRef.current = null;
+    swipeSuppressClickRef.current = true;
+    setPreview(null);
+  }, [clearLongPress]);
+
+  const chromeLocked = selectionCount > 0 || searchFocused || filterSheetOpen || !!openMenu || !!rowMenu;
+  const scrollScope = JSON.stringify([title, subtitle, selectedId, query, focus, filters, page?.offset, displayThreads.length]);
+  const canInteract = useMailScrollChrome(
+    'list', listScrollRef, scrollScope, chromeLocked, onChromeHiddenChange, cancelGesture,
   );
-
-  const handleRowTouchStart = useCallback(
-    (event: React.TouchEvent<HTMLDivElement>, thread: MailThread) => {
-      const touch = event.touches[0];
-      if (!touch) return;
-      clearLongPress();
-      longPressFiredRef.current = false;
-      swipeGestureRef.current = {
-        threadId: thread.threadId,
-        startX: touch.clientX,
-        startY: touch.clientY,
-        intent: 'pending',
-        offsetX: 0,
-        folder: thread.folder,
-      };
-      longPressTimerRef.current = window.setTimeout(() => {
-        longPressTimerRef.current = null;
-        longPressFiredRef.current = true;
-        swipeSuppressClickRef.current = true;
-        window.setTimeout(() => {
-          swipeSuppressClickRef.current = false;
-        }, 320);
-        try {
-          navigator.vibrate?.(12);
-        } catch {
-          // Vibration API is optional.
-        }
-        toggleSelected(thread.threadId);
-      }, 420);
-    },
-    [clearLongPress, toggleSelected],
-  );
-
-  const handleRowTouchMove = useCallback(
-    (event: React.TouchEvent<HTMLDivElement>, thread: MailThread) => {
-      const gesture = swipeGestureRef.current;
-      const touch = event.touches[0];
-      if (!gesture || !touch || gesture.threadId !== thread.threadId) return;
-      const dx = touch.clientX - gesture.startX;
-      const dy = touch.clientY - gesture.startY;
-      if (Math.abs(dx) > 8 || Math.abs(dy) > 8) {
-        clearLongPress();
-      }
-      if (gesture.intent === 'pending') {
-        const nextIntent = detectSwipeIntent(dx, dy);
-        gesture.intent = nextIntent;
-        if (nextIntent === 'vertical') return;
-      }
-      if (gesture.intent !== 'horizontal') return;
-      const offsetX = computeSwipeOffset(dx);
-      gesture.offsetX = offsetX;
-      setSwipeState({ threadId: thread.threadId, offsetX });
-    },
-    [clearLongPress],
-  );
-
-  const finishRowSwipe = useCallback(
-    (thread: MailThread) => {
-      clearLongPress();
-      const gesture = swipeGestureRef.current;
-      swipeGestureRef.current = null;
-      if (longPressFiredRef.current) {
-        longPressFiredRef.current = false;
-        setSwipeState((current) => (current?.threadId === thread.threadId ? null : current));
-        return;
-      }
-      if (!gesture || gesture.threadId !== thread.threadId) return;
-      const finalX = gesture.offsetX;
-      setSwipeState((current) => (current?.threadId === thread.threadId ? null : current));
-      if (gesture.intent !== 'horizontal' || Math.abs(finalX) < 16) return;
-      swipeSuppressClickRef.current = true;
-      window.setTimeout(() => {
-        swipeSuppressClickRef.current = false;
-      }, 280);
-      const action = resolveSwipeAction(finalX, gesture.folder);
-      if (action === 'archive') runHoverAction('archive', thread);
-      else if (action === 'trash') runHoverAction('trash', thread);
-      else if (action === 'read') runHoverAction('read', thread);
-    },
-    [clearLongPress, runHoverAction],
-  );
-
-  const handleListTouchStart = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
-    const scroller = listScrollRef.current;
-    const touch = event.touches[0];
-    if (!scroller || !touch || scroller.scrollTop > 0) return;
-    pullGestureRef.current = { startY: touch.clientY, pulling: false, offset: 0 };
-  }, []);
-
-  const handleListTouchMove = useCallback((event: React.TouchEvent<HTMLDivElement>) => {
-    const pull = pullGestureRef.current;
-    const scroller = listScrollRef.current;
-    const touch = event.touches[0];
-    if (!pull || !scroller || !touch) return;
-    if (swipeGestureRef.current?.intent === 'horizontal') {
-      pullGestureRef.current = null;
-      setPullOffset(0);
-      return;
-    }
-    if (scroller.scrollTop > 0) return;
-    const dy = touch.clientY - pull.startY;
-    if (dy <= 12) return;
-    pull.pulling = true;
-    const offset = computePullOffset(dy);
-    pull.offset = offset;
-    setPullOffset(offset);
-  }, []);
-
-  const handleListTouchEnd = useCallback(() => {
-    const pull = pullGestureRef.current;
-    pullGestureRef.current = null;
-    if (pull?.pulling && pull.offset >= PULL_TRIGGER_PX * 0.72) {
-      onRefresh();
-    }
-    setPullOffset(0);
-  }, [onRefresh]);
 
   useEffect(() => {
+    // A refresh, replacement row or preference change invalidates the old preview.
+    cancelGesture();
+  }, [batchBusy, cancelGesture, sides.left, sides.right, syncing, threads]);
+
+  useEffect(() => {
+    const el = listScrollRef.current;
+    if (!el) return;
+    const onTouchStart = (event: TouchEvent) => {
+      // The second finger can land outside the list entirely.
+      if (event.touches.length !== 1) cancelGesture();
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      const gesture = gestureRef.current;
+      if (!gesture) return;
+      const next = stepMailGesture(gesture, event.touches, el.scrollTop);
+      if (!next || event.defaultPrevented || !event.cancelable) {
+        cancelGesture();
+        return;
+      }
+      const touch = event.touches[0];
+      if (Math.abs(touch.clientX - gesture.start.clientX) > 8 || Math.abs(touch.clientY - gesture.start.clientY) > 8) {
+        clearLongPress();
+      }
+      if (next.intent === 'pending') return;
+      // Only consume an intentional swipe or pull at the top. Leave native scrolling and pinch zoom alone.
+      event.preventDefault();
+      gestureRef.current = next;
+      setPreview(next);
+    };
+    window.addEventListener('touchstart', onTouchStart, { capture: true, passive: true });
+    window.addEventListener('blur', cancelGesture);
+    document.addEventListener('visibilitychange', cancelGesture);
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    return () => {
+      clearLongPress();
+      window.removeEventListener('touchstart', onTouchStart, true);
+      window.removeEventListener('blur', cancelGesture);
+      document.removeEventListener('visibilitychange', cancelGesture);
+      el.removeEventListener('touchmove', onTouchMove);
+    };
+  }, [cancelGesture, clearLongPress]);
+
+  const handleListTouchStart = (event: React.TouchEvent<HTMLDivElement>) => {
+    if (gestureRef.current || event.touches.length !== 1) {
+      cancelGesture();
+      return;
+    }
+    swipeSuppressClickRef.current = false;
+    const target = event.target as Element;
+    if (!canInteract.current || syncing || batchBusy || chromeLocked || event.defaultPrevented ||
+        target.closest('button, input, textarea, select, a, [contenteditable], [role="menu"]')) return;
+    const rowId = target.closest<HTMLElement>('.thread-row')?.dataset.threadId;
+    const row = rowId && subtitle !== 'drafts' ? displayThreads.find((item) => item.threadId === rowId) : undefined;
+    if (row && starPending.has(row.threadId)) return;
+    const gesture = startMailGesture(event.touches, event.currentTarget.scrollTop, sides, row);
+    gestureRef.current = gesture;
+    const id = gesture?.threadId;
+    if (!gesture || !id) return;
+    longPressTimerRef.current = window.setTimeout(() => {
+      if (gestureRef.current !== gesture) return;
+      cancelGesture();
+      if (!canInteract.current || listScrollRef.current?.scrollTop !== gesture.scrollTop || !rowRefs.current.has(id)) return;
+      try {
+        navigator.vibrate?.(12);
+      } catch {
+        // Vibration API is optional.
+      }
+      toggleSelected(id);
+    }, 420);
+  };
+
+  const handleListTouchEnd = (event: React.TouchEvent<HTMLDivElement>) => {
+    const gesture = gestureRef.current;
+    if (!gesture) return;
+    if (!canInteract.current || event.defaultPrevented || document.hidden || !event.currentTarget.clientHeight) {
+      cancelGesture();
+      return;
+    }
+    const top = event.currentTarget.scrollTop;
+    const tap = gesture.intent === 'pending' && event.touches.length === 0 &&
+      stepMailGesture(gesture, event.changedTouches, top)?.intent === 'pending';
+    const commit = finishMailGesture(gesture, event.touches.length, event.changedTouches, top);
+    cancelGesture();
+    swipeSuppressClickRef.current = !tap;
+    if (!tap && event.cancelable) event.preventDefault();
+    if (!commit || syncing || batchBusy || chromeLocked) return;
+    if (commit.action === 'refresh') {
+      void refresh();
+      return;
+    }
+    const row = displayThreads.find((item) => item.threadId === commit.threadId);
+    if (!row || row.folder === 'DRAFTS' || subtitle === 'drafts' || commit.action === 'none') return;
+    if (commit.action === 'move' || commit.action === 'snooze') {
+      setRowMenu({ threadId: row.threadId, kind: commit.action, viaSwipe: true });
+    } else {
+      runHoverAction(commit.action, row);
+    }
+  };
+
+  useEffect(() => {
+    if (!rowMenu) return;
+    if (rowMenu.viaSwipe) {
+      // The last row may be flush with the bottom of the scrollport.
+      rowMenuRef.current?.querySelector('.row-menu')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
     const onPointerDown = (event: globalThis.MouseEvent) => {
       const target = event.target as Node | null;
       if (target && rowMenuRef.current?.contains(target)) return;
@@ -1345,7 +1434,7 @@ export default function MailList({
   const emptyTitle = emptyCopy[emptyKind].title;
   const emptySubtext = emptyHint ?? emptyCopy[emptyKind].text;
 
-  const isChromeHidden = chromeHidden && selectionCount === 0 && !searchFocused;
+  const isChromeHidden = chromeHidden && !chromeLocked;
 
   return (
     <section
@@ -1478,29 +1567,7 @@ export default function MailList({
                   <FolderInput size={15} aria-hidden />
                   <ChevronDown size={10} className="batch-caret" aria-hidden />
                 </button>
-                {openMenu === 'move' ? (
-                  <div className="batch-menu" role="menu" aria-label="Move to category">
-                    <span className="batch-menu-label">Move to</span>
-                    {CATEGORY_META.map((entry) => {
-                      const Icon = entry.icon;
-                      return (
-                        <button
-                          key={entry.value}
-                          type="button"
-                          role="menuitem"
-                          className="batch-menu-item"
-                          onClick={() => moveSelected(entry.value)}
-                        >
-                          <Icon size={13} aria-hidden />
-                          <span>{entry.label}</span>
-                          {selectedThreads.length > 0 && selectedThreads.every((thread) => thread.category === entry.value) ? (
-                            <Check size={13} className="batch-menu-check" aria-hidden />
-                          ) : null}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : null}
+                {openMenu === 'move' ? renderMoveMenu(selectedThreads) : null}
               </div>
               <button
                 type="button"
@@ -1592,20 +1659,26 @@ export default function MailList({
         className="list-scroll"
         role="list"
         aria-label="Threads"
-        onScroll={handleListScroll}
+        onScroll={cancelGesture}
         onTouchStart={handleListTouchStart}
-        onTouchMove={handleListTouchMove}
         onTouchEnd={handleListTouchEnd}
-        onTouchCancel={handleListTouchEnd}
+        onTouchCancel={cancelGesture}
+        onPointerDownCapture={() => { swipeSuppressClickRef.current = false; }}
+        onClickCapture={(event) => {
+          if (swipeSuppressClickRef.current && event.detail !== 0) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
       >
-        {pullOffset > 0 ? (
+        {preview?.action === 'refresh' ? (
           <div
-            className={`ptr-indicator${pullOffset >= PULL_TRIGGER_PX * 0.72 ? ' ready' : ''}`}
-            style={{ height: pullOffset }}
+            className={`ptr-indicator${preview.ready ? ' ready' : ''}`}
+            style={{ transform: `translateY(calc(${preview.offset}px - 100%))` }}
             aria-live="polite"
           >
-            <RefreshCw size={14} className={pullOffset >= PULL_TRIGGER_PX * 0.72 ? 'ptr-spin' : undefined} aria-hidden />
-            <span>{pullOffset >= PULL_TRIGGER_PX * 0.72 ? 'Release to sync' : 'Pull to refresh'}</span>
+            <RefreshCw size={14} className={preview.ready ? 'ptr-spin' : undefined} aria-hidden />
+            <span>{preview.ready ? 'Release to sync' : 'Pull to refresh'}</span>
           </div>
         ) : null}
 
@@ -1615,13 +1688,13 @@ export default function MailList({
               <div className="list-title-row">
                 <h1 className="list-title">{title}</h1>
                 <span className="list-count">
-                  {loading ? 'syncing' : `${threads.length} ${threads.length === 1 ? 'thread' : 'threads'}`}
+                  {syncing ? 'syncing' : `${threads.length} ${threads.length === 1 ? 'thread' : 'threads'}`}
                 </span>
                 <button
                   type="button"
                   className="list-refresh"
-                  onClick={onRefresh}
-                  disabled={loading}
+                  onClick={refresh}
+                  disabled={syncing}
                   aria-label="Refresh"
                   title="Refresh"
                 >
@@ -1766,7 +1839,7 @@ export default function MailList({
           </>
         ) : null}
 
-      {onEmptyFolder && (subtitle === 'trash' || subtitle === 'spam') && displayThreads.length > 0 && !error ? (
+      {onEmptyFolder && (subtitle === 'trash' || subtitle === 'spam') && displayThreads.length > 0 && !listError ? (
         <div className="list-empty-bar">
           <span>
             {subtitle === 'trash'
@@ -1779,23 +1852,23 @@ export default function MailList({
           </button>
         </div>
       ) : null}
-        {error ? (
-          <div className="center-state" role="alert">
-            <ShieldAlert size={22} aria-hidden />
-            <span>{error}</span>
-            <button type="button" className="btn sm ghost" onClick={onRefresh}>
+        {listError ? (
+          <div className={displayThreads.length ? 'inline-error list-refresh-error' : 'center-state'} role="alert">
+            <ShieldAlert size={18} aria-hidden />
+            <span>{listError}</span>
+            <button type="button" className="btn sm ghost" disabled={syncing} onClick={refresh}>
               Retry
             </button>
           </div>
         ) : null}
 
-        {!error && loading && threads.length === 0
+        {!listError && syncing && threads.length === 0
           ? Array.from({ length: 7 }).map((_, index) => (
               <div key={`skeleton-${index}`} className="skeleton" style={{ height: 92 }} aria-hidden />
             ))
           : null}
 
-        {!error && !loading && displayThreads.length === 0 ? (
+        {!listError && !syncing && displayThreads.length === 0 ? (
           <div className={`empty-state empty-${emptyKind}`} role="status" aria-live="polite">
             <span className="empty-art" aria-hidden>
               {emptyKind === 'filters' || emptyKind === 'search' ? (
@@ -1845,8 +1918,7 @@ export default function MailList({
           </div>
         ) : null}
 
-        {!error
-          ? displayThreads.map((thread, index) => {
+        {displayThreads.map((thread, index) => {
               const unread = thread.unread;
               const selected = selectedIds.has(thread.threadId);
               const active = highlightIndex === index;
@@ -1861,10 +1933,9 @@ export default function MailList({
               const category = categoryMeta(thread.category);
               const CategoryIcon = category.icon;
               const groupHeader = groupHeaders[index];
-              const rowOffsetX = swipeState?.threadId === thread.threadId ? swipeState.offsetX : 0;
-              const leftActionIsTrash =
-                thread.folder === 'ARCHIVE' || thread.folder === 'TRASH' || thread.folder === 'SPAM';
-              const swipeReady = Math.abs(rowOffsetX) >= SWIPE_TRIGGER_PX;
+              const swipe = preview?.threadId === thread.threadId && preview.intent === 'horizontal' ? preview : null;
+              const rowOffsetX = swipe?.offset ?? 0;
+              const menuOpen = rowMenu?.threadId === thread.threadId;
               return (
                 <Fragment key={thread.threadId}>
                 {groupHeader ? (
@@ -1872,21 +1943,9 @@ export default function MailList({
                     {groupHeader}
                   </div>
                 ) : null}
-                <div className="thread-swipe-wrap">
-                  {rowOffsetX > 0 ? (
-                    <div className={`swipe-bg swipe-bg-right${swipeReady ? ' ready' : ''}`} aria-hidden>
-                      {unread ? <MailOpen size={17} /> : <Mail size={17} />}
-                      <span>{unread ? 'Read' : 'Unread'}</span>
-                    </div>
-                  ) : null}
-                  {rowOffsetX < 0 ? (
-                    <div
-                      className={`swipe-bg swipe-bg-left${leftActionIsTrash ? ' danger' : ''}${swipeReady ? ' ready' : ''}`}
-                      aria-hidden
-                    >
-                      <span>{leftActionIsTrash ? 'Delete' : 'Archive'}</span>
-                      {leftActionIsTrash ? <Trash2 size={17} /> : <Archive size={17} />}
-                    </div>
+                <div className={`thread-swipe-wrap${menuOpen ? ' menu-open' : ''}`}>
+                  {swipe && swipe.action !== 'refresh' && swipe.action !== 'none' ? (
+                    <SwipePreview action={swipe.action} thread={thread} ready={swipe.ready} offset={rowOffsetX} />
                   ) : null}
                 <div
                   role="listitem"
@@ -1897,12 +1956,8 @@ export default function MailList({
                   className={`thread-row${unread ? ' unread' : ''}${selected ? ' is-selected' : ''}${active ? ' is-active' : ''}${rowOffsetX !== 0 ? ' is-swiping' : ''}`}
                   style={rowOffsetX !== 0 ? { transform: `translate3d(${rowOffsetX}px, 0, 0)` } : undefined}
                   aria-current={active ? 'true' : undefined}
-                  onTouchStart={(event) => handleRowTouchStart(event, thread)}
-                  onTouchMove={(event) => handleRowTouchMove(event, thread)}
-                  onTouchEnd={() => finishRowSwipe(thread)}
-                  onTouchCancel={() => finishRowSwipe(thread)}
+                  data-thread-id={thread.threadId}
                   onClick={() => {
-                    if (swipeSuppressClickRef.current) return;
                     if (selectionCount > 0) {
                       setHighlightIndex(index);
                       toggleSelected(thread.threadId);
@@ -2012,11 +2067,11 @@ export default function MailList({
                     </div>
                   </div>
 
-                  {hoverActions.length > 0 ? (
+                  {hoverActions.length > 0 || menuOpen ? (
                     <div
-                      className={`row-actions${rowMenu?.threadId === thread.threadId ? ' pinned' : ''}`}
+                      className={`row-actions${menuOpen ? ' pinned' : ''}${menuOpen && rowMenu.viaSwipe ? ' swipe-menu' : ''}`}
                       onClick={(event) => event.stopPropagation()}
-                      ref={rowMenu?.threadId === thread.threadId ? rowMenuRef : undefined}
+                      ref={menuOpen ? rowMenuRef : undefined}
                     >
                       {hoverActions.map((action) => {
                         const meta = HOVER_META[action];
@@ -2067,7 +2122,7 @@ export default function MailList({
                           </button>
                         );
                       })}
-                      {!hoverActions.includes('label') ? (
+                      {hoverActions.length > 0 && !hoverActions.includes('label') ? (
                         <button
                           type="button"
                           className="row-act"
@@ -2079,7 +2134,8 @@ export default function MailList({
                         </button>
                       ) : null}
 
-                      {rowMenu?.threadId === thread.threadId && rowMenu.kind === 'snooze' ? (
+                      {menuOpen && rowMenu.kind === 'move' ? renderMoveMenu([thread], true) : null}
+                      {menuOpen && rowMenu.kind === 'snooze' ? (
                         <div className="batch-menu row-menu" role="menu" aria-label="Snooze presets">
                           <span className="batch-menu-label">Snooze until</span>
                           {SNOOZE_PRESETS.map((preset) => (
@@ -2170,8 +2226,7 @@ export default function MailList({
                 </div>
                 </Fragment>
               );
-            })
-          : null}
+            })}
       </div>
 
       {page && onPageChange && (page.offset > 0 || page.hasMore) ? (

@@ -20,6 +20,7 @@
     },
     "android": {
       "package": "in.quantrinity.quantmail",
+      "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "backgroundColor": "#000000"
       },

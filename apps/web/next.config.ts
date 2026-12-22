@@ -25,6 +25,10 @@ const nextConfig: NextConfig = {
         destination: `${apiOrigin}/v1/:path*`,
       },
       {
+        source: '/mcp',
+        destination: `${apiOrigin}/mcp`,
+      },
+      {
         source: '/health',
         destination: `${apiOrigin}/health`,
       },

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ActivityIndicator,
   Alert,
+  KeyboardAvoidingView,
   Platform,
   ScrollView,
   StyleSheet,
@@ -32,7 +33,6 @@ import { Account, AiAssistRequest, EmailTemplateSnippet } from '../types';
 import { apiClient } from '../lib/api-client';
 import {
   AvailabilitySlot,
-  ComposeAttachmentInput,
   cancelScheduledSend,
   createDraft,
   deleteDraft,
@@ -52,6 +52,8 @@ import {
   waitForSendJob,
 } from '../lib/api-compose';
 import { readCachedPrefs } from '../lib/api-settings';
+import { fileContentSource, getFile } from '../lib/api-files';
+import { AttachmentError, attachmentPayload, saveComposeDraft, stageAttachment, stageReplyFiles } from '../lib/compose-drafts';
 import { storage } from '../lib/storage';
 import { countOutbox, enqueueOutboxItem, isOfflineError } from '../lib/offline-cache';
 import type { SendMailRequest } from '../lib/api-compose';
@@ -98,6 +100,8 @@ export interface ComposeParams {
   cc?: string[];
   body?: string;
   references?: string[];
+  /** Opaque Files ids only. Download bytes into local staged state, never navigation. */
+  fileIds?: string[];
   mode?: 'reply' | 'replyAll' | 'forward';
   /** Reopen an existing server draft. */
   draftId?: string;
@@ -144,16 +148,24 @@ interface ToastState {
 type DraftStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 const AUTOSAVE_DELAY_MS = 1500;
-const KeyboardAvoidingView: any = (rn as any).KeyboardAvoidingView;
 
-export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.ReactNode {
-  const params = route?.params ?? {};
+export function ComposeScreen(props: ComposeScreenProps): React.ReactNode {
+  const params = props.route?.params;
+  // A reused navigation screen must not carry an old draft id, editor contents or downloads across targets.
+  const key = JSON.stringify([params?.draftId, params?.accountId, params?.threadId, params?.inReplyTo, params?.fileIds]);
+  return <ComposeEditor key={key} {...props} />;
+}
+
+function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNode {
+  const params = useRef(route?.params ?? {}).current;
   const styles = useStyles();
   const { colors } = useTheme();
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [accountsLoaded, setAccountsLoaded] = useState(false);
   const [accountId, setAccountId] = useState<string>(params.accountId ?? '');
-  const [draftLoading, setDraftLoading] = useState<boolean>(Boolean(params.draftId));
+  const [draftLoading, setDraftLoading] = useState(Boolean(params.draftId || params.fileIds?.length));
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [templatesOpen, setTemplatesOpen] = useState(false);
   const [templates, setTemplates] = useState<EmailTemplateSnippet[] | null>(null);
   const [templatesError, setTemplatesError] = useState<string | null>(null);
@@ -211,7 +223,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   });
 
   const activeAccount = useMemo(
-    () => accounts.find((account) => account.accountId === accountId) ?? accounts[0] ?? null,
+    () => (accountId ? accounts.find((account) => account.accountId === accountId) : accounts[0]) ?? null,
     [accounts, accountId],
   );
 
@@ -244,47 +256,62 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     };
   }, []);
 
-  // Reopen a saved draft (GET /v1/mail/drafts/:id).
+  // Gate the editor, autosave and send on the entire draft + file set, never a partial download.
   useEffect(() => {
-    const id = params.draftId;
-    if (!id) return;
-    let cancelled = false;
+    const { draftId, fileIds = [] } = params;
+    if (!draftId && !fileIds.length) return;
+    const controller = new AbortController();
+    const { signal } = controller;
     setDraftLoading(true);
-    getDraft(id)
-      .then((draft) => {
-        if (cancelled || !mounted.current) return;
-        draftIdRef.current = draft.draftId;
+    setLoadError(null);
+    const hydrate = async () => {
+      const draft = draftId ? await getDraft(draftId) : null;
+      if (signal.aborted) return;
+      const threadId = draft?.threadId ?? params.threadId;
+      const inReplyTo = draft?.inReplyTo ?? params.inReplyTo;
+      const references = draft?.references.length ? draft.references : params.references ?? [];
+      const isReply = threadId || inReplyTo || references.length || params.mode === 'reply' || params.mode === 'replyAll';
+      if (fileIds.length && isReply && (!threadId || !inReplyTo || !references.includes(inReplyTo) ||
+          !(draft?.accountId || params.accountId) || !(draft?.to ?? params.to)?.length)) {
+        throw new AttachmentError('Reply details are incomplete. Open the thread and choose the file again.');
+      }
+      const files = await stageReplyFiles(draft?.attachments ?? [], fileIds, async (id) => {
+        if (signal.aborted) throw new Error('Cancelled');
+        return getFile(id);
+      }, async (id, remaining) => {
+        if (signal.aborted) throw new Error('Cancelled');
+        const { uri, headers } = await fileContentSource(id);
+        return readUriAsBase64(uri, { headers, remaining, signal });
+      });
+      if (signal.aborted) return;
+      draftIdRef.current = draftId ?? null;
+      draftThreadId.current = threadId;
+      replyMeta.current = { inReplyTo, references };
+      if (draft) {
         setTo(draft.to);
         setCc(draft.cc);
         setBcc(draft.bcc);
-        if (draft.cc.length > 0 || draft.bcc.length > 0) setShowCcBcc(true);
+        setShowCcBcc(draft.cc.length > 0 || draft.bcc.length > 0);
         setSubject(draft.subject);
         setBody(draft.body);
         if (draft.accountId) setAccountId(draft.accountId);
-        replyMeta.current = {
-          inReplyTo: draft.inReplyTo ?? replyMeta.current.inReplyTo,
-          references: draft.references.length > 0 ? draft.references : replyMeta.current.references,
-        };
-        if (draft.threadId) draftThreadId.current = draft.threadId;
-        setDraftStatus('saved');
-      })
-      .catch((cause) => {
-        if (cancelled || !mounted.current) return;
-        if (isNotFoundError(cause)) {
-          // Keep editing as a new message; autosave creates a fresh draft.
-          draftIdRef.current = null;
-          setSendError('Draft not found. It may have been sent or deleted.');
-        } else {
-          setSendError(describeComposeError(cause, 'Could not open this draft.'));
-        }
-      })
-      .finally(() => {
-        if (!cancelled && mounted.current) setDraftLoading(false);
-      });
-    return () => {
-      cancelled = true;
+      }
+      savedAttachmentVersion.current = 0;
+      attachmentVersion.current = fileIds.length ? 1 : 0;
+      dirty.current = fileIds.length > 0;
+      setStaged(files);
+      setDraftStatus(draft && !fileIds.length ? 'saved' : 'idle');
     };
-  }, [params.draftId]);
+    void hydrate().catch((cause) => {
+      if (signal.aborted) return;
+      setLoadError(cause instanceof AttachmentError ? cause.message : fileIds.length
+        ? 'Could not load all attachments. Check your connection and retry, or choose another file.'
+        : isNotFoundError(cause) ? 'Draft not found. It may have been sent or deleted.' : 'Could not open the draft. Try again.');
+    }).finally(() => {
+      if (!signal.aborted) setDraftLoading(false);
+    });
+    return () => controller.abort();
+  }, [params.draftId, params.fileIds, loadAttempt]);
 
   useEffect(() => {
     let cancelled = false;
@@ -308,7 +335,8 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
 
   useEffect(() => {
     const threadId = params.threadId;
-    if (!threadId || params.draftId || !accountsLoaded || hydratedThread.current === threadId) return;
+    // A file reply is already bound to the message at prompt time; do not re-target it to newer mail.
+    if (!threadId || params.draftId || params.fileIds?.length || !accountsLoaded || hydratedThread.current === threadId) return;
     hydratedThread.current = threadId;
     apiClient
       .getThread(threadId)
@@ -354,7 +382,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         }
       })
       .catch(() => undefined);
-  }, [params.threadId, params.mode, params.subject, accountsLoaded]);
+  }, [params.threadId, params.mode, params.subject, params.draftId, params.fileIds, accountsLoaded]);
 
   // ---------------------------------------------------------------------------
   // Draft persistence (POST/PATCH /v1/mail/drafts)
@@ -371,7 +399,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
       enqueue(async () => {
         const snapshot = latest.current;
         const account = snapshot.account;
-        if (!account) return draftIdRef.current;
+        if (!account || draftLoading || loadError || attaching) throw new Error('Wait for the account and attachments before saving.');
         const fields = {
           accountId: account.accountId,
           to: snapshot.to,
@@ -386,40 +414,16 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
           threadId: draftThreadId.current,
         };
         const versionAtStart = attachmentVersion.current;
-        let needAttachments = versionAtStart !== savedAttachmentVersion.current;
-        const attachments: ComposeAttachmentInput[] = snapshot.staged.map((item) => ({
-          filename: item.filename,
-          contentType: item.contentType,
-          contentBase64: item.contentBase64,
-        }));
-
-        let id = draftIdRef.current;
-        let created = false;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          try {
-            if (!id) {
-              const draft = await createDraft(needAttachments ? { ...fields, attachments } : fields);
-              id = draft.draftId;
-              created = true;
-              draftIdRef.current = id;
-            } else {
-              await updateDraft(id, needAttachments ? { ...fields, attachments } : fields);
-            }
-            if (needAttachments) savedAttachmentVersion.current = versionAtStart;
-            return id;
-          } catch (cause) {
-            if (id && !created && attempt === 0 && isNotFoundError(cause)) {
-              id = null;
-              draftIdRef.current = null;
-              needAttachments = attachments.length > 0;
-              continue;
-            }
-            throw cause;
-          }
-        }
+        const attachments = attachmentPayload(snapshot.staged, params.fileIds);
+        const changed = versionAtStart !== savedAttachmentVersion.current;
+        const input = changed ? { ...fields, attachments } : fields;
+        const id = await saveComposeDraft(draftIdRef.current, input, {
+          createDraft, updateDraft, onCreated: (createdId) => { draftIdRef.current = createdId; },
+        }, attachments);
+        savedAttachmentVersion.current = versionAtStart;
         return id;
       }),
-    [enqueue],
+    [enqueue, draftLoading, loadError, attaching, params.fileIds],
   );
 
   const deleteServerDraft = useCallback(async (): Promise<void> => {
@@ -443,7 +447,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     staged.length > 0;
 
   useEffect(() => {
-    if (!dirty.current || closed.current || sending || draftLoading || !activeAccount || !hasContent) return;
+    if (!dirty.current || closed.current || sending || draftLoading || loadError || attaching || !activeAccount || !hasContent) return;
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     autosaveTimer.current = setTimeout(() => {
       if (closed.current || !mounted.current) return;
@@ -459,7 +463,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
     return () => {
       if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     };
-  }, [to, cc, bcc, subject, body, staged, activeAccount, hasContent, sending, draftLoading, persistDraft]);
+  }, [to, cc, bcc, subject, body, staged, activeAccount, hasContent, sending, draftLoading, loadError, attaching, persistDraft]);
 
   // ---------------------------------------------------------------------------
   // Editing helpers
@@ -516,19 +520,11 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         continue;
       }
       const contentBase64 = await readUriAsBase64(asset.uri);
-      const actual = declared > 0 ? declared : Math.floor((contentBase64.length * 3) / 4);
-      if (total + actual > MAX_ATTACHMENT_BYTES) {
-        rejected.push(asset.name);
-        continue;
-      }
-      total += actual;
-      next.push({
-        id: `${Date.now()}-${next.length}-${asset.name}`,
-        filename: asset.name,
-        contentType: asset.mimeType ?? 'application/octet-stream',
-        sizeBytes: actual,
-        contentBase64,
-      });
+      const item = stageAttachment(`${Date.now()}-${next.length}-${asset.name}`, {
+        filename: asset.name, contentType: asset.mimeType, contentBase64,
+      }, total);
+      total += item.sizeBytes;
+      next.push(item);
     }
     if (next.length > 0) {
       touch();
@@ -621,7 +617,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   };
 
   const send = async (override?: { skipSubjectCheck?: boolean }): Promise<void> => {
-    if (sending) return;
+    if (sending || attaching || draftLoading || loadError || closed.current) return;
     const finalTo = uniqueAddresses([...to, ...splitAddresses(toInput)]);
     const finalCc = uniqueAddresses([...cc, ...splitAddresses(ccInput)]);
     const finalBcc = uniqueAddresses([...bcc, ...splitAddresses(bccInput)]);
@@ -669,6 +665,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
       // Server accepts an integer 1..60 and rejects it together with scheduledAt, so the field is
       // omitted for scheduled sends and when the undo window is off (0).
       const undoSeconds = undoSendParam(scheduledAt ? 0 : await readUndoSendSeconds(), scheduledAt);
+      const attachments = attachmentPayload(latest.current.staged, params.fileIds);
       const payload: SendMailRequest = {
         accountId: activeAccount.accountId,
         to: finalTo,
@@ -680,14 +677,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         inReplyTo: replyMeta.current.inReplyTo,
         references: replyMeta.current.references.length > 0 ? replyMeta.current.references : undefined,
         threadId: draftThreadId.current,
-        attachments:
-          latest.current.staged.length > 0
-            ? latest.current.staged.map((item) => ({
-                filename: item.filename,
-                contentType: item.contentType,
-                contentBase64: item.contentBase64,
-              }))
-            : undefined,
+        attachments: attachments.length ? attachments : undefined,
         scheduledAt: scheduledAt ?? undefined,
         undoSendSeconds: undoSeconds,
         importance: importanceHigh ? 'high' : undefined,
@@ -861,7 +851,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   const suggestContacts = useCallback((q: string) => searchContacts(q), []);
 
   const requestClose = (): void => {
-    if (sending) return;
+    if (sending || attaching) return;
     Keyboard_dismiss();
     if (closed.current) {
       // A send is already accepted (pending or scheduled); leaving lets it go out.
@@ -1020,7 +1010,26 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   // Render
   // ---------------------------------------------------------------------------
 
-  const canSend = !sending && (to.length > 0 || toInput.trim().length > 0);
+  if (draftLoading || loadError) {
+    return (
+      <View style={[styles.screen, styles.loadingPanel]}>
+        {draftLoading ? <ActivityIndicator color={colors.accent} /> : null}
+        <Text style={loadError ? styles.statusError : styles.statusText} accessibilityLiveRegion="polite">
+          {loadError ?? (params.fileIds?.length ? 'Loading attachments…' : 'Opening draft…')}
+        </Text>
+        {loadError ? (
+          <TouchableOpacity style={styles.primaryButton} accessibilityRole="button" onPress={() => setLoadAttempt((n) => n + 1)}>
+            <Text style={styles.primaryButtonText}>Retry</Text>
+          </TouchableOpacity>
+        ) : null}
+        <TouchableOpacity style={styles.menuRow} accessibilityRole="button" onPress={finish}>
+          <Text style={styles.menuLabel}>Go back</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  const canSend = !sending && !attaching && !toast && !!activeAccount && (to.length > 0 || toInput.trim().length > 0);
   const multipleAccounts = accounts.length > 1;
   const statusLabel = queuedOffline
     ? 'Saved to outbox'
@@ -1037,13 +1046,14 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
   return (
     <KeyboardAvoidingView
       style={styles.screen}
+      enabled={Platform.OS === 'ios'}
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       <View style={styles.header}>
         <TouchableOpacity
           style={styles.iconButton}
           onPress={requestClose}
-          disabled={sending}
+          disabled={sending || attaching}
           accessibilityRole="button"
           accessibilityLabel="Close"
         >
@@ -1204,7 +1214,7 @@ export function ComposeScreen({ navigation, route }: ComposeScreenProps): React.
         <AttachmentChips
           items={staged}
           onRemove={removeAttachment}
-          disabled={sending}
+          disabled={sending || attaching}
         />
 
         {scheduledAt ? (
@@ -1625,6 +1635,11 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     flex: 1,
     backgroundColor: colors.background,
   },
+  loadingPanel: {
+    justifyContent: 'center',
+    padding: spacing.xl,
+    gap: spacing.sm,
+  },
   header: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1856,7 +1871,7 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.surfaceElevated,
-    shadowColor: '#000000',
+    shadowColor: colors.overlay,
     shadowOpacity: 0.3,
     shadowRadius: 12,
     shadowOffset: { width: 0, height: 4 },

@@ -1,6 +1,6 @@
 import React from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import { makeStyles, type ThemeColors } from '../../theme/ThemeProvider';
+import { makeStyles, useTheme, type ThemeColors } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { formatBytes } from '../../lib/mail-utils';
 import { fileBadgeOf } from './attachments';
@@ -9,6 +9,7 @@ export interface AttachmentChipItem {
   id: string;
   filename: string;
   sizeBytes: number;
+  required?: boolean;
 }
 
 export interface AttachmentChipsProps {
@@ -19,6 +20,7 @@ export interface AttachmentChipsProps {
 
 export function AttachmentChips({ items, onRemove, disabled }: AttachmentChipsProps): React.ReactNode {
   const styles = useStyles();
+  const { colors } = useTheme();
   if (items.length === 0) return null;
   return (
     <ScrollView
@@ -28,7 +30,7 @@ export function AttachmentChips({ items, onRemove, disabled }: AttachmentChipsPr
       keyboardShouldPersistTaps="handled"
     >
       {items.map((item) => {
-        const badge = fileBadgeOf(item.filename);
+        const badge = fileBadgeOf(item.filename, colors);
         return (
           <View key={item.id} style={styles.chip}>
             <View style={[styles.badge, { backgroundColor: badge.color }]}>
@@ -42,16 +44,18 @@ export function AttachmentChips({ items, onRemove, disabled }: AttachmentChipsPr
               </Text>
               <Text style={styles.size}>{formatBytes(item.sizeBytes)}</Text>
             </View>
-            <TouchableOpacity
-              style={styles.remove}
-              onPress={() => onRemove(item.id)}
-              disabled={disabled}
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              accessibilityRole="button"
-              accessibilityLabel={`Remove ${item.filename}`}
-            >
-              <Text style={styles.removeText}>x</Text>
-            </TouchableOpacity>
+            {!item.required ? (
+              <TouchableOpacity
+                style={styles.remove}
+                onPress={() => onRemove(item.id)}
+                disabled={disabled}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                accessibilityRole="button"
+                accessibilityLabel={`Remove ${item.filename}`}
+              >
+                <Text style={styles.removeText}>x</Text>
+              </TouchableOpacity>
+            ) : null}
           </View>
         );
       })}
@@ -87,7 +91,7 @@ const useStyles = makeStyles((colors: ThemeColors) => StyleSheet.create({
     paddingHorizontal: 3,
   },
   badgeText: {
-    color: '#FFFFFF',
+    color: colors.onBrand,
     fontSize: 9,
     fontWeight: typography.fontWeights.heavy,
   },

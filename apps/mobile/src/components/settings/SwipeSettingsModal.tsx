@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Modal, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
@@ -9,9 +9,9 @@ import { storage } from '../../lib/storage';
 import { errorText, Prefs, readCachedPrefs, savePrefs } from '../../lib/api-settings';
 import { SheetHeader } from './SettingsPrimitives';
 import { PinIcon } from '../mail-icons';
+import { resolveSwipePrefs, SWIPE_PREFS_KEY, type ThreadAction } from '../../lib/swipe-core';
 
-/** Local mirror read by ThreadCard (`{ left, right }`, one action string per side). */
-export const SWIPE_PREFS_STORAGE_KEY = 'quantmail.swipePrefs';
+export const SWIPE_PREFS_STORAGE_KEY = SWIPE_PREFS_KEY;
 
 export type SwipeActionValue = 'archive' | 'trash' | 'mark_read' | 'star' | 'pin' | 'snooze' | 'none';
 export type SwipeSide = 'left' | 'right';
@@ -108,38 +108,13 @@ export function getSwipeActionLabel(value: string | SwipeActionValue[]): string 
   return metaFor(value as SwipeActionValue).label;
 }
 
-/** Accepts the aliases ThreadCard understands so both writers stay interchangeable. */
-function normalizeAction(raw: unknown): SwipeActionValue | null {
-  if (typeof raw !== 'string') return null;
-  const key = raw.toLowerCase().replace(/[^a-z]/g, '');
-  if (key === 'archive') return 'archive';
-  if (key === 'trash' || key === 'delete') return 'trash';
-  if (['read', 'unread', 'markread', 'markunread', 'toggleread', 'readtoggle'].includes(key)) return 'mark_read';
-  if (['star', 'starred', 'flag', 'toggleflag', 'togglestar'].includes(key)) return 'star';
-  if (['pin', 'unpin', 'pinned', 'togglepin'].includes(key)) return 'pin';
-  if (key === 'snooze') return 'snooze';
-  return null;
-}
-
-function normalizeSide(raw: unknown, fallback: SwipeActionValue[]): SwipeActionValue[] {
-  if (raw === undefined || raw === null) return fallback;
-  const list = Array.isArray(raw) ? raw : [raw];
-  const out: SwipeActionValue[] = [];
-  for (const item of list) {
-    const v = normalizeAction(item);
-    if (v && !out.includes(v)) out.push(v);
-  }
-  // An explicit "none"/empty list is a real choice, not a reason to fall back.
-  return out.slice(0, MAX_ACTIONS_PER_SIDE);
-}
+const settingValue: Record<ThreadAction, SwipeActionValue> = {
+  toggleRead: 'mark_read', toggleFlag: 'star', togglePin: 'pin', snooze: 'snooze', archive: 'archive', trash: 'trash',
+};
 
 export function normalizeSwipePrefs(raw: unknown): SwipePrefs {
-  if (!raw || typeof raw !== 'object') return DEFAULT_SWIPE_PREFS;
-  const r = raw as { left?: unknown; right?: unknown };
-  return {
-    left: normalizeSide(r.left, DEFAULT_SWIPE_PREFS.left),
-    right: normalizeSide(r.right, DEFAULT_SWIPE_PREFS.right),
-  };
+  const { left, right } = resolveSwipePrefs(raw);
+  return { left: left.map((a) => settingValue[a]), right: right.map((a) => settingValue[a]) };
 }
 
 /** Server prefs (`swipeActions`) win; otherwise the cached prefs, then the local ThreadCard mirror. */
@@ -156,10 +131,7 @@ export async function loadSwipePrefs(remote?: Prefs | null): Promise<SwipePrefs>
 
 /** Writes the local mirror ThreadCard reads, then PUTs `swipeActions` to /v1/prefs. */
 export async function persistSwipePrefs(next: SwipePrefs): Promise<void> {
-  await storage.setItem(
-    SWIPE_PREFS_STORAGE_KEY,
-    JSON.stringify({ left: next.left[0] ?? 'none', right: next.right[0] ?? 'none' })
-  );
+  await storage.setItem(SWIPE_PREFS_STORAGE_KEY, JSON.stringify(next));
   await savePrefs({ swipeActions: { left: [...next.left], right: [...next.right] } });
 }
 
@@ -177,6 +149,8 @@ export function SwipeSettingsModal({ visible, initialPrefs, onClose, onSave }: S
   const [prefs, setPrefs] = useState<SwipePrefs>(initialPrefs);
   const [pickerSide, setPickerSide] = useState<SwipeSide | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const pendingSave = useRef(Promise.resolve());
 
   useEffect(() => {
     if (visible) {
@@ -190,10 +164,18 @@ export function SwipeSettingsModal({ visible, initialPrefs, onClose, onSave }: S
     setPrefs(next);
     onSave(next);
     setSaveError(null);
+    setSaving(true);
+    // A fast add/reorder must not let an older PUT replace the newer pair.
+    const write = pendingSave.current.catch(() => undefined).then(() => persistSwipePrefs(next));
+    pendingSave.current = write;
     try {
-      await persistSwipePrefs(next);
+      await write;
     } catch (err) {
-      setSaveError(`Saved on this device only. ${errorText(err, 'Could not sync to your account.')}`);
+      if (pendingSave.current === write) {
+        setSaveError(`Saved on this device only. ${errorText(err, 'Could not sync to your account.')}`);
+      }
+    } finally {
+      if (pendingSave.current === write) setSaving(false);
     }
   };
 
@@ -238,7 +220,7 @@ export function SwipeSettingsModal({ visible, initialPrefs, onClose, onSave }: S
               return (
                 <View key={`${side}-${value}`} style={[styles.actionRow, styles.rowDivider]}>
                   <View style={[styles.actionTile, { backgroundColor: tint }]}>
-                    {meta.renderIcon('#FFFFFF', 15)}
+                    {meta.renderIcon(colors.onBrand, 15)}
                   </View>
                   <View style={styles.actionTextWrap}>
                     <Text style={styles.actionTitle}>{meta.label}</Text>
@@ -313,21 +295,21 @@ export function SwipeSettingsModal({ visible, initialPrefs, onClose, onSave }: S
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       <View style={[styles.container, { paddingTop: insets.top > 20 ? 0 : insets.top }]}>
-        <SheetHeader title="Swipe actions" onClose={onClose} actionLabel="Done" onAction={onClose} />
+        <SheetHeader title="Swipe actions" onClose={onClose} actionLabel="Done" onAction={onClose} actionBusy={saving} />
         <ScrollView
           contentContainerStyle={[styles.scrollContent, { paddingBottom: insets.bottom + 32 }]}
           showsVerticalScrollIndicator={false}
         >
           <View style={styles.previewRow} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
             <View style={[styles.previewTile, { backgroundColor: swipeActionColor(colors, rightFirst) }]}>
-              {metaFor(rightFirst).renderIcon('#FFFFFF', 16)}
+              {metaFor(rightFirst).renderIcon(colors.onBrand, 16)}
             </View>
             <View style={styles.previewBody}>
               <View style={styles.previewLineShort} />
               <View style={styles.previewLineLong} />
             </View>
             <View style={[styles.previewTile, { backgroundColor: swipeActionColor(colors, leftFirst) }]}>
-              {metaFor(leftFirst).renderIcon('#FFFFFF', 16)}
+              {metaFor(leftFirst).renderIcon(colors.onBrand, 16)}
             </View>
           </View>
 

@@ -449,6 +449,50 @@ function isSwipeAction(v: unknown): boolean {
   return typeof v === 'string' && SWIPE_ACTIONS.has(v);
 }
 
+/** Mobile stores an ordered list; only its first action is shared with the web settings. */
+function primarySwipeAction(side: string | string[]): SwipeAction | undefined {
+  const primary = Array.isArray(side) ? side[0] : side;
+  switch (primary?.trim().toLowerCase().replace(/[-_ ]/g, '')) {
+    case 'archive': return 'archive';
+    case 'trash': case 'delete': return 'delete';
+    case 'star': case 'starred': case 'flag': case 'toggleflag': case 'togglestar': return 'flag';
+    case 'read': case 'unread': case 'markread': case 'markunread': case 'toggleread': case 'readtoggle': return 'read';
+    case 'move': return 'move';
+    case 'snooze': return 'snooze';
+    case undefined: case '': case 'disabled': case 'off': case 'none': return 'none';
+    default: return undefined; // Preserve unsupported mobile actions without executing them on web.
+  }
+}
+
+const LEGACY_SWIPE: Record<SwipeAction, string> = {
+  archive: 'archive', delete: 'trash', flag: 'star', read: 'markRead', move: 'move', snooze: 'snooze', none: 'none',
+};
+
+/** Operates only on validated, detached prefs, never the caller's patch or the defaults. */
+function alignSwipePrefs(prefs: UserPrefs, patch?: Partial<UserPrefs>): void {
+  for (const [side, key] of [['left', 'swipeLeft'], ['right', 'swipeRight']] as const) {
+    const legacy = prefs.swipeActions[side];
+    const action = primarySwipeAction(legacy);
+    const primary = action ?? 'none';
+    const typed = prefs[key];
+    // Preserve aliases and mobile-only actions, unless explicitly switching that side off.
+    const disablingUnknown = action === undefined && patch?.[key] === 'none' && !patch.swipeActions;
+    if (typed === primary && !disablingUnknown) continue;
+
+    // Older writes persisted both defaults even when only the other representation
+    // was edited. On read prefer a non-default choice; an explicit disable wins ties.
+    const useLegacy = patch
+      ? patch[key] === undefined && patch.swipeActions !== undefined
+      : typed === DEFAULT_PREFS[key] || primary === 'none';
+    if (useLegacy) {
+      prefs[key] = primary;
+    } else {
+      const first = LEGACY_SWIPE[typed];
+      prefs.swipeActions[side] = Array.isArray(legacy) ? [first, ...legacy.slice(1)] : first;
+    }
+  }
+}
+
 function isOptionalIso(v: unknown): boolean {
   if (v === undefined || v === null) return true;
   return typeof v === 'string' && v.length <= 64 && !Number.isNaN(new Date(v).getTime());
@@ -902,6 +946,7 @@ export class UserDataStore {
       // Ignore keys dropped from the schema or values that no longer validate.
       if (validate && validate(value)) target[key] = value;
     }
+    alignSwipePrefs(prefs);
     return fillNestedDefaults(prefs);
   }
 
@@ -915,6 +960,7 @@ export class UserDataStore {
       if (!validate(value)) throw new UserDataError('INVALID_PREFS', 400, `invalid value for preference: ${key}`);
     }
     const merged = fillNestedDefaults({ ...this.getPrefs(ownerId), ...structuredClone(partial) } as UserPrefs);
+    alignSwipePrefs(merged, partial);
     this.db
       .prepare(
         `INSERT INTO ud_prefs (owner_id, prefs_json, updated_at) VALUES (?, ?, ?)

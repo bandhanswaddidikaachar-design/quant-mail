@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Modal,
+  RefreshControl,
   ScrollView,
   Text,
   TextInput,
@@ -32,6 +33,7 @@ import {
 } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
 import { summarizeThreadWithQuanty, type ThreadSummaryResult } from '../lib/api-ai';
+import { quantyNavigation, type ThreadNavigator } from '../lib/quanty-navigation';
 import { QuantyChatModal } from '../components/QuantyChatModal';
 import {
   EllipsisIcon,
@@ -41,7 +43,7 @@ import {
 } from '../components/mail-icons';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Account, Message, RootStackParamList } from '../types';
+import { Account, Message } from '../types';
 import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
 import { isOfflineError, loadCachedThread, saveCachedThread } from '../lib/offline-cache';
@@ -90,7 +92,7 @@ import { HtmlMessageView } from '../components/HtmlMessageView';
 export interface ThreadScreenProps {
   navigation: {
     goBack: () => void;
-    navigate: (screen: 'Compose', params?: RootStackParamList['Compose']) => void;
+    navigate: ThreadNavigator;
   };
   route: { params: { threadId: string; subject?: string } };
 }
@@ -134,6 +136,15 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const refreshingRef = useRef(false);
+  const refreshThread = () => {
+    if (refreshingRef.current || loading) return;
+    refreshingRef.current = true;
+    setRefreshing(true);
+    setAttempt((value) => value + 1);
+  };
   const [allowRemoteImages, setAllowRemoteImages] = useState(false);
   const [blockedCounts, setBlockedCounts] = useState<Record<string, number>>({});
   const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
@@ -232,14 +243,16 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    const keepThread = thread?.threadId === threadId;
+    if (!keepThread) setLoading(true);
     setError(null);
     Promise.all([
       apiClient.getThread(threadId),
-      apiClient.getAccounts().catch((): Account[] => []),
-      getPrefs().catch(() => ({ hideSignatures: false })),
+      apiClient.getAccounts().catch(() => storage.getAccounts().catch(() => accounts)),
+      getPrefs().catch(() => ({ hideSignatures })),
+      storage.getActiveAccountId().catch(() => null),
     ])
-      .then(([result, accountRows, prefs]) => {
+      .then(([result, accountRows, prefs, activeId]) => {
         if (cancelled) return;
         const resolved =
           result.messages && result.messages.length > 0 ? result.messages : threadMessages(result.thread);
@@ -247,33 +260,35 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         setMessages(resolved);
         setAccounts(accountRows);
         setHideSignatures(prefs.hideSignatures === true);
-        setExpandedMessages({});
-        void storage
-          .getActiveAccountId()
-          .catch(() => null)
-          .then((activeId) =>
-            saveCachedThread(activeId ?? result.thread.accountIds?.[0] ?? 'default', result.thread, resolved),
-          )
-          .catch(() => undefined);
+        if (!keepThread) setExpandedMessages({});
+        const ids = result.thread.accountIds ?? [];
+        const accountId = activeId && ids.includes(activeId) ? activeId : ids[0] ?? activeId;
+        setSelectedAccountId(accountId);
+        void saveCachedThread(accountId ?? 'default', result.thread, resolved).catch(() => undefined);
       })
       .catch(async (cause: unknown) => {
         if (cancelled) return;
-        if (isOfflineError(cause)) {
+        if (!keepThread && isOfflineError(cause)) {
           const activeId = await storage.getActiveAccountId().catch(() => null);
           const cached = await loadCachedThread(activeId, threadId).catch(() => null);
           if (!cancelled && cached) {
             setThread(cached.thread as LabeledThread);
             setMessages(cached.messages);
             const cachedAccounts = await storage.getAccounts().catch(() => []);
+            if (cancelled) return;
             setAccounts(cachedAccounts);
-            setError(null);
+            setSelectedAccountId(activeId ?? cached.thread.accountIds?.[0] ?? null);
+            setError('Offline — showing a cached conversation.');
             return;
           }
         }
         if (!cancelled) setError(errorMessage(cause));
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (cancelled) return;
+        refreshingRef.current = false;
+        setRefreshing(false);
+        setLoading(false);
       });
     return () => {
       cancelled = true;
@@ -539,6 +554,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     const last = messages[messages.length - 1];
     const base = {
       threadId: thread.threadId,
+      accountId: selectedAccountId ?? thread.accountIds?.[0],
       inReplyTo: last?.messageId,
       subject: subjectWithPrefix(thread.subject, mode === 'forward' ? 'Fwd' : 'Re'),
       references: last ? [...(last.references ?? []), last.messageId].filter(Boolean) : [],
@@ -570,6 +586,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
       ...(replyBody ? { body: replyBody } : {}),
     });
   };
+
 
   const topBar = (
     <View style={[styles.topBar, { paddingTop: insets.top + spacing.xs }]}>
@@ -641,7 +658,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     );
   }
 
-  if (error || !thread) {
+  if (!thread || thread.threadId !== threadId) {
     return (
       <View style={styles.screen}>
         {topBar}
@@ -651,7 +668,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           <Text style={styles.centeredText}>{error ?? 'This thread could not be found.'}</Text>
           <TouchableOpacity
             style={styles.retryButton}
-            onPress={() => setAttempt((value) => value + 1)}
+            onPress={refreshThread}
             accessibilityRole="button"
             accessibilityLabel="Retry loading thread"
           >
@@ -852,7 +869,13 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     <View style={styles.screen}>
       {topBar}
 
+      {error ? (
+        <TouchableOpacity onPress={refreshThread} accessibilityRole="button" style={{ padding: spacing.md }}>
+          <Text style={{ color: colors.warning }}>{error} · Retry</Text>
+        </TouchableOpacity>
+      ) : null}
       <ScrollView
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refreshThread} tintColor={colors.accent} />}
         contentContainerStyle={[
           styles.scroll,
           { paddingBottom: insets.bottom + (suggestions.length > 0 ? 136 : 88) },
@@ -1342,11 +1365,9 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           subject: thread?.subject ?? route.params.subject ?? '',
           sender: thread?.primarySender,
         }}
-        onClose={() => setQuantyOpen(false)}
-        onOpenCompose={(params) => {
-          setQuantyOpen(false);
-          navigation.navigate('Compose', params);
-        }}
+        {...quantyNavigation({
+          screen: 'ThreadDetail', navigate: navigation.navigate, threadId,
+        }, () => setQuantyOpen(false), selectedAccountId ?? thread.accountIds?.[0])}
       />
     </View>
   );

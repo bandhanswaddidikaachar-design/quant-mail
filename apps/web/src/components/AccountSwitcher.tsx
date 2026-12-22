@@ -15,9 +15,13 @@ import {
   type MailAccount,
 } from '@/lib/api';
 import { logout } from '@/lib/api-settings';
+import { accountHealth } from '@/lib/mail-refresh';
 import { avatarInitials } from '@/lib/avatar';
 
 export interface AccountSwitcherProps {
+  /** The shell already owns this state; avoids extra fetches and out-of-date menu copies. */
+  mailbox?: { accounts: MailAccount[]; activeId?: string; name: string; email: string; handle: string };
+  onMenuOpenChange?: (open: boolean) => void;
   /** Called after the active account changes (undefined = all/primary). */
   onAccountChange?: (accountId: string | undefined) => void;
   /** Opens the connect-email flow (Settings > Accounts). */
@@ -36,6 +40,8 @@ function initials(name: string, email: string): string {
 }
 
 export default function AccountSwitcher({
+  mailbox,
+  onMenuOpenChange,
   onAccountChange,
   onAddAccount,
   onOpenSettings,
@@ -44,13 +50,17 @@ export default function AccountSwitcher({
 }: AccountSwitcherProps) {
   const [open, setOpen] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [accounts, setAccounts] = useState<MailAccount[]>([]);
-  const [activeId, setActiveId] = useState<string | undefined>(undefined);
+  const [loadedAccounts, setAccounts] = useState<MailAccount[]>([]);
+  const [selectedId, setActiveId] = useState<string | undefined>(undefined);
+  const accounts = mailbox?.accounts ?? loadedAccounts;
+  const activeId = mailbox ? mailbox.activeId : selectedId;
+  const controlled = Boolean(mailbox);
   const [signingOut, setSigningOut] = useState(false);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const menuId = useId();
 
   const load = useCallback(() => {
+    if (controlled) return;
     setActiveId(getActiveAccountId());
     getMe()
       .then((res) => setUser(res.user))
@@ -58,7 +68,12 @@ export default function AccountSwitcher({
     listAccounts()
       .then(setAccounts)
       .catch(() => setAccounts([]));
-  }, []);
+  }, [controlled]);
+
+  useEffect(() => {
+    onMenuOpenChange?.(open);
+    return () => onMenuOpenChange?.(false);
+  }, [onMenuOpenChange, open]);
 
   useEffect(() => {
     load();
@@ -81,14 +96,15 @@ export default function AccountSwitcher({
     };
   }, [load, open]);
 
-  const name = user?.displayName?.trim() || user?.name?.trim() || user?.handle || 'QuantMail user';
-  const sovereignEmail = user?.handle ? `${user.handle.toLowerCase()}@quantmail.in` : '';
+  const handle = mailbox?.handle || user?.handle;
+  const name = mailbox?.name || user?.displayName?.trim() || user?.name?.trim() || handle || 'QuantMail user';
+  const sovereignEmail = handle ? `${handle.toLowerCase()}@quantmail.in` : '';
   const primaryAccount =
     accounts.find((a) => a.provider === 'QUANT_MOX' && sovereignEmail && a.email.toLowerCase() === sovereignEmail) ??
     accounts.find((a) => a.provider === 'QUANT_MOX') ??
     null;
   const linkedAccounts = accounts.filter((a) => !primaryAccount || a.accountId !== primaryAccount.accountId);
-  const primaryDisplayEmail = primaryAccount?.email || sovereignEmail || user?.email || '';
+  const primaryDisplayEmail = primaryAccount?.email || sovereignEmail || mailbox?.email || user?.email || '';
   const active = accounts.find((account) => account.accountId === activeId) ?? primaryAccount;
   const shownName = active?.displayName || name;
   const shownEmail = active?.email || primaryDisplayEmail;
@@ -210,9 +226,10 @@ export default function AccountSwitcher({
                     <span className="qa-name">{account.email}</span>
                     <span className="qa-email">
                       {account.providerName}
-                      {account.status !== 'CONNECTED' ? (
-                        <span className="qa-warn"> · {account.status === 'SYNC_ERROR' ? 'Sync error' : 'Disconnected'}</span>
-                      ) : null}
+                      <span className={account.status !== 'CONNECTED' ? 'qa-warn' : undefined} title={accountHealth(account)}>
+                        {' · '}
+                        {accountHealth(account)}
+                      </span>
                     </span>
                   </span>
                   {account.accountId === activeId ? <Check size={14} aria-hidden className="qa-check" /> : null}

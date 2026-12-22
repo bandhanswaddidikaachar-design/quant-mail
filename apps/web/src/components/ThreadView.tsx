@@ -38,7 +38,7 @@ import {
 import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { sanitizeMailHtml } from '@/lib/html-sanitizer';
-import { createScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
+import { useMailScrollChrome } from './MailList';
 import { ThreadSummaryCard } from './AiAssistBar';
 import { QuantMailLogo } from './shell/icons';
 
@@ -321,7 +321,7 @@ export default function ThreadView({
   const [replyFocused, setReplyFocused] = useState(false);
   const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<string>>(() => new Set());
   const replyRef = useRef<HTMLTextAreaElement | null>(null);
-  const scrollChromeRef = useRef(createScrollChromeState());
+  const readerScrollRef = useRef<HTMLDivElement | null>(null);
   const threadId = thread?.threadId ?? null;
   const lastSender = thread?.messages?.[thread.messages.length - 1]?.from?.address;
   const smartRepliesOff = isSystemSender(lastSender);
@@ -348,16 +348,13 @@ export default function ThreadView({
     setAuditExpanded(false);
     setReplyFocused(false);
     setImagesAllowedFor(new Set());
-    scrollChromeRef.current = createScrollChromeState();
-    onChromeHiddenChange?.(false);
-  }, [onChromeHiddenChange, threadId]);
+  }, [threadId]);
 
-  useEffect(() => {
-    if (replyFocused || snoozeOpen || moreOpen) {
-      scrollChromeRef.current = createScrollChromeState();
-      onChromeHiddenChange?.(false);
-    }
-  }, [moreOpen, onChromeHiddenChange, replyFocused, snoozeOpen]);
+  useMailScrollChrome(
+    'reader', readerScrollRef, threadId,
+    loading || !!error || replyFocused || snoozeOpen || moreOpen,
+    onChromeHiddenChange,
+  );
 
   useEffect(() => {
     if (!moreOpen) return undefined;
@@ -370,22 +367,6 @@ export default function ThreadView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [moreOpen]);
-
-  const handleReaderScroll = useCallback(
-    (event: React.UIEvent<HTMLDivElement>) => {
-      const el = event.currentTarget;
-      const prev = scrollChromeRef.current;
-      const next = stepScrollChrome(prev, el.scrollTop, {
-        lockedVisible: replyFocused || snoozeOpen || moreOpen,
-        maxScrollTop: el.scrollHeight - el.clientHeight,
-      });
-      scrollChromeRef.current = next;
-      if (next.hidden !== prev.hidden) {
-        onChromeHiddenChange?.(next.hidden);
-      }
-    },
-    [moreOpen, onChromeHiddenChange, replyFocused, snoozeOpen],
-  );
 
   useEffect(() => {
     setDraftBody(draft?.body ?? '');
@@ -525,7 +506,7 @@ export default function ThreadView({
             </div>
           </div>
         </div>
-        <div className="reader-scroll" onScroll={handleReaderScroll}>
+        <div ref={readerScrollRef} className="reader-scroll">
           <div className="skeleton" style={{ height: 64, borderRadius: 10, marginBottom: 16 }} />
           <div className="skeleton" style={{ height: 210, borderRadius: 12 }} />
         </div>
@@ -827,7 +808,7 @@ export default function ThreadView({
         </div>
       </div>
 
-      <div className="reader-scroll" onScroll={handleReaderScroll}>
+      <div ref={readerScrollRef} className="reader-scroll">
         <header className="reader-mobile-subject">
           <h1 className="reader-mobile-title">{subject}</h1>
           <div className="reader-sub">

@@ -119,7 +119,7 @@ export interface MailPrefs {
   hideSignatures?: boolean;
   sidebarHidden?: boolean;
   hoverActions?: string[];
-  swipeActions?: { left: string[]; right: string[] };
+  swipeActions?: { left: string | string[]; right: string | string[] };
   undoSendSeconds?: number;
   notifications?: {
     enabled: boolean;
@@ -230,17 +230,20 @@ function parseFocusCounts(raw: unknown): FocusCounts | undefined {
 
 export interface ThreadSearchResponse {
   threads: MailThread[];
+  total?: number;
   focusCounts?: FocusCounts;
 }
 
 /** Thread list plus the optional server-computed focus tab counts. */
 export async function searchThreadsWithCounts(options: ThreadSearchOptions = {}): Promise<ThreadSearchResponse> {
-  const data = await request<{ threads?: MailThread[]; focusCounts?: unknown }>(
+  const data = await request<{ threads?: MailThread[]; total?: number; focusCounts?: unknown }>(
     `/v1/mail/threads?${threadSearchParams(options).toString()}`,
   );
-  const focusCounts = parseFocusCounts(data?.focusCounts);
+  if (!Array.isArray(data?.threads)) throw new ApiError('Invalid thread list.', 502, 'INVALID_THREAD_LIST');
+  const focusCounts = parseFocusCounts(data.focusCounts);
   return {
-    threads: Array.isArray(data?.threads) ? data.threads : [],
+    threads: data.threads,
+    ...(typeof data.total === 'number' && Number.isSafeInteger(data.total) && data.total >= 0 ? { total: data.total } : {}),
     ...(focusCounts ? { focusCounts } : {}),
   };
 }
@@ -262,12 +265,12 @@ export interface ThreadPage {
 /** Paginated search: `hasMore` is true when the server filled the whole page. */
 export async function searchThreadsPage(options: ThreadSearchOptions & { limit: number }): Promise<ThreadPage> {
   const offset = Math.max(0, options.offset ?? 0);
-  const { threads, focusCounts } = await searchThreadsWithCounts({ ...options, offset });
+  const { threads, focusCounts, total } = await searchThreadsWithCounts({ ...options, offset });
   return {
     threads,
     offset,
     limit: options.limit,
-    hasMore: threads.length >= options.limit,
+    hasMore: total === undefined ? threads.length >= options.limit : offset + threads.length < total,
     ...(focusCounts ? { focusCounts } : {}),
   };
 }

@@ -4,12 +4,16 @@ export const SCROLL_DELTA_SHOW_PX = 12;
 export const SCROLL_MIN_OVERFLOW_PX = 180;
 export const SCROLL_NOISE_PX = 4;
 export const SCROLL_TOGGLE_COOLDOWN_MS = 180;
+// Coalesce sub-noise samples from the same pan (including 30 Hz devices), not isolated jitter.
+const CONTINUOUS_SAMPLE_MS = 40;
 
 export interface ScrollChromeState {
   hidden: boolean;
   lastY: number;
   accum: number;
   lastToggleAt?: number;
+  pending?: number;
+  pendingAt?: number;
 }
 
 export interface ScrollChromeOptions {
@@ -19,7 +23,7 @@ export interface ScrollChromeOptions {
   showDelta?: number;
   /** Current container max scroll offset (scrollHeight - clientHeight). Prevents retract-clamp bounce on short lists. */
   maxScrollTop?: number;
-  /** Minimum overflow required before hiding chrome when not already hidden. */
+  /** Below this overflow the chrome is always visible. */
   minOverflowToHide?: number;
   /** Ignore sub-pixel/scroll-bounce jitter smaller than this in px. */
   noiseThreshold?: number;
@@ -29,15 +33,35 @@ export interface ScrollChromeOptions {
   now?: number;
 }
 
-export function createScrollChromeState(): ScrollChromeState {
-  return { hidden: false, lastY: 0, accum: 0, lastToggleAt: 0 };
+/** Only the foreground phone pane reports chrome changes. Split panes still accept touch input. */
+export function mailPaneMode(
+  pane: 'list' | 'reader',
+  shell: { module?: string; readerOpen: boolean; visible: boolean; phone: boolean; locked: boolean },
+): 'inactive' | 'desktop' | 'locked' | 'active' {
+  if (!shell.visible || shell.module !== 'mail') return 'inactive';
+  if (!shell.phone) return shell.locked ? 'inactive' : 'desktop';
+  if (shell.readerOpen !== (pane === 'reader')) return 'inactive';
+  return shell.locked ? 'locked' : 'active';
+}
+
+export function createScrollChromeState(offset = 0): ScrollChromeState {
+  return { hidden: false, lastY: Number.isFinite(offset) ? Math.max(0, offset) : 0, accum: 0 };
+}
+
+/** Rebase a changed scroll owner or lock at its real position, without losing a reveal cooldown. */
+export function resetScrollChromeState(
+  state: ScrollChromeState,
+  offset: number,
+  now = Date.now(),
+): ScrollChromeState {
+  return { ...createScrollChromeState(offset), lastToggleAt: state.hidden ? now : state.lastToggleAt };
 }
 
 /**
  * Hysteresis controller for retracting mobile top/bottom chrome on scroll.
  * - Stays visible near top or when locked (selection mode, search focus, overlays).
  * - Clamps negative iOS overscroll to 0 and ignores bottom-edge overscroll bounce.
- * - Ignores sub-4px noise and requires sustained directional movement before hiding.
+ * - Coalesces continuous small deltas but ignores isolated jitter.
  * - Reveals immediately on upward scroll, then enforces a short cooldown before
  *   hiding again so rapid direction flips cannot oscillate the top bar or tab bar.
  */
@@ -53,44 +77,39 @@ export function stepScrollChrome(
   const noise = options?.noiseThreshold ?? SCROLL_NOISE_PX;
   const cooldownMs = options?.toggleCooldownMs ?? SCROLL_TOGGLE_COOLDOWN_MS;
   const now = options?.now ?? Date.now();
-  const lastToggleAt = state.lastToggleAt ?? 0;
-  const scrollTop = Number.isFinite(rawScrollTop) ? Math.max(0, rawScrollTop) : 0;
-  const maxScrollTop = options?.maxScrollTop;
-  const hasMax =
-    typeof maxScrollTop === 'number' &&
-    Number.isFinite(maxScrollTop) &&
-    maxScrollTop >= 0;
+  const { hidden, lastToggleAt } = state;
+  const max = options?.maxScrollTop;
+  const limit = max !== undefined && Number.isFinite(max) ? Math.max(0, max) : Infinity;
+  const lastY = Number.isFinite(rawScrollTop) ? Math.min(limit, Math.max(0, rawScrollTop)) : 0;
 
-  // Absorb bottom-edge overscroll / rubber-band clamp: never treat the clamp
-  // back to maxScrollTop as a reverse scroll that would re-show chrome.
-  if (hasMax && scrollTop > maxScrollTop + 1 && scrollTop > state.lastY) {
-    return state;
+  // A lock, top bounce or newly short list must reveal even during elastic overscroll.
+  if (options?.lockedVisible || lastY <= topThreshold || limit < minOverflow) {
+    return resetScrollChromeState(state, lastY, now);
+  }
+  if (rawScrollTop > limit || state.lastY > limit) {
+    // Ignore an elastic sample when the current anchor is already valid. Never
+    // interpret a reduced content height as movement in the opposite direction.
+    if (hidden && state.lastY <= limit && !state.accum && !state.pending) return state;
+    return { hidden, lastY, accum: 0, lastToggleAt };
   }
 
-  if (options?.lockedVisible || scrollTop <= topThreshold) {
-    return { hidden: false, lastY: scrollTop, accum: 0, lastToggleAt };
+  const delta = lastY - state.lastY;
+  if (delta === 0) return state;
+  // Never subtract the tail of a downward pan from the first upward samples (or vice versa).
+  const pending = state.pending ?? 0;
+  const continuous = state.pendingAt !== undefined && now - state.pendingAt <= CONTINUOUS_SAMPLE_MS &&
+    Math.sign(pending) === Math.sign(delta);
+  const movement = continuous ? pending + delta : delta;
+  const advancing = hidden ? movement < 0 : movement > 0;
+  const accum = advancing ? state.accum + movement : 0;
+  const reached = hidden ? -accum >= showDelta : accum >= hideDelta;
+  if (Math.abs(movement) < noise && !reached) {
+    return { hidden, lastY, accum: state.accum, lastToggleAt, pending: movement, pendingAt: now };
   }
 
-  if (!state.hidden && hasMax && maxScrollTop < minOverflow) {
-    return { hidden: false, lastY: scrollTop, accum: 0, lastToggleAt };
+  if (hidden && reached) return resetScrollChromeState(state, lastY, now);
+  if (!hidden && reached && movement > 0 && (lastToggleAt === undefined || now - lastToggleAt >= cooldownMs)) {
+    return { hidden: true, lastY, accum: 0, lastToggleAt: now };
   }
-
-  const delta = scrollTop - state.lastY;
-  if (Math.abs(delta) < noise) {
-    return { ...state, lastY: scrollTop };
-  }
-
-  if (delta > 0) {
-    const accum = state.accum > 0 ? state.accum + delta : delta;
-    if (!state.hidden && accum >= hideDelta && now - lastToggleAt >= cooldownMs) {
-      return { hidden: true, lastY: scrollTop, accum: 0, lastToggleAt: now };
-    }
-    return { hidden: state.hidden, lastY: scrollTop, accum };
-  }
-
-  const accum = state.accum < 0 ? state.accum + delta : delta;
-  if (state.hidden && -accum >= showDelta) {
-    return { hidden: false, lastY: scrollTop, accum: 0, lastToggleAt: now };
-  }
-  return { hidden: state.hidden, lastY: scrollTop, accum };
+  return { hidden, lastY, accum, lastToggleAt };
 }

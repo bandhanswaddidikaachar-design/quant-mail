@@ -72,7 +72,7 @@ export interface SqliteAccountRecord {
   provider: string;
   email: string;
   displayName: string;
-  /** Opaque AES-256-GCM envelope; serialized as JSON. */
+  /** Opaque AES-256-GCM envelope for durable OAuth, otherwise a fingerprint. */
   encryptedCredentials: unknown;
   aliases?: unknown;
   status?: string;
@@ -859,21 +859,20 @@ export class SqliteMailStore {
   upsertAccount(account: SqliteAccountRecord): void {
     const createdAt = account.createdAt || nowIso();
     const updatedAt = account.updatedAt || createdAt;
-    this.db
+    const result = this.db
       .prepare(
         `INSERT INTO accounts (account_id, owner_id, provider, email, display_name, encrypted_credentials_json,
            aliases_json, status, sync_cursor_json, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(account_id) DO UPDATE SET
-           owner_id = excluded.owner_id,
-           provider = excluded.provider,
-           email = excluded.email,
            display_name = excluded.display_name,
            encrypted_credentials_json = excluded.encrypted_credentials_json,
            aliases_json = excluded.aliases_json,
            status = excluded.status,
            sync_cursor_json = excluded.sync_cursor_json,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at
+         WHERE accounts.owner_id = excluded.owner_id AND accounts.provider = excluded.provider
+           AND lower(trim(accounts.email)) = lower(trim(excluded.email))`,
       )
       .run(
         account.accountId,
@@ -881,13 +880,14 @@ export class SqliteMailStore {
         account.provider,
         account.email,
         account.displayName,
-        jsonText(account.encryptedCredentials, '{}'),
-        jsonText(account.aliases, '[]'),
+        JSON.stringify(account.encryptedCredentials ?? {}),
+        JSON.stringify(account.aliases ?? []),
         account.status ?? 'CONNECTED',
-        jsonText(account.syncCursor, '{}'),
+        JSON.stringify(account.syncCursor ?? {}),
         createdAt,
         updatedAt,
       );
+    if (!result.changes) throw new SqliteStoreError('ACCOUNT_CONFLICT', 'Account identity cannot be changed');
   }
 
   getAccount(accountId: string): SqliteAccountRecord | null {

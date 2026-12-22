@@ -13,7 +13,7 @@ import {
   onCalendarChanged,
 } from '../lib/api-calendar';
 import { Avatar } from '../components/people/Avatar';
-import { createMobileScrollChromeState, stepMobileScrollChrome, useScrollChrome } from '../lib/scroll-chrome';
+import { useTabScrollChrome } from '../lib/scroll-chrome';
 import { Fab, HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
 import {
   IconBack,
@@ -92,35 +92,10 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
   const [error, setError] = useState<string | null>(null);
   const [showPicker, setShowPicker] = useState(false);
   const [showViews, setShowViews] = useState(false);
-  const { setChromeHidden } = useScrollChrome();
-  const scrollChromeRef = useRef(createMobileScrollChromeState());
   const requestId = useRef(0);
-  const chromeLocked = showPicker || showViews;
-
-  useEffect(() => {
-    if (chromeLocked) {
-      scrollChromeRef.current = createMobileScrollChromeState();
-      setChromeHidden(false);
-    }
-  }, [chromeLocked, setChromeHidden]);
-
-  useEffect(() => {
-    scrollChromeRef.current = createMobileScrollChromeState();
-    setChromeHidden(false);
-  }, [selected, setChromeHidden, view]);
-
-  useEffect(() => () => setChromeHidden(false), [setChromeHidden]);
-
-  const handleScroll = useCallback(
-    (event: any) => {
-      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
-      const next = stepMobileScrollChrome(scrollChromeRef.current, y, chromeLocked);
-      const changed = next.hidden !== scrollChromeRef.current.hidden;
-      scrollChromeRef.current = next;
-      if (changed) setChromeHidden(next.hidden);
-    },
-    [chromeLocked, setChromeHidden]
-  );
+  const inFlight = useRef(false);
+  const loadedRange = useRef('');
+  const scrollHandlers = useTabScrollChrome(showPicker || showViews, `${view}:${dateKey(selected)}:${expanded}`);
 
   const routeDate = props.route?.params?.date;
   useEffect(() => {
@@ -138,9 +113,13 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
 
   const load = useCallback(
     async (mode: 'initial' | 'refresh' | 'silent') => {
+      if (mode === 'refresh') {
+        setRefreshing(true);
+        if (inFlight.current) return;
+      }
+      inFlight.current = true;
       const id = (requestId.current += 1);
       if (mode === 'initial') setLoading(true);
-      if (mode === 'refresh') setRefreshing(true);
       try {
         const [list, calendars] = await Promise.all([
           listEvents(startIso, endIso),
@@ -148,6 +127,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         ]);
         if (id !== requestId.current) return;
         setHiddenCalendars(calendars.filter((cal) => cal.visible === false).map((cal) => cal.id));
+        loadedRange.current = `${startIso}/${endIso}`;
         setEvents(list);
         setError(null);
       } catch (e) {
@@ -155,6 +135,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         setError(errorText(e));
       } finally {
         if (id === requestId.current) {
+          inFlight.current = false;
           setLoading(false);
           setRefreshing(false);
         }
@@ -245,9 +226,9 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     </View>
   );
 
-  const blocking = loading && events.length === 0 ? <StateView loading /> : null;
-  const failure =
-    error && events.length === 0 ? <StateView error={error} onRetry={() => void load('initial')} /> : null;
+  const hasSnapshot = loadedRange.current === `${startIso}/${endIso}`;
+  const blocking = loading && !hasSnapshot ? <StateView loading /> : null;
+  const failure = error && !hasSnapshot ? <StateView error={error} onRetry={() => void load('initial')} /> : null;
 
   let content: React.ReactElement;
   if (blocking || failure) {
@@ -268,12 +249,14 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
           days={view === 'day' ? 1 : 3}
           onPressEvent={openEvent}
           onPressSlot={newEvent}
+          refreshControl={refreshControl}
+          scrollHandlers={scrollHandlers}
         />
       </View>
     );
   } else if (view === 'month') {
     content = (
-      <ScrollView style={styles.body} refreshControl={refreshControl} onScroll={handleScroll} scrollEventThrottle={16}>
+      <ScrollView style={styles.body} refreshControl={refreshControl} {...scrollHandlers}>
         {topPicker}
         <DayList events={visibleEvents} day={selected} onPress={openEvent} />
         <View style={{ height: 96 }} />
@@ -283,7 +266,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     content = (
       <View style={styles.body}>
         {topPicker}
-        <ScrollView style={styles.body} refreshControl={refreshControl} onScroll={handleScroll} scrollEventThrottle={16}>
+        <ScrollView style={styles.body} refreshControl={refreshControl} {...scrollHandlers}>
           <AgendaView events={visibleEvents} from={selected} days={AGENDA_DAYS} onPress={openEvent} />
           <View style={{ height: 96 }} />
         </ScrollView>
@@ -327,6 +310,11 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         </HeaderIconButton>
       </HeaderBar>
 
+      {error && hasSnapshot ? (
+        <TouchableOpacity onPress={() => void load('refresh')} accessibilityRole="button">
+          <Text style={{ padding: 12, color: colors.danger }}>Calendar could not refresh. Tap to retry.</Text>
+        </TouchableOpacity>
+      ) : null}
       {content}
 
       <Fab label="New event" onPress={() => newEvent(defaultStart(selected))} />

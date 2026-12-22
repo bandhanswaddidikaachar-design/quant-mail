@@ -1,0 +1,152 @@
+/* Workspace actions extend the shared Quanty chat primitives. */
+.qm-quanty-shortcuts {
+  display: grid;
+  flex: none;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.qm-quanty-drawer :is(button, input, textarea):focus-visible {
+  outline: 2px solid var(--brand-hover);
+  outline-offset: 2px;
+}
+
+.qm-quanty-drawer button:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+
+.qm-quanty-drawer .qm-chat-row.user {
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.qm-review-settings,
+.qm-quanty-drawer .qm-chat-saved-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 12px;
+}
+
+.qm-review-settings button {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-size: 13px;
+  min-height: 36px;
+}
+
+.qm-review {
+  min-width: 0;
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  gap: 10px;
+}
+
+.qm-review-note,
+.qm-review-option small,
+.qm-brief-counts dt {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.qm-brief-counts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 0;
+  gap: 4px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.qm-brief-counts dt { text-transform: capitalize; }
+.qm-brief-counts dd { margin: 0; font-size: 21px; font-weight: 650; }
+.qm-brief-counts small { font-size: 12px; font-weight: 500; }
+
+.qm-review-field,
+.qm-review-option span {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: 4px;
+}
+
+.qm-review-field :is(input, textarea) {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  background: var(--card-raised);
+  font: inherit;
+  resize: vertical;
+}
+
+.qm-review-times {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: 8px;
+}
+
+.qm-review-options {
+  max-height: min(32dvh, 240px);
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-soft);
+  border-radius: 12px;
+  scroll-padding: 6px;
+}
+
+.qm-review-option {
+  display: flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.qm-review-option:has(:checked) { background: var(--brand-soft); }
+.qm-review-option:hover { background: var(--card-hover); }
+.qm-review-option input {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--brand);
+}
+
+.qm-quanty-drawer .qm-chat-pill-btn {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  padding-block: 6px;
+}
+
+@media (max-width: 480px) {
+  .qm-quanty-drawer .qm-quanty-chat { padding-inline: 10px; }
+  .qm-quanty-drawer .qm-chat-row { gap: 6px; }
+  .qm-review-field :is(input, textarea) { font-size: 16px; }
+  .qm-review-settings button,
+  .qm-quanty-drawer .qm-chat-sources-toggle { min-height: 44px; }
+}
+
+@media (max-height: 540px) {
+  .qm-quanty-shortcuts {
+    display: flex;
+    overflow-x: auto;
+    padding-block: 5px;
+  }
+  .qm-quanty-shortcuts button { flex: none; }
+  .qm-quanty-drawer { height: 100dvh; }
+}

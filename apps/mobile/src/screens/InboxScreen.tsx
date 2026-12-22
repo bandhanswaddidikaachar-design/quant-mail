@@ -42,7 +42,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useFocusEffect } from '@react-navigation/native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
-import { Account, Category, Draft, Focus, Folder, Thread, ThreadPatch } from '../types';
+import { Account, Category, Draft, Focus, Folder, RootTabParamList, Thread, ThreadPatch } from '../types';
 import { apiClient, isApiError } from '../lib/api-client';
 import {
   emptyFolder,
@@ -57,11 +57,10 @@ import { withDateHeaders } from '../lib/thread-groups';
 import type { DateGroup } from '../lib/thread-groups';
 import type { MailLabel, MailView, MoveFolder, ThreadListQuery } from '../lib/api-mail';
 import { storage } from '../lib/storage';
-import {
-  createMobileScrollChromeState,
-  stepMobileScrollChrome,
-  useScrollChrome,
-} from '../lib/scroll-chrome';
+import { useScrollChrome, useTabScrollChrome } from '../lib/scroll-chrome';
+import { canSyncAccount, mapAccount } from '../lib/account-mapping';
+import { needsReconnect } from '../lib/api-settings';
+import { createInboxRefresh, type RefreshReason } from '../lib/inbox-refresh';
 import { sendMail } from '../lib/api-compose';
 import {
   countOutbox,
@@ -81,6 +80,7 @@ import {
 } from '../lib/mail-utils';
 import type { SnoozePreset } from '../lib/mail-utils';
 import { FolderDrawer } from '../components/FolderDrawer';
+import { quantyNavigation, type MailNavigator } from '../lib/quanty-navigation';
 import { QuantyChatModal } from '../components/QuantyChatModal';
 import { ListFilterIcon } from '../components/mail-icons';
 import {
@@ -94,15 +94,12 @@ import {
   resolveSwipePrefs,
   swipeActionVerb,
 } from '../components/ThreadCard';
-import type { ComposeParams } from './ComposeScreen';
 
 export interface InboxScreenProps {
+  route?: { params?: RootTabParamList['Mail'] };
   navigation: {
-    navigate: {
-      (screen: 'ThreadDetail', params: { threadId: string; subject: string }): void;
-      (screen: 'Compose', params?: ComposeParams): void;
-      (screen: 'Settings'): void;
-    };
+    setParams: (params: RootTabParamList['Mail']) => void;
+    navigate: MailNavigator;
   };
 }
 
@@ -117,7 +114,6 @@ type ListRow =
   | { kind: 'draft'; key: string; draft: Draft };
 
 const PAGE_SIZE = 50;
-const TAB_BAR_HEIGHT = 60;
 const SKELETON_COUNT = 8;
 const UNREAD_COUNT_CAP = 100;
 
@@ -206,14 +202,13 @@ function FilterPill({ label, active, onPress, dotColor }: FilterPillProps): Reac
   );
 }
 
-export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
+export function InboxScreen({ navigation, route }: InboxScreenProps): React.ReactNode {
   const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const styles = useStyles();
-  const { chromeAnim, chromeHidden, setChromeHidden } = useScrollChrome();
+  const { chromeAnim, chromeHidden, tabBarHeight } = useScrollChrome();
   const [headerHeight, setHeaderHeight] = useState(148);
   const [searchFocused, setSearchFocused] = useState(false);
-  const scrollChromeRef = useRef(createMobileScrollChromeState());
 
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
@@ -264,45 +259,44 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const undoTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const outboxNoticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const outboxFlushing = useRef(false);
-  const flushOutboxRef = useRef<() => Promise<void>>(async () => {});
+  const refreshGate = useMemo(() => createInboxRefresh(), []);
+  const refreshRef = useRef<(reason: RefreshReason) => Promise<void>>(async () => {});
+  const unreadSeq = useRef(0);
+  const countedAccount = useRef<string | null | undefined>(undefined);
+  const loadedScope = useRef('');
+  const mounted = useRef(true);
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      requestSeq.current++;
+      unreadSeq.current++;
       if (undoTimer.current) clearTimeout(undoTimer.current);
       if (outboxNoticeTimer.current) clearTimeout(outboxNoticeTimer.current);
-    },
-    [],
-  );
+    };
+  }, []);
 
   const presets: SnoozePreset[] = useMemo(() => snoozePresets(), []);
 
   const isDrafts = folder === 'DRAFTS';
   const filtersApply = folder === 'INBOX' && activeViewId === null && activeLabelId === null;
   const isSelectionMode = selectedIds.size > 0;
-  const chromeLocked = isSelectionMode || searchFocused || query.length > 0 || drawerOpen || filterOpen || quantyOpen;
+  const chromeLocked = isSelectionMode || searchFocused || !!query || drawerOpen || filterOpen || quantyOpen || snoozeTargets.length > 0;
+  const scopeFor = (id: string | null) => JSON.stringify([
+    id, folder, viewFilter, category, focus, isDrafts ? '' : debouncedQuery, activeLabelId, activeViewId,
+  ]);
+  const scope = scopeFor(activeAccountId);
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
+  const scrollHandlers = useTabScrollChrome(chromeLocked, scope);
 
   useEffect(() => {
-    if (chromeLocked) {
-      scrollChromeRef.current = createMobileScrollChromeState();
-      setChromeHidden(false);
-    }
-  }, [chromeLocked, setChromeHidden]);
+    if (!route?.params?.openQuanty) return;
+    navigation.setParams({ openQuanty: undefined });
+    setQuantyOpen(true);
+  }, [route?.params?.openQuanty, navigation]);
 
-  useEffect(() => {
-    scrollChromeRef.current = createMobileScrollChromeState();
-    setChromeHidden(false);
-  }, [folder, activeAccountId, setChromeHidden]);
-
-  const handleListScroll = useCallback(
-    (event: any) => {
-      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
-      const next = stepMobileScrollChrome(scrollChromeRef.current, y, chromeLocked);
-      const changed = next.hidden !== scrollChromeRef.current.hidden;
-      scrollChromeRef.current = next;
-      if (changed) setChromeHidden(next.hidden);
-    },
-    [chromeLocked, setChromeHidden],
-  );
   const activeAccount = accounts.find((account) => account.accountId === activeAccountId) ?? null;
   const activeFilterCount = filtersApply
     ? (category !== 'ALL' ? 1 : 0) + (focus !== 'ALL' ? 1 : 0)
@@ -313,15 +307,18 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   // --------------------------------------------------------------------------
 
   const applySwipePrefs = (next: SwipePrefs) => {
-    setSwipePrefs((prev) => (prev.left === next.left && prev.right === next.right ? prev : next));
+    setSwipePrefs((prev) => (prev.left.join() === next.left.join() && prev.right.join() === next.right.join() ? prev : next));
   };
 
   /** Server `swipeActions` win; the local mirror covers offline or a missing prefs route. */
-  const loadSwipePrefs = async (): Promise<void> => {
+  const loadSwipePrefs = async (current: () => boolean): Promise<void> => {
     try {
       const prefs = await getPrefs();
-      if (prefs.swipeActions && (prefs.swipeActions.left || prefs.swipeActions.right)) {
-        applySwipePrefs(resolveSwipePrefs(prefs.swipeActions));
+      if (!current()) return;
+      if (prefs.swipeActions) {
+        const next = resolveSwipePrefs(prefs.swipeActions);
+        applySwipePrefs(next);
+        await storage.setItem(SWIPE_PREFS_KEY, JSON.stringify(next));
         return;
       }
     } catch {
@@ -330,9 +327,9 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     try {
       const raw = await storage.getItem(SWIPE_PREFS_KEY);
       const parsed: unknown = raw ? JSON.parse(raw) : null;
-      applySwipePrefs(resolveSwipePrefs(parsed));
+      if (current()) applySwipePrefs(resolveSwipePrefs(parsed));
     } catch {
-      applySwipePrefs(DEFAULT_SWIPE_PREFS);
+      if (current()) applySwipePrefs(DEFAULT_SWIPE_PREFS);
     }
   };
 
@@ -348,82 +345,33 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     setListsError(problems.length > 0 ? `Could not load ${problems.join(' and ')}.` : null);
   };
 
-  const loadInboxUnread = async (): Promise<void> => {
+  const loadInboxUnread = async (accountId = activeAccountId): Promise<void> => {
+    const seq = ++unreadSeq.current;
+    countedAccount.current = accountId;
     try {
       const rows = await apiClient.getThreads({
-        accountId: activeAccountId ?? undefined,
-        folder: 'INBOX',
-        unreadOnly: true,
-        limit: UNREAD_COUNT_CAP,
+        accountId: accountId ?? undefined,
+        folder: 'INBOX', unreadOnly: true, limit: UNREAD_COUNT_CAP,
       });
-      setInboxUnread(rows.length);
+      if (seq === unreadSeq.current) setInboxUnread(rows.length);
     } catch {
       // Keep the last known count when the request fails.
     }
   };
-
-  const reloadAccounts = async (): Promise<void> => {
-    try {
-      const rows = await apiClient.getAccounts();
-      setAccounts(rows);
-    } catch {
-      // The list request surfaces connectivity problems.
-    }
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    void loadSwipePrefs();
-    void loadLists();
-    const pickActive = (rows: Account[], saved: string | null): string | null => {
-      if (saved && rows.some((row) => row.accountId === saved)) return saved;
-      return rows[0]?.accountId ?? null;
-    };
-    void (async () => {
-      const [savedActive, cachedAccounts] = await Promise.all([
-        storage.getActiveAccountId().catch(() => null),
-        storage.getAccounts().catch(() => [] as Account[]),
-      ]);
-      try {
-        const rows = await apiClient.getAccounts();
-        if (cancelled) return;
-        setAccounts(rows);
-        setActiveAccountId((current) => current ?? pickActive(rows, savedActive));
-      } catch (cause) {
-        if (cancelled) return;
-        if (cachedAccounts.length > 0) {
-          setAccounts((current) => (current.length > 0 ? current : cachedAccounts));
-          setActiveAccountId((current) => current ?? pickActive(cachedAccounts, savedActive));
-          if (!isOfflineError(cause)) setError(errorMessage(cause));
-        } else {
-          setError(errorMessage(cause));
-        }
-      } finally {
-        if (!cancelled) setAccountsReady(true);
-      }
-    })();
-    return () => {
-      cancelled = true;
-      requestSeq.current += 1;
-    };
-  }, []);
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(query.trim()), 260);
     return () => clearTimeout(timer);
   }, [query]);
 
-  useEffect(() => {
-    if (!accountsReady) return;
-    void loadInboxUnread();
-  }, [accountsReady, activeAccountId]);
-
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
     if (Platform.OS !== 'ios') return undefined;
-    const showSub = rn.Keyboard.addListener('keyboardWillShow', (event: any) => {
-      const height: number = event?.endCoordinates?.height ?? 0;
+    const showSub = rn.Keyboard.addListener('keyboardWillChangeFrame', (event: any) => {
+      const frame = event.endCoordinates;
+      const screen = rn.Dimensions.get('screen');
+      const height = Math.min(frame.height, Math.max(0, screen.height - frame.screenY));
       rn.Animated.timing(lift, {
-        toValue: -Math.max(0, height - TAB_BAR_HEIGHT),
+        toValue: -Math.max(0, height - tabBarHeight),
         duration: event?.duration ?? 250,
         useNativeDriver: true,
       }).start();
@@ -438,8 +386,9 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     return () => {
       showSub.remove();
       hideSub.remove();
+      lift.setValue(0);
     };
-  }, [lift]);
+  }, [lift, tabBarHeight]));
 
   // --------------------------------------------------------------------------
   // Loading rows
@@ -447,6 +396,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
   const resetScope = () => {
     requestSeq.current += 1;
+    loadedScope.current = '';
     setThreads([]);
     setDrafts([]);
     setHasMore(false);
@@ -461,15 +411,15 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const activeLabel = activeLabelId ? labels.find((label) => label.id === activeLabelId) ?? null : null;
   const scopedByList = activeView !== null || activeLabelId !== null;
 
-  const threadQuery = (offset: number): ThreadListQuery => {
+  const threadQuery = (offset: number, accountId: string | null, limit: number): ThreadListQuery => {
     const base: ThreadListQuery = {
-      accountId: activeAccountId ?? undefined,
+      accountId: accountId ?? undefined,
       folder: viewFilter === 'STARRED' ? undefined : folder,
       category: filtersApply && category !== 'ALL' ? category : undefined,
       focus: filtersApply && focus !== 'ALL' ? focus : undefined,
       q: debouncedQuery || undefined,
       unread: viewFilter === 'UNREAD' ? true : undefined,
-      limit: PAGE_SIZE,
+      limit,
       offset,
     };
     if (activeView) {
@@ -492,17 +442,12 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     return base;
   };
 
-  /** `/v1/mail/threads` has no starred filter in the shared contract, so Starred filters client-side. */
-  const fetchThreads = (offset: number): Promise<Thread[]> =>
+  const fetchThreads = (offset: number, accountId = activeAccountId, limit = PAGE_SIZE): Promise<Thread[]> =>
     viewFilter === 'STARRED' && !scopedByList
       ? apiClient.getThreads({
-          accountId: activeAccountId ?? undefined,
-          q: debouncedQuery || undefined,
-          flaggedOnly: true,
-          limit: PAGE_SIZE,
-          offset,
+          accountId: accountId ?? undefined, q: debouncedQuery || undefined, flaggedOnly: true, limit, offset,
         })
-      : listThreads(threadQuery(offset));
+      : listThreads(threadQuery(offset, accountId, limit));
 
   const visibleInStarred = (rows: Thread[]): Thread[] =>
     viewFilter === 'STARRED'
@@ -510,47 +455,51 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
       : rows;
 
   /** Replaces the list. `silent` keeps current rows visible and on failure. */
-  const loadRows = async (silent = false): Promise<void> => {
+  const loadRows = async (silent = false, accountId = activeAccountId): Promise<boolean> => {
+    loadedScope.current = scopeFor(accountId);
     requestSeq.current += 1;
     const seq = requestSeq.current;
     if (!silent) setLoading(true);
     try {
       if (isDrafts) {
         const all = await apiClient.getDrafts();
-        if (requestSeq.current !== seq) return;
+        if (requestSeq.current !== seq) return false;
         const mine = all
-          .filter((draft) => !activeAccountId || draft.accountId === activeAccountId)
+          .filter((draft) => !accountId || draft.accountId === accountId)
           .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
         setDrafts(mine);
         setThreads([]);
         setHasMore(false);
         rawCountRef.current = 0;
       } else {
-        const rows = await fetchThreads(0);
-        if (requestSeq.current !== seq) return;
+        const limit = silent ? Math.max(PAGE_SIZE, Math.min(500, rawCountRef.current)) : PAGE_SIZE;
+        const rows = await fetchThreads(0, accountId, limit);
+        if (requestSeq.current !== seq) return false;
         rawCountRef.current = rows.length;
         setThreads(visibleInStarred(rows));
         setDrafts([]);
-        setHasMore(rows.length >= PAGE_SIZE);
-        setOfflineMode(false);
-        if (viewFilter === 'ALL' && !scopedByList && !debouncedQuery) {
-          void saveCachedThreads(activeAccountId, folder, rows);
+        setHasMore(rows.length >= limit);
+        if (viewFilter === 'ALL' && category === 'ALL' && focus === 'ALL' && !scopedByList && !debouncedQuery) {
+          void saveCachedThreads(accountId, folder, rows);
         }
       }
+      setOfflineMode(false);
       setError(null);
+      return true;
     } catch (cause) {
-      if (requestSeq.current !== seq) return;
-      if (!isDrafts && isOfflineError(cause)) {
-        const cached = await loadCachedThreads(activeAccountId, folder).catch(() => []);
-        if (requestSeq.current !== seq) return;
+      if (requestSeq.current !== seq) return false;
+      if (!silent && !isDrafts && !scopedByList && !debouncedQuery && viewFilter === 'ALL' &&
+          category === 'ALL' && focus === 'ALL' && isOfflineError(cause)) {
+        const cached = await loadCachedThreads(accountId, folder).catch(() => []);
+        if (requestSeq.current !== seq) return false;
         if (cached.length > 0) {
           rawCountRef.current = cached.length;
           setThreads(visibleInStarred(cached));
           setDrafts([]);
           setHasMore(false);
-          setError(null);
+          setError(errorMessage(cause));
           setOfflineMode(true);
-          return;
+          return false;
         }
       }
       if (!silent) {
@@ -558,15 +507,16 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         setDrafts([]);
         setHasMore(false);
       }
-      setOfflineMode(false);
+      setOfflineMode(isOfflineError(cause) && silent && threadsRef.current.length > 0);
       setError(errorMessage(cause));
+      return false;
     } finally {
       if (requestSeq.current === seq) setLoading(false);
     }
   };
 
   const loadMore = async (): Promise<void> => {
-    if (isDrafts || loading || loadingMore || refreshing || !hasMore) return;
+    if (isDrafts || loading || loadingMore || refreshing || refreshGate.pending || !hasMore) return;
     const seq = requestSeq.current;
     setLoadingMore(true);
     try {
@@ -586,22 +536,13 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     }
   };
 
-  const queryDep = isDrafts ? '' : debouncedQuery;
-
+  // Changes made within the tab use the normal scope loader. A focus pass already
+  // loads its chosen account and must not trigger another request when state commits.
   useEffect(() => {
-    if (!accountsReady) return;
+    if (!accountsReady || loadedScope.current === scope) return;
     void loadRows();
-  }, [accountsReady, activeAccountId, folder, viewFilter, category, focus, queryDep, activeLabelId, activeViewId]);
-
-  const refreshOutbox = useCallback(async (): Promise<number> => {
-    try {
-      const count = await countOutbox();
-      setOutboxCount(count);
-      return count;
-    } catch {
-      return 0;
-    }
-  }, []);
+    if (countedAccount.current !== activeAccountId) void loadInboxUnread();
+  }, [accountsReady, scope]);
 
   const flushQueuedOutbox = async (): Promise<void> => {
     if (outboxFlushing.current) return;
@@ -623,8 +564,6 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           outboxNoticeTimer.current = null;
           setOutboxNotice(null);
         }, 4000);
-        void loadRows(true);
-        void loadInboxUnread();
       } else if (result.failed > 0 || count > 0) {
         const waiting = count > 0 ? count : result.remaining;
         setOutboxNotice(`${waiting} ${waiting === 1 ? 'message' : 'messages'} waiting — will retry when back online`);
@@ -637,57 +576,85 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
       outboxFlushing.current = false;
     }
   };
-  flushOutboxRef.current = flushQueuedOutbox;
 
-  useEffect(() => {
-    void refreshOutbox();
-    const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') {
-        void refreshOutbox();
-        void flushOutboxRef.current();
+  const reconcile = async (reason: RefreshReason, current: () => boolean): Promise<boolean> => {
+    const before = scope;
+    const background = Promise.all([loadSwipePrefs(current), loadLists(), flushQueuedOutbox()]);
+    const [saved, response] = await Promise.all([
+      storage.getActiveAccountId().catch(() => null),
+      apiClient.getAccounts().catch(() => null),
+    ]);
+    const available = response ?? (accountsReady ? accounts : await storage.getAccounts().catch(() => []));
+    if (!mounted.current || !current() || (accountsReady && scopeRef.current !== before)) return false;
+    const savedAccount = available.find((row) => row.accountId === saved);
+    const previous = available.find((row) => row.accountId === activeAccountId);
+    const id = saved === 'all' ? null : savedAccount?.accountId ?? previous?.accountId
+      ?? available.find((row) => row.status !== 'PAUSED')?.accountId ?? null;
+    const selected = available.find((row) => row.accountId === id);
+    let problem = response ? null : 'Could not refresh accounts.';
+    let updated = available;
+    if (response && reason !== 'focus' && id === activeAccountId && canSyncAccount(selected)) {
+      try {
+        const result = await apiClient.syncAccount(selected.accountId);
+        updated = available.map((row) => row !== selected ? row : result.account ?? mapAccount({
+          ...row, status: result.status ?? row.status,
+          syncCursor: { ...row.syncCursor, lastSyncedAt: result.syncedAt ?? row.syncCursor?.lastSyncedAt, hasMore: result.hasMore },
+        }));
+      } catch (cause) {
+        if (!current()) return false;
+        if (needsReconnect(cause)) {
+          updated = available.map((row) => row !== selected ? row : { ...row, needsReauth: true, status: 'NEEDS_REAUTH' });
+          setDismissedStatus(null);
+        } else {
+          problem = 'Mailbox sync failed. New mail may be missing.';
+        }
       }
-    });
-    return () => subscription.remove();
-  }, [refreshOutbox]);
+    }
+    await background;
+    if (!mounted.current || !current() || (accountsReady && scopeRef.current !== before)) return false;
+    const changed = id !== activeAccountId;
+    if (changed) {
+      resetScope();
+      setInboxUnread(0);
+      setActiveAccountId(id);
+    }
+    setAccounts(updated);
+    if (response) void storage.saveAccounts(updated);
+    setAccountsReady(true);
+    // A query typed during bootstrap belongs to the scope effect, not this closure.
+    if (before !== scopeRef.current) return false;
+    const [loaded] = await Promise.all([loadRows(accountsReady && !changed, id), loadInboxUnread(id)]);
+    if (loaded && problem && loadedScope.current === scopeFor(id)) setError(problem);
+    return loaded && !problem;
+  };
 
-  useFocusEffect(
-    useCallback(() => {
-      void refreshOutbox();
-      void flushOutboxRef.current();
-    }, [refreshOutbox, activeAccountId]),
-  );
-
-  const refresh = async (): Promise<void> => {
-    setRefreshing(true);
-    try {
-      await Promise.all([
-        loadRows(true),
-        loadInboxUnread(),
-        loadSwipePrefs(),
-        loadLists(),
-        flushQueuedOutbox(),
-      ]);
-    } finally {
+  const refresh = (reason: RefreshReason = 'pull'): Promise<void> => {
+    if (reason === 'pull') setRefreshing(true);
+    if (reason === 'sync') setSyncing(true);
+    // A pending outbox must reconcile even on a brief foreground transition.
+    const trigger = reason === 'foreground' && outboxCount > 0 ? 'focus' : reason;
+    return refreshGate.run(trigger, (current) => reconcile(reason, current)).catch(() => {
+      setError('Could not refresh mail. Try again.');
+      setLoading(false);
+    }).finally(() => {
       setRefreshing(false);
-    }
-  };
-
-  const sync = async (): Promise<void> => {
-    if (!activeAccountId || syncing) return;
-    setSyncing(true);
-    setError(null);
-    try {
-      const result = await apiClient.syncAccount(activeAccountId);
-      if (result.errors && result.errors.length > 0) {
-        setError(errorMessage(result.errors[0]));
-      }
-      await Promise.all([loadRows(true), loadInboxUnread(), reloadAccounts()]);
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
       setSyncing(false);
-    }
+    });
   };
+  refreshRef.current = refresh;
+
+  useFocusEffect(useCallback(() => {
+    void refreshRef.current('focus');
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'active') void refreshRef.current('foreground');
+    });
+    return () => {
+      subscription.remove();
+      refreshGate.invalidate();
+      requestSeq.current++;
+      unreadSeq.current++;
+    };
+  }, [refreshGate]));
 
   // --------------------------------------------------------------------------
   // Thread mutations
@@ -925,16 +892,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   // --------------------------------------------------------------------------
 
   const openDraft = (draft: Draft) => {
-    const params: ComposeParams = { subject: draft.subject, to: draft.to };
-    if (draft.cc.length > 0) params.cc = draft.cc;
-    if (draft.body) params.body = draft.body;
-    if (draft.references.length > 0) params.references = draft.references;
-    if (draft.inReplyTo) params.inReplyTo = draft.inReplyTo;
-    // Compose hydrates a quoted reply when threadId is set with an empty recipient or body.
-    if (draft.threadId && draft.to.length > 0 && draft.body.trim().length > 0) {
-      params.threadId = draft.threadId;
-    }
-    navigation.navigate('Compose', params);
+    navigation.navigate('Compose', { draftId: draft.draftId, accountId: draft.accountId });
   };
 
   const deleteDraftNow = async (draft: Draft): Promise<void> => {
@@ -1042,9 +1000,15 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
   const selectAccount = (account: Account) => {
     setDrawerOpen(false);
+    if (account.status === 'PAUSED' || account.needsReauth) {
+      navigation.navigate('Settings');
+      return;
+    }
     if (account.accountId === activeAccountId) return;
     resetScope();
+    setInboxUnread(0);
     setActiveAccountId(account.accountId);
+    void storage.setActiveAccountId(account.accountId);
   };
 
   const resetFilters = () => {
@@ -1297,8 +1261,8 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
           <TouchableOpacity
             style={styles.headerButton}
-            onPress={() => void sync()}
-            disabled={!activeAccountId || syncing}
+            onPress={() => void refresh('sync')}
+            disabled={syncing || refreshing}
             accessibilityRole="button"
             accessibilityLabel="Sync mailbox"
           >
@@ -1419,11 +1383,11 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
   const statusKey = activeAccount ? `${activeAccount.accountId}:${activeAccount.status}` : null;
   const showStatusBanner =
     activeAccount !== null &&
-    (activeAccount.status === 'ERROR' || activeAccount.status === 'PAUSED') &&
+    (activeAccount.needsReauth || activeAccount.status === 'ERROR' || activeAccount.status === 'PAUSED') &&
     statusKey !== dismissedStatus;
 
-  const leftVerb = swipeActionVerb(swipePrefs.left);
-  const rightVerb = swipeActionVerb(swipePrefs.right);
+  const leftVerb = swipeActionVerb(swipePrefs.left[0] ?? null);
+  const rightVerb = swipeActionVerb(swipePrefs.right[0] ?? null);
   const announcementBody = (() => {
     const parts: string[] = [];
     if (leftVerb) parts.push(`swipe left to ${leftVerb}`);
@@ -1453,7 +1417,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           </Text>
           {outboxCount > 0 ? (
             <TouchableOpacity
-              onPress={() => void flushQueuedOutbox()}
+              onPress={() => void refresh('focus')}
               hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
               accessibilityRole="button"
               accessibilityLabel="Send queued mail now"
@@ -1471,7 +1435,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
             {error}
           </Text>
           <TouchableOpacity
-            onPress={() => void loadRows(true)}
+            onPress={() => void refresh()}
             accessibilityRole="button"
             accessibilityLabel="Retry loading"
           >
@@ -1497,16 +1461,16 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           )}
           <View style={styles.bannerTextBlock}>
             <Text style={styles.bannerTitle}>
-              {activeAccount.status === 'ERROR' ? 'Sync issue' : 'Sync paused'}
+              {activeAccount.needsReauth ? 'Needs reconnect' : activeAccount.status === 'ERROR' ? 'Sync issue' : 'Disconnected'}
             </Text>
             <Text style={styles.bannerBody}>
               {activeAccount.status === 'ERROR'
                 ? 'This account could not be synced. New mail may be missing.'
-                : 'Syncing is paused for this account.'}
+                : 'Reconnect this account to receive new mail.'}
             </Text>
             {activeAccount.status === 'ERROR' ? (
               <TouchableOpacity
-                onPress={() => void sync()}
+                onPress={() => void refresh('sync')}
                 disabled={syncing}
                 style={styles.bannerAction}
                 accessibilityRole="button"
@@ -1514,7 +1478,11 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
               >
                 <Text style={styles.bannerActionText}>{syncing ? 'Syncing' : 'Sync now'}</Text>
               </TouchableOpacity>
-            ) : null}
+            ) : (
+              <TouchableOpacity onPress={() => navigation.navigate('Settings')} accessibilityRole="button" style={styles.bannerAction}>
+                <Text style={styles.bannerActionText}>Reconnect</Text>
+              </TouchableOpacity>
+            )}
           </View>
           <TouchableOpacity
             onPress={() => setDismissedStatus(statusKey)}
@@ -1602,7 +1570,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           <Text style={styles.emptyBody}>{error}</Text>
           <TouchableOpacity
             style={styles.emptyButton}
-            onPress={() => void loadRows()}
+            onPress={() => void refresh()}
             accessibilityRole="button"
             accessibilityLabel="Retry loading mail"
           >
@@ -1681,7 +1649,6 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           draft={item.draft}
           onPress={openDraft}
           onDelete={confirmDeleteDraft}
-          onSwipeStart={() => void loadSwipePrefs()}
         />
       );
     }
@@ -1695,7 +1662,6 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
         selectionMode={isSelectionMode}
         swipeLeft={swipePrefs.left}
         swipeRight={swipePrefs.right}
-        onSwipeStart={() => void loadSwipePrefs()}
         recipientMode={folder === 'SENT'}
         labels={labels}
       />
@@ -1706,21 +1672,13 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
     inputRange: [0, 1],
     outputRange: [0, -Math.max(headerHeight, 120)],
   });
-  const topChromeOpacity = chromeAnim.interpolate({
-    inputRange: [0, 0.85, 1],
-    outputRange: [1, 0.25, 0],
-  });
   const searchPillTranslateY = chromeAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [0, 72],
-  });
-  const searchPillOpacity = chromeAnim.interpolate({
-    inputRange: [0, 0.7, 1],
-    outputRange: [1, 0.2, 0],
+    outputRange: [0, tabBarHeight + 80],
   });
   const composeDropY = chromeAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [0, 44],
+    outputRange: [0, Math.max(0, tabBarHeight - insets.bottom)],
   });
 
   return (
@@ -1738,8 +1696,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
             </View>
           ) : null
         }
-        onScroll={handleListScroll}
-        scrollEventThrottle={16}
+        {...scrollHandlers}
         onEndReached={() => void loadMore()}
         onEndReachedThreshold={0.4}
         refreshControl={
@@ -1752,7 +1709,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
             progressViewOffset={headerHeight}
           />
         }
-        contentContainerStyle={[styles.listContent, { paddingTop: headerHeight }]}
+        contentContainerStyle={{ paddingTop: headerHeight, paddingBottom: tabBarHeight + 88 }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
@@ -1772,7 +1729,6 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
           zIndex: 12,
           backgroundColor: colors.headerBackground,
           transform: [{ translateY: topChromeTranslateY }],
-          opacity: topChromeOpacity,
         }}
       >
         {renderHeader()}
@@ -1781,7 +1737,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
       {undoBar ? (
         <View
-          style={[styles.undoBar, { bottom: isSelectionMode ? insets.bottom + 16 : 84 + TAB_BAR_HEIGHT }]}
+          style={[styles.undoBar, { bottom: isSelectionMode ? insets.bottom + 16 : 84 + tabBarHeight }]}
           accessibilityLiveRegion="polite"
         >
           <Text style={styles.undoText} numberOfLines={1}>
@@ -1800,13 +1756,12 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
       ) : null}
 
       {!isSelectionMode ? (
-        <rn.Animated.View style={[styles.bottomBar, { bottom: TAB_BAR_HEIGHT + insets.bottom + spacing.md, transform: [{ translateY: lift }] }]}>
+        <rn.Animated.View style={[styles.bottomBar, { bottom: tabBarHeight + spacing.md, transform: [{ translateY: lift }] }]}>
           <rn.Animated.View
             pointerEvents={chromeHidden && !chromeLocked ? 'none' : 'auto'}
             style={[
               styles.searchPill,
               {
-                opacity: searchPillOpacity,
                 transform: [{ translateY: searchPillTranslateY }],
               },
             ]}
@@ -1841,7 +1796,7 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
             <TouchableOpacity
               activeOpacity={0.85}
               style={styles.composeButton}
-              onPress={() => navigation.navigate('Compose', {})}
+              onPress={() => navigation.navigate('Compose', { accountId: activeAccountId ?? undefined })}
               accessibilityRole="button"
               accessibilityLabel="Compose new message"
             >
@@ -2012,20 +1967,15 @@ export function InboxScreen({ navigation }: InboxScreenProps): React.ReactNode {
 
       <QuantyChatModal
         visible={quantyOpen}
-        onClose={() => setQuantyOpen(false)}
-        onOpenThread={(tid) => {
+        {...quantyNavigation({
+          screen: 'Mail',
+          navigate: navigation.navigate,
+          subjectFor: (id) => threads.find((item) => item.threadId === id)?.subject,
+        }, () => {
           setQuantyOpen(false);
-          const found = threads.find((t) => t.threadId === tid);
-          navigation.navigate('ThreadDetail', { threadId: tid, subject: found?.subject ?? '' });
-        }}
-        onOpenCompose={(params) => {
-          setQuantyOpen(false);
-          navigation.navigate('Compose', params);
-        }}
-        onApplySearch={(q) => {
-          setQuantyOpen(false);
-          setQuery(q);
-        }}
+          void loadRows(true);
+          void loadInboxUnread();
+        }, activeAccountId ?? undefined)}
       />
     </View>
   );
@@ -2038,9 +1988,6 @@ const useStyles = makeStyles((colors) => ({
   },
   flexFill: {
     flex: 1,
-  },
-  listContent: {
-    paddingBottom: 126,
   },
 
   // Header

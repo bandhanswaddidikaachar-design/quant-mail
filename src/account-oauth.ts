@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { AccountCredentials, MailProviderType } from './multi-account-sync.js';
 
 export type OAuthProviderId = 'google' | 'microsoft';
+export type OAuthClient = 'web' | 'mobile';
 export type ExternalPresetId = 'google' | 'microsoft' | 'icloud' | 'yahoo' | 'imap';
 
 export interface ExternalProviderInfo {
@@ -40,6 +41,8 @@ interface PendingState {
   ownerId: string;
   provider: OAuthProviderId;
   redirectUri: string;
+  client: OAuthClient;
+  consumed: boolean;
   expiresAt: number;
 }
 
@@ -149,7 +152,7 @@ export class AccountOAuthManager {
     ];
   }
 
-  startOAuth(provider: OAuthProviderId, ownerId: string, origin: string): { authUrl: string; provider: OAuthProviderId; state: string } {
+  startOAuth(provider: OAuthProviderId, ownerId: string, origin: string, client: OAuthClient = 'web'): { authUrl: string; provider: OAuthProviderId; state: string } {
     const cleanOwner = ownerId.trim();
     if (!cleanOwner) {
       throw new AccountOAuthError('UNAUTHORIZED', 'Sign in required', 401);
@@ -165,13 +168,25 @@ export class AccountOAuthManager {
     }
 
     this.prune();
-    const publicOrigin = (readEnv('QUANTMAIL_PUBLIC_ORIGIN') || origin).replace(/\/+$/, '');
-    const redirectUri = `${publicOrigin}/v1/accounts/oauth/${provider}/callback`;
+    const configured = readEnv('QUANTMAIL_PUBLIC_ORIGIN');
+    // A reverse proxy's Host/Forwarded headers are never a production trust anchor.
+    const candidate = configured || (process.env.NODE_ENV === 'production' ? '' : origin);
+    let publicOrigin: URL;
+    try {
+      publicOrigin = new URL(candidate);
+      if (publicOrigin.protocol !== 'https:' || publicOrigin.username || publicOrigin.password ||
+          publicOrigin.pathname !== '/' || publicOrigin.search || publicOrigin.hash) throw new Error();
+    } catch {
+      throw new AccountOAuthError('OAUTH_NOT_CONFIGURED', 'Configure an HTTPS public origin for OAuth.', 503);
+    }
+    const redirectUri = `${publicOrigin.origin}/v1/accounts/oauth/${provider}/callback`;
     const state = randomBytes(24).toString('base64url');
     this.states.set(state, {
       ownerId: cleanOwner,
       provider,
       redirectUri,
+      client,
+      consumed: false,
       expiresAt: this.now() + STATE_TTL_MS,
     });
 
@@ -208,22 +223,37 @@ export class AccountOAuthManager {
     };
   }
 
-  async completeOAuth(provider: OAuthProviderId, code: string, state: string): Promise<CompletedOAuthAccount> {
+  callbackClient(provider: OAuthProviderId, state: string): OAuthClient {
+    this.prune();
+    const pending = this.states.get(state.trim());
+    return pending?.provider === provider && !pending.consumed ? pending.client : 'web';
+  }
+
+  /** An older consent flow (even during token exchange) must not undo a later unlink or replacement. */
+  invalidate(ownerId: string, provider: MailProviderType): void {
+    for (const [state, pending] of this.states) {
+      const type = pending.provider === 'google' ? 'GMAIL_OAUTH' : 'OUTLOOK_GRAPH';
+      if (pending.ownerId === ownerId && type === provider) this.states.delete(state);
+    }
+  }
+
+  async completeOAuth(provider: OAuthProviderId, code: string, state: string, denied = false): Promise<CompletedOAuthAccount> {
     this.prune();
     const cleanState = state.trim();
     const cleanCode = code.trim();
-    if (!cleanState || !cleanCode) {
-      throw new AccountOAuthError('INVALID_OAUTH_CALLBACK', 'Missing authorization code or state', 400);
-    }
     const pending = this.states.get(cleanState);
-    if (!pending || pending.provider !== provider) {
+    if (!pending || pending.provider !== provider || pending.consumed) {
       throw new AccountOAuthError('INVALID_OAUTH_STATE', 'OAuth session expired or invalid. Please try again.', 400);
     }
-    // Single-use state token prevents replay.
-    this.states.delete(cleanState);
-
+    // Consume before handling a denial, malformed callback, or any asynchronous work.
+    pending.consumed = true;
+    if (denied || !cleanCode) {
+      this.states.delete(cleanState);
+      throw new AccountOAuthError(denied ? 'OAUTH_DENIED' : 'INVALID_OAUTH_CALLBACK', 'Authorization was not completed.');
+    }
     const cfg = getOAuthConfig(provider);
     if (!cfg) {
+      this.states.delete(cleanState);
       throw new AccountOAuthError('OAUTH_NOT_CONFIGURED', 'OAuth provider is not configured on this server.', 503);
     }
 
@@ -250,6 +280,7 @@ export class AccountOAuthManager {
           accept: 'application/json',
         },
         body: form.toString(),
+        redirect: 'error',
         signal: controller.signal,
       });
       const tokenJson = (await tokenRes.json().catch(() => null)) as Record<string, unknown> | null;
@@ -273,6 +304,7 @@ export class AccountOAuthManager {
       const profileRes = await this.fetchImpl(profileUrl, {
         method: 'GET',
         headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
+        redirect: 'error',
         signal: controller.signal,
       });
       const profile = (await profileRes.json().catch(() => null)) as Record<string, unknown> | null;
@@ -285,7 +317,7 @@ export class AccountOAuthManager {
           ? profile['email']
           : profile['mail'] || profile['userPrincipalName'];
       const email = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
-      if (!email || !email.includes('@')) {
+      if (!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(email) || (provider === 'google' && profile['email_verified'] === false)) {
         throw new AccountOAuthError('OAUTH_EMAIL_MISSING', 'Provider did not return an email address.', 502);
       }
 
@@ -304,6 +336,9 @@ export class AccountOAuthManager {
         ...(provider === 'microsoft' ? { tenantId: cfg.tenantId } : {}),
       };
 
+      if (this.states.get(cleanState) !== pending || pending.expiresAt <= this.now()) {
+        throw new AccountOAuthError('INVALID_OAUTH_STATE', 'OAuth session expired or invalid.');
+      }
       return {
         ownerId: pending.ownerId,
         provider: provider === 'google' ? 'GMAIL_OAUTH' : 'OUTLOOK_GRAPH',
@@ -315,6 +350,7 @@ export class AccountOAuthManager {
       if (error instanceof AccountOAuthError) throw error;
       throw new AccountOAuthError('OAUTH_NETWORK_ERROR', 'OAuth request failed.', 502);
     } finally {
+      this.states.delete(cleanState);
       clearTimeout(timer);
     }
   }

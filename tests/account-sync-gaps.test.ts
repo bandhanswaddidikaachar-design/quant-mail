@@ -2,6 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MultiAccountSyncEngine,
   MultiAccountSyncError,
+  isOAuthMailbox,
+  publicMailAccount,
   type AccountCredentials,
   type ImapClientFactoryOptions,
   type ImapClientLike,
@@ -294,6 +296,173 @@ describe('resumeAccount', () => {
     connectImap(engine);
     await expect(engine.resumeAccount('owner-1', 'missing')).rejects.toMatchObject({ code: 'ACCOUNT_NOT_FOUND' });
     await expect(engine.resumeAccount('intruder', 'acc_imap')).rejects.toMatchObject({ code: 'OWNER_MISMATCH' });
+  });
+});
+
+describe('linked mailbox checkpoints', () => {
+  const mime = (id: string) => RAW_MESSAGE.replace('m1@example.test', `${id}@example.test`);
+  const json = (data: unknown) => Response.json(data);
+  function linked(fetchImpl: typeof fetch, provider: 'GMAIL_OAUTH' | 'OUTLOOK_GRAPH' = 'GMAIL_OAUTH') {
+    const engine = makeEngine({ fetchImpl });
+    const account = engine.connectAccount({
+      ownerId: 'owner', provider, email: 'mail@example.test', credentials: { accessToken: 'fixture' },
+      initialCursor: { historyId: '999', deltaToken: 'https://untrusted.test' },
+    });
+    return { engine, id: account.accountId };
+  }
+
+  it('keeps the pre-list Gmail baseline and drains both listing and history tails before committing', async () => {
+    const requests: URL[] = [];
+    const { engine, id } = linked(async (input) => {
+      const url = new URL(String(input));
+      requests.push(url);
+      const page = url.searchParams.get('pageToken');
+      if (url.pathname.endsWith('/profile')) return json({ historyId: '100' });
+      if (url.pathname.endsWith('/messages')) return json(page === 'list-tail'
+        ? { messages: [{ id: 'c' }] } : { messages: [{ id: 'a' }, { id: 'b' }], nextPageToken: 'list-tail' });
+      if (url.pathname.endsWith('/history')) return json(page === 'history-tail'
+        ? { history: [{ messages: [{ id: 'f' }] }], historyId: '106' }
+        : { history: [{ messagesAdded: [{ message: { id: 'd' } }, { message: { id: 'e' } },
+            { message: { id: 'other', labelIds: ['SENT'] } }] }], nextPageToken: 'history-tail', historyId: '105' });
+      const key = url.pathname.split('/').pop()!;
+      return json({ raw: Buffer.from(mime(key)).toString('base64url'), labelIds: ['INBOX', 'UNREAD'], historyId: '999' });
+    });
+    const seen: string[] = [];
+    for (const key of ['a', 'b', 'c', 'd', 'e', 'f']) {
+      const result = await engine.syncAccountLive(id, 'owner', { maxMessages: 1, onMessage: async (message) => {
+        await Promise.resolve();
+        seen.push(message.providerMessageId);
+        expect(engine.getAccount(id, 'owner')?.syncCursor.syncedMessageCount).toBe(seen.length - 1);
+      } });
+      expect(result.messages[0]?.unread).toBe(true);
+      expect(result.hasMore).toBe(!['c', 'f'].includes(key));
+      expect(engine.getAccount(id)?.syncCursor.historyId).toBe(key === 'f' ? '106' : '100');
+    }
+    expect(seen).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    expect(requests[0]?.pathname.endsWith('/profile')).toBe(true);
+    expect(requests.filter((url) => url.pathname.endsWith('/profile'))).toHaveLength(1);
+    const history = requests.filter((url) => url.pathname.endsWith('/history'));
+    expect(history).toHaveLength(2);
+    expect(history.every((url) => url.searchParams.get('startHistoryId') === '100' && url.searchParams.get('labelId') === 'INBOX')).toBe(true);
+    expect(history[1]?.searchParams.get('pageToken')).toBe('history-tail');
+    await engine.syncAccountLive(id, 'owner', { mailbox: 'Label_1', maxMessages: 1 });
+    expect(requests.at(-2)?.searchParams.get('labelIds')).toBe('Label_1');
+  });
+
+  it('never moves the cursor past a failed fetch or an unacknowledged message; retries the old history', async () => {
+    let failure = false;
+    const starts: string[] = [];
+    const { engine, id } = linked(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/profile')) return json({ historyId: '10' });
+      if (url.pathname.endsWith('/messages')) return json({ messages: [] });
+      if (url.pathname.endsWith('/history')) {
+        starts.push(url.searchParams.get('startHistoryId')!);
+        return json({ history: [{ messages: [{ id: 'retry' }] }], historyId: '11' });
+      }
+      if (failure) return new Response(SECRET, { status: 503 });
+      return json({ raw: Buffer.from(mime('retry')).toString('base64url'), labelIds: ['INBOX'] });
+    });
+    await engine.syncAccountLive(id, 'owner');
+    const prior = engine.getAccount(id)!.syncCursor;
+    failure = true;
+    await expect(engine.syncAccountLive(id, 'owner')).rejects.toMatchObject({ code: 'GMAIL_MESSAGE_FETCH_FAILED' });
+    failure = false;
+    await expect(engine.syncAccountLive(id, 'owner', { onMessage: async () => { throw new Error(SECRET); } }))
+      .rejects.toMatchObject({ code: 'SYNC_FAILED' });
+    expect(engine.getAccount(id)).toMatchObject({ status: 'SYNC_ERROR', syncCursor: {
+      lastError: 'SYNC_FAILED', historyId: '10', lastSyncedAt: prior.lastSyncedAt, syncedMessageCount: 0,
+    } });
+    await engine.syncAccountLive(id, 'owner');
+    expect(starts).toEqual(['10', '10', '10']);
+    expect(engine.getAccount(id)?.syncCursor.historyId).toBe('11');
+  });
+
+  it('continues Graph at the page cap, message cap and mid-final page; ignores tombstones', async () => {
+    const graph = 'https://graph.microsoft.com/v1.0/me';
+    const visited: number[] = [];
+    const { engine, id } = linked(async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/$value')) return new Response(mime(url.pathname.split('/').at(-2)!));
+      const page = Number(url.searchParams.get('page') ?? '1');
+      visited.push(page);
+      if (page === 22) return json({ value: [{ id: 'b', isRead: true }, { id: 'c', isRead: false }], '@odata.deltaLink': `${graph}?page=23` });
+      return json({ value: page < 21 ? [{ id: 'removed', '@removed': {} }] : [{ id: 'a', isRead: false }],
+        '@odata.nextLink': `${graph}?page=${page + 1}` });
+    }, 'OUTLOOK_GRAPH');
+    const sync = () => engine.syncAccountLive(id, 'owner', { maxMessages: 1 });
+    expect(await sync()).toMatchObject({ syncedCount: 0, hasMore: true });
+    expect(visited).toHaveLength(20);
+    expect(await sync()).toMatchObject({ messages: [{ providerMessageId: 'a', unread: true }], hasMore: true });
+    expect(await sync()).toMatchObject({ messages: [{ providerMessageId: 'b', unread: false }], hasMore: true });
+    expect(engine.getAccount(id)?.syncCursor.deltaToken).toBeUndefined();
+    expect(await sync()).toMatchObject({ messages: [{ providerMessageId: 'c', unread: true }], hasMore: false });
+    expect(visited).toHaveLength(22);
+    expect(engine.getAccount(id)?.syncCursor.deltaToken).toBe(`${graph}?page=23`);
+    expect(JSON.stringify(engine.listAccounts('owner'))).not.toContain('graph.microsoft.com');
+  });
+
+  it.each(['http://graph.microsoft.com/x', 'https://graph.microsoft.com.example.test/', 'https://graph.microsoft.com:8443/',
+    'https://user@graph.microsoft.com/', 'blob:https://graph.microsoft.com/id', '/relative', 'https://other.test/'])('rejects untrusted Graph continuation %s', async (link) => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => json({ value: [], '@odata.nextLink': link }));
+    const { engine, id } = linked(fetchImpl, 'OUTLOOK_GRAPH');
+    await expect(engine.syncAccountLive(id, 'owner')).rejects.toMatchObject({ code: 'PROVIDER_INVALID_RESPONSE' });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(engine.getAccount(id)?.syncCursor.deltaToken).toBeUndefined();
+  });
+
+  it('refuses provider redirects and never advances Graph past failed MIME fetches', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.redirect('https://other.test', 302))
+      .mockResolvedValueOnce(json({ value: [{ id: 'failed' }], '@odata.deltaLink': 'https://graph.microsoft.com/next' }))
+      .mockResolvedValueOnce(new Response(SECRET, { status: 503 }));
+    const { engine, id } = linked(fetchImpl, 'OUTLOOK_GRAPH');
+    await expect(engine.syncAccountLive(id, 'owner')).rejects.toMatchObject({ code: 'PROVIDER_REDIRECT' });
+    await expect(engine.syncAccountLive(id, 'owner')).rejects.toMatchObject({ code: 'GRAPH_MESSAGE_FETCH_FAILED' });
+    expect(fetchImpl.mock.calls.every(([, init]) => init?.redirect === 'manual')).toBe(true);
+    expect(engine.getAccount(id)?.syncCursor.deltaToken).toBeUndefined();
+  });
+
+  it.each(['disconnect', 'replace'] as const)('discards an old refresh response after %s', async (change) => {
+    let resolve!: (res: Response) => void;
+    const deferred = new Promise<Response>((done) => { resolve = done; });
+    const fetchImpl = vi.fn<typeof fetch>(() => deferred);
+    const engine = makeEngine({ fetchImpl });
+    const { accountId } = engine.connectAccount({ provider: 'GMAIL_OAUTH', email: 'mail@example.test', ownerId: 'owner',
+      credentials: { refreshToken: 'fixture', clientId: 'fixture' } });
+    const flight = engine.syncAccountLive(accountId, 'owner');
+    const current = change === 'disconnect' ? engine.disconnectAccount(accountId, 'owner')
+      : engine.rotateAccountCredentials(accountId, 'owner', { accessToken: 'replacement' });
+    resolve(json({ access_token: 'superseded' }));
+    await expect(flight).rejects.toMatchObject({ code: 'ACCOUNT_CHANGED' });
+    expect(engine.getAccount(accountId)).toEqual(current);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not replace a previous Gmail checkpoint with a malformed success page', async () => {
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(json({ historyId: '12' }))
+      .mockResolvedValueOnce(json({ messages: [] }))
+      .mockResolvedValueOnce(json({ historyId: '13', history: null }));
+    const { engine, id } = linked(fetchImpl);
+    await engine.syncAccountLive(id, 'owner');
+    await expect(engine.syncAccountLive(id, 'owner')).rejects.toMatchObject({ code: 'PROVIDER_INVALID_RESPONSE' });
+    expect(engine.getAccount(id)?.syncCursor.historyId).toBe('12');
+  });
+
+  it('keeps private cursors out of account lists and rejects relinking under a different identity', () => {
+    const engine = makeEngine();
+    const input = { ownerId: 'owner', provider: 'GMAIL_OAUTH' as const, email: 'Mail@Example.Test', credentials: { accessToken: 'fixture' } };
+    const account = engine.linkAccount(input, []);
+    const updated = engine.updateSyncCursor(account.accountId, 'owner', { historyId: '123', lastError: SECRET });
+    expect(isOAuthMailbox('CUSTOM_IMAP')).toBe(false);
+    expect(isOAuthMailbox(account.provider)).toBe(true);
+    expect(publicMailAccount(updated).syncCursor).not.toHaveProperty('historyId');
+    expect(publicMailAccount(updated).syncCursor.lastError).toBe('SYNC_FAILED');
+    expect(() => engine.linkAccount({ ...input, provider: 'OUTLOOK_GRAPH' }, [])).toThrow();
+    expect(() => engine.linkAccount({ ...input, ownerId: 'other', accountId: account.accountId }, [])).toThrow();
+    expect(() => engine.linkAccount({ ...input, email: 'mine@local.test' }, ['local.test'])).toThrow();
+    expect(engine.linkAccount({ ...input, email: 'mail@example.test' }, []).accountId).toBe(account.accountId);
   });
 });
 

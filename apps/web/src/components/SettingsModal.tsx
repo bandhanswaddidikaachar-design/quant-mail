@@ -47,7 +47,8 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { disconnectAccount, getStoredUser, syncAccount, type AuthUser } from '@/lib/api';
+import { ApiError, disconnectAccount, getStoredUser, startAccountOAuth, syncAccount, type AuthUser } from '@/lib/api';
+import { accountHealth, needsReconnect, syncFailure, syncNotice } from '@/lib/mail-refresh';
 import { resolveHoverActions, shortcutsEnabled } from '@/lib/api-mail';
 import {
   applyLanguage,
@@ -269,6 +270,8 @@ export interface SettingsAccount {
   displayName: string;
   provider?: string;
   status?: string;
+  needsReauth?: boolean;
+  syncCursor?: { lastSyncedAt?: string; syncedMessageCount: number; lastError?: string | null; hasMore?: boolean };
 }
 
 export interface SettingsModalProps {
@@ -314,6 +317,8 @@ function providerName(provider: string | undefined): string {
       return 'QuantMail';
     case 'GMAIL_OAUTH':
       return 'Gmail';
+    case 'OUTLOOK_GRAPH':
+      return 'Outlook';
     case 'CUSTOM_IMAP':
       return 'IMAP';
     default:
@@ -499,6 +504,27 @@ export default function SettingsModal({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const toastTimer = useRef<number | null>(null);
+
+  const [busyAccounts, setBusyAccounts] = useState<Set<string>>(() => new Set());
+  const runAccountAction = useCallback(async (accountId: string, task: () => Promise<void>) => {
+    let started = false;
+    setBusyAccounts((current) => {
+      if (current.has(accountId)) return current;
+      started = true;
+      return new Set(current).add(accountId);
+    });
+    await Promise.resolve();
+    if (!started) return;
+    try {
+      await task();
+    } finally {
+      setBusyAccounts((current) => {
+        const next = new Set(current);
+        next.delete(accountId);
+        return next;
+      });
+    }
+  }, []);
 
   const showToast = useCallback((text: string, kind: Toast['kind'] = 'ok') => {
     setToast({ text, kind });
@@ -1034,25 +1060,51 @@ export default function SettingsModal({
               </span>
               <div className="meta">
                 <div>{account.email}</div>
-                <div>{providerName(account.provider)}</div>
+                <div>
+                  {providerName(account.provider)} · {accountHealth(account)}
+                </div>
               </div>
-              {account.status && account.status !== 'CONNECTED' ? (
-                <span className="qs-status error">{account.status === 'SYNC_ERROR' ? 'Sync error' : 'Disconnected'}</span>
+              {needsReconnect(account) || account.status === 'SYNC_ERROR' ? (
+                <span className="qs-status error">{needsReconnect(account) ? 'Reconnect' : 'Sync error'}</span>
               ) : null}
               <div className="qs-account-actions">
+                {needsReconnect(account) && (account.provider === 'GMAIL_OAUTH' || account.provider === 'OUTLOOK_GRAPH') ? (
+                  <button
+                    type="button"
+                    className="qs-btn sm"
+                    disabled={busyAccounts.has(account.accountId)}
+                    onClick={() =>
+                      void runAccountAction(account.accountId, async () => {
+                        try {
+                          const started = await startAccountOAuth(account.provider === 'GMAIL_OAUTH' ? 'google' : 'microsoft');
+                          window.location.assign(started.authUrl);
+                        } catch (err) {
+                          showToast(syncFailure(err instanceof ApiError ? err : undefined), 'error');
+                        }
+                      })
+                    }
+                  >
+                    Reconnect
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="qs-btn sm"
-                  onClick={() => {
-                    void syncAccount(account.accountId)
-                      .then(() => {
-                        showToast(`Synced ${account.email}`, 'ok');
+                  disabled={busyAccounts.has(account.accountId) || needsReconnect(account)}
+                  aria-busy={busyAccounts.has(account.accountId)}
+                  onClick={() =>
+                    void runAccountAction(account.accountId, async () => {
+                      try {
+                        showToast(`${account.email}: ${syncNotice(await syncAccount(account.accountId))}`, 'ok');
+                      } catch (err) {
+                        showToast(syncFailure(err), 'error');
+                      } finally {
                         onAccountsChange?.();
-                      })
-                      .catch((err) => showToast(err instanceof Error ? err.message : 'Sync failed', 'error'));
-                  }}
+                      }
+                    })
+                  }
                 >
-                  Sync
+                  {busyAccounts.has(account.accountId) ? 'Syncing…' : 'Sync'}
                 </button>
                 <button
                   type="button"
@@ -1482,7 +1534,7 @@ export default function SettingsModal({
           <select
             className="qs-select"
             aria-label="Swipe left action"
-            value={loaded.swipeLeft ?? 'delete'}
+            value={loaded.swipeLeft ?? 'archive'}
             disabled={savingPref}
             onChange={(event) => void savePref({ swipeLeft: event.target.value as SwipeAction })}
           >
@@ -1497,7 +1549,7 @@ export default function SettingsModal({
           <select
             className="qs-select"
             aria-label="Swipe right action"
-            value={loaded.swipeRight ?? 'archive'}
+            value={loaded.swipeRight ?? 'read'}
             disabled={savingPref}
             onChange={(event) => void savePref({ swipeRight: event.target.value as SwipeAction })}
           >

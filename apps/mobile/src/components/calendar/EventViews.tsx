@@ -191,6 +191,8 @@ export function TimeGrid(props: {
   days: 1 | 3;
   onPressEvent: (event: EventOccurrence) => void;
   onPressSlot: (start: Date) => void;
+  refreshControl: React.ReactElement;
+  scrollHandlers: import('../../lib/scroll-chrome').ChromeScrollHandlers;
 }): React.ReactElement {
   const styles = useStyles();
   const { colors } = useTheme();
@@ -249,7 +251,7 @@ export function TimeGrid(props: {
           ))}
         </View>
       ) : null}
-      <ScrollView ref={scrollRef} style={{ flex: 1 }}>
+      <ScrollView ref={scrollRef} style={{ flex: 1 }} refreshControl={props.refreshControl} {...props.scrollHandlers}>
         <View style={[styles.gridBody, { height: HOUR_HEIGHT * 24 }]}>
           <View style={styles.gutter}>
             {Array.from({ length: 24 }, (_, hour) => (

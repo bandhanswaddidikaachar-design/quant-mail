@@ -1,1 +1,21 @@
 ﻿/* QuantMail web: thread area styles. Owned by the W-thread agent. Loaded after globals.css. */
+
+/* The reader owns the phone top bar. Its motion must not resize the reading pane. */
+@media (max-width: 767px) {
+  .qm-suite[data-module='mail'][data-reader-open='true'] .qm-topbar {
+    transition-property: transform;
+    will-change: transform;
+  }
+
+  .qm-suite[data-module='mail'][data-reader-open='true'][data-chrome-hidden='true'] .qm-topbar {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qm-suite[data-module='mail'] .qm-topbar,
+  .qm-suite[data-module='mail'] .qm-tabbar,
+  .qm-suite[data-module='mail'] .qm-fab {
+    transition: none;
+  }
+}

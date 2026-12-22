@@ -7,20 +7,16 @@
  */
 import { apiClient, isApiError } from './api-client';
 import { readCachedPrefs } from './api-settings';
-import type { Account, Draft, EmailTemplateSnippet, TemplateCategory } from '../types';
+import type { Account, EmailTemplateSnippet, TemplateCategory } from '../types';
+import { normalizeDraft, type ComposeAttachmentInput, type ComposeDraft, type DraftInput } from './compose-drafts';
 
-export const MAX_ATTACHMENT_TOTAL_BYTES = 20 * 1024 * 1024;
+export { normalizeDraft, MAX_ATTACHMENT_BYTES as MAX_ATTACHMENT_TOTAL_BYTES } from './compose-drafts';
+export type { ComposeAttachmentInput, ComposeDraft, DraftInput } from './compose-drafts';
 export const UNDO_SEND_MIN_SECONDS = 1;
 export const UNDO_SEND_MAX_SECONDS = 60;
 export const UNDO_SEND_DEFAULT_SECONDS = 5;
 
 export type MailImportance = 'low' | 'normal' | 'high';
-
-export interface ComposeAttachmentInput {
-  filename: string;
-  contentType: string;
-  contentBase64: string;
-}
 
 export interface SendMailRequest {
   accountId?: string;
@@ -47,20 +43,6 @@ export interface SendMailResult {
   sendAt?: string;
 }
 
-export interface DraftInput {
-  accountId?: string;
-  to: string[];
-  cc: string[];
-  bcc: string[];
-  subject: string;
-  body: string;
-  htmlBody?: string;
-  inReplyTo?: string;
-  references?: string[];
-  threadId?: string;
-  attachments?: ComposeAttachmentInput[];
-}
-
 export interface ContactSuggestion {
   email: string;
   name?: string;
@@ -74,11 +56,6 @@ function asObject(value: unknown): Json {
 
 function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
-}
-
-function strList(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
 }
 
 function listFrom(res: unknown, key: string): unknown[] {
@@ -257,52 +234,28 @@ export async function fetchFreeSlots(
 
 // ---------------------------------------------------------------- drafts
 
-export function normalizeDraft(res: unknown): Draft | null {
-  const outer = asObject(res);
-  const obj = outer.draft && typeof outer.draft === 'object' ? asObject(outer.draft) : outer;
-  const draftId = str(obj.draftId) ?? str(obj.id);
-  if (!draftId) return null;
-  const now = new Date().toISOString();
-  return {
-    draftId,
-    ownerId: str(obj.ownerId) ?? '',
-    accountId: str(obj.accountId) ?? '',
-    from: str(obj.from) ?? '',
-    to: strList(obj.to),
-    cc: strList(obj.cc),
-    bcc: strList(obj.bcc),
-    subject: typeof obj.subject === 'string' ? obj.subject : '',
-    body: typeof obj.body === 'string' ? obj.body : '',
-    htmlBody: str(obj.htmlBody),
-    inReplyTo: str(obj.inReplyTo),
-    references: strList(obj.references),
-    threadId: str(obj.threadId),
-    createdAt: str(obj.createdAt) ?? now,
-    updatedAt: str(obj.updatedAt) ?? now,
-  } as Draft;
-}
-
-function requireDraft(res: unknown): Draft {
+function requireDraft(res: unknown, expectedId?: string): ComposeDraft {
   const draft = normalizeDraft(res);
-  if (!draft) throw new Error('The server returned an invalid draft.');
+  if (!draft || (expectedId && draft.draftId !== expectedId)) throw new Error('The server returned an invalid draft.');
   return draft;
 }
 
-export async function createDraft(input: DraftInput): Promise<Draft> {
+export async function createDraft(input: DraftInput): Promise<ComposeDraft> {
   return requireDraft(await apiClient.call<unknown>('/v1/mail/drafts', { method: 'POST', body: input }));
 }
 
-export async function updateDraft(draftId: string, input: DraftInput): Promise<Draft> {
+export async function updateDraft(draftId: string, input: DraftInput): Promise<ComposeDraft> {
   const res = await apiClient.call<unknown>(`/v1/mail/drafts/${encodeURIComponent(draftId)}`, {
     method: 'PATCH',
     body: input,
   });
-  return normalizeDraft(res) ?? requireDraft({ ...input, draftId });
+  return requireDraft(res, draftId);
 }
 
-export async function getDraft(draftId: string): Promise<Draft> {
+export async function getDraft(draftId: string): Promise<ComposeDraft> {
   return requireDraft(
     await apiClient.call<unknown>(`/v1/mail/drafts/${encodeURIComponent(draftId)}`, { method: 'GET' }),
+    draftId,
   );
 }
 

@@ -102,6 +102,15 @@ export async function listFiles(params: ListFilesParams = {}): Promise<FilesPage
   return { files, total: data?.total ?? files.length };
 }
 
+/** Resolve an exact file citation, including files outside the current search page. */
+export async function getFile(id: string): Promise<FileItem> {
+  const data = await request<{ file: FileItem }>(`/v1/files/${encodeURIComponent(id)}`);
+  if (!id.trim() || data?.file?.id !== id) {
+    throw new ApiError('File not available.', 404, 'FILE_NOT_FOUND');
+  }
+  return data.file;
+}
+
 /**
  * Fetches file bytes with auth. The blob type is forced to a known-safe preview type
  * or application/octet-stream, so a hostile content type can never render as HTML.

@@ -5,7 +5,6 @@ import {
   ArrowUp,
   Calendar,
   CalendarDays,
-  CalendarPlus,
   Check,
   ChevronDown,
   Copy,
@@ -16,7 +15,6 @@ import {
   Mail,
   RotateCcw,
   Search,
-  Send,
   SlidersHorizontal,
   Users,
   X,
@@ -24,27 +22,26 @@ import {
 import {
   chatWithQuanty,
   type QuantyChatDraft,
-  type QuantyChatMessage,
-  type QuantyChatSource,
-  type QuantyDetectedEvent,
+  type QuantyChatSuccess,
+  type QuantyIntent,
 } from '@/lib/api-ai';
 import { callMcpTool } from '@/lib/api-mcp';
 import type { SuiteModule, SuiteTarget } from '@/lib/app-shell';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 import type { ComposePrefill } from './ComposeModal';
+import { CleanupCard } from './quanty/CleanupCard';
+import { MeetingCard } from './quanty/MeetingCard';
+import { ReplyFileCard } from './quanty/ReplyFileCard';
+import { useQuantyActions } from './quanty/useQuantyActions';
+import { draftIdOf, SETTINGS, SHORTCUTS, sourceDestination } from './quanty/workspace';
 import { QuantyMark } from './shell/icons';
 import type { NotifyKind } from './ThreadView';
 
-interface ChatTurn {
+interface ChatTurn extends Partial<Omit<QuantyChatSuccess, 'ok' | 'reply'>> {
   id: string;
   role: 'user' | 'assistant';
   content: string;
-  sources?: QuantyChatSource[];
-  draft?: QuantyChatDraft;
-  detectedEvents?: QuantyDetectedEvent[];
-  detectedOtp?: string | null;
-  searchQuery?: string;
-  followUps?: string[];
+  thread?: QuantyDrawerProps['activeThread'];
   error?: boolean;
 }
 
@@ -53,24 +50,18 @@ export interface QuantyDrawerProps {
   onClose: () => void;
   module?: SuiteModule;
   activeThread?: { threadId: string; subject: string } | null;
+  accountId?: string;
+  onOpenReply: (threadId: string, body: string, attachments: NonNullable<ComposePrefill['attachments']>) => void;
+  onOpenSettings: (page: (typeof SETTINGS)[number][0]) => void;
   onApplySearch: (query: string) => void;
   onOpenCompose: (prefill: ComposePrefill) => void;
   onNavigateModule: (module: SuiteModule, target?: SuiteTarget) => void;
   /** Jump to a specific mail folder (e.g. DRAFTS) after a Quanty MCP write. */
   onOpenFolder?: (folder: string) => void;
-  /** Fired after a Quanty MCP write so the suite refreshes counts and module data. */
+  /** Fired after a confirmed write so the suite refreshes counts and module data. */
   onWorkspaceChanged?: (scope: 'mail' | 'calendar' | 'people' | 'files') => void;
   onOpenMcpSettings: () => void;
   notify: (message: string, kind?: NotifyKind) => void;
-}
-
-function eventWindow(ev: QuantyDetectedEvent): { start: string; end: string } {
-  const parsed = ev.startDate ? Date.parse(ev.startDate) : NaN;
-  const startMs = Number.isFinite(parsed) ? parsed : Date.now() + 86_400_000;
-  return {
-    start: new Date(startMs).toISOString(),
-    end: new Date(startMs + 3_600_000).toISOString(),
-  };
 }
 
 /** Renders plain text reply safely into paragraphs and bullet lists (no dangerouslySetInnerHTML). */
@@ -129,11 +120,20 @@ function ReplyBody({ text }: { text: string }) {
   );
 }
 
-export default function QuantyDrawer({
-  isOpen,
-  onClose,
+export default function QuantyDrawer(props: QuantyDrawerProps) {
+  if (!props.isOpen) return null;
+  // Remount before displaying another scope: previous turns, picks and approvals stay private.
+  const scope = JSON.stringify([props.accountId, props.module, props.activeThread?.threadId]);
+  return <QuantyConversation key={scope} {...props} />;
+}
+
+function QuantyConversation({
+  onClose: closeDrawer,
   module,
   activeThread,
+  accountId,
+  onOpenReply,
+  onOpenSettings,
   onApplySearch,
   onOpenCompose,
   onNavigateModule,
@@ -149,24 +149,24 @@ export default function QuantyDrawer({
 
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [input, setInput] = useState('');
-  const [sending, setSending] = useState(false);
-  const [lastPrompt, setLastPrompt] = useState<string | null>(null);
+  const actions = useQuantyActions();
+  const { pending, cancel, run } = actions;
+  const sending = pending === 'chat';
+  const busy = pending !== null;
   const [expandedSources, setExpandedSources] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [savingDraftId, setSavingDraftId] = useState<string | null>(null);
-  const [savingEventKey, setSavingEventKey] = useState<string | null>(null);
-  const [savedDrafts, setSavedDrafts] = useState<Record<string, { draftId?: string }>>({});
-  const [savedEvents, setSavedEvents] = useState<Record<string, SuiteTarget>>({});
+  const [savedDrafts, setSavedDrafts] = useState<Record<string, string>>({});
+  const [draftErrors, setDraftErrors] = useState<Record<string, string>>({});
+  const onClose = useCallback(() => {
+    cancel();
+    closeDrawer();
+  }, [cancel, closeDrawer]);
 
-  useDialogFocus(panelRef, onClose, 'button[aria-label="Close Quanty"]', isOpen);
+  useDialogFocus(panelRef, onClose, 'button[aria-label="Close Quanty"]');
 
   useEffect(() => {
-    if (!isOpen) return;
-    const timer = window.setTimeout(() => {
-      endRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, [isOpen, turns.length, sending]);
+    endRef.current?.previousElementSibling?.scrollIntoView({ block: 'start' });
+  }, [turns.length, sending]);
 
   const prompts = useMemo(() => {
     if (activeThread) {
@@ -180,7 +180,7 @@ export default function QuantyDrawer({
     if (module === 'calendar') {
       return [
         "What's on my calendar this week?",
-        'Schedule a meeting tomorrow at 3pm',
+        'Schedule a meeting',
         'Find my next upcoming event',
         'Any conflicts in my schedule?',
       ];
@@ -214,70 +214,41 @@ export default function QuantyDrawer({
     return `turn-${turnSeqRef.current}`;
   };
 
-  const sendMessage = useCallback(
-    async (rawText: string, replaceTrailingError = false) => {
-      const prompt = rawText.trim();
-      if (!prompt || sending) return;
-      setInput('');
-      setLastPrompt(prompt);
-
-      const baseTurns = replaceTrailingError
-        ? turns.filter((t, i) => !(i === turns.length - 1 && t.error))
-        : turns;
-
-      const userTurn: ChatTurn = { id: nextId(), role: 'user', content: prompt };
-      const historyForApi: QuantyChatMessage[] = [
-        ...baseTurns.filter((t) => !t.error).map((t) => ({ role: t.role, content: t.content })),
-        ...(replaceTrailingError && baseTurns[baseTurns.length - 1]?.role === 'user'
-          ? []
-          : [{ role: 'user' as const, content: prompt }]),
-      ];
-
-      setTurns(replaceTrailingError && baseTurns[baseTurns.length - 1]?.role === 'user' ? baseTurns : [...baseTurns, userTurn]);
-      setSending(true);
-      try {
-        const res = await chatWithQuanty({
-          messages: historyForApi,
-          ...(activeThread?.threadId ? { activeThreadId: activeThread.threadId } : {}),
-          ...(module ? { module } : {}),
-        });
-        if (res.ok) {
-          setTurns((cur) => [
-            ...cur,
-            {
-              id: nextId(),
-              role: 'assistant',
-              content: res.reply,
-              sources: res.sources,
-              draft: res.draft,
-              detectedEvents: res.detectedEvents,
-              detectedOtp: res.detectedOtp,
-              searchQuery: res.searchQuery,
-              followUps: res.followUps,
-            },
-          ]);
-        } else {
-          setTurns((cur) => [
-            ...cur,
-            { id: nextId(), role: 'assistant', content: res.message, error: true },
-          ]);
-        }
-      } finally {
-        setSending(false);
+  function sendMessage(rawText: string, intent?: QuantyIntent, retry = false) {
+    const prompt = rawText.trim();
+    if (!prompt || busy) return;
+    const user: ChatTurn = { id: nextId(), role: 'user', content: prompt, intent };
+    const next = [...(retry ? turns.slice(0, -2) : turns), user];
+    const thread = activeThread ? { threadId: activeThread.threadId, subject: activeThread.subject } : null;
+    const id = nextId();
+    const fail = (message: string) => setTurns([...next, { id, role: 'assistant', content: message, error: true }]);
+    void run('chat', async (signal) => {
+      if (input.trim() === prompt && !retry) setInput('');
+      setTurns(next);
+      const res = await chatWithQuanty({
+        messages: next.filter((t) => !t.error).map(({ role, content }) => ({ role, content })),
+        activeThreadId: thread?.threadId, module, accountId, intent,
+      }, signal);
+      signal.throwIfAborted();
+      if (!res.ok) {
+        fail(res.message);
+        return;
       }
-    },
-    [activeThread?.threadId, module, sending, turns],
-  );
+      const { reply, ...data } = res;
+      setTurns([...next, { ...data, id, role: 'assistant', content: reply, thread }]);
+    }, () => fail('Could not reach Quanty. Check your connection and retry.'));
+  }
 
   const resetChat = useCallback(() => {
+    cancel();
     setTurns([]);
     setInput('');
-    setLastPrompt(null);
     setExpandedSources({});
     setSavedDrafts({});
-    setSavedEvents({});
+    setDraftErrors({});
+    setCopiedKey(null);
     inputRef.current?.focus();
-  }, []);
+  }, [cancel]);
 
   const copyText = useCallback(
     async (key: string, text: string) => {
@@ -292,86 +263,32 @@ export default function QuantyDrawer({
     [notify],
   );
 
-  const saveDraftMcp = useCallback(
-    async (turnId: string, draft: QuantyChatDraft) => {
-      setSavingDraftId(turnId);
-      try {
-        const outcome = await callMcpTool<{ result?: { draft?: { id?: string; draftId?: string } } }>('mail_create_draft', {
-          ...(draft.to ? { to: [draft.to] } : {}),
-          subject: draft.subject,
-          body: draft.body,
-        });
-        if (outcome.ok) {
-          const saved = outcome.data?.result?.draft;
-          setSavedDrafts((cur) => ({ ...cur, [turnId]: { draftId: saved?.draftId ?? saved?.id } }));
-          onWorkspaceChanged?.('mail');
-          notify('Saved draft via QuantMail MCP', 'ok');
-        } else {
-          notify(outcome.message, 'error');
-        }
-      } finally {
-        setSavingDraftId(null);
-      }
-    },
-    [notify, onWorkspaceChanged],
-  );
+  function saveDraftMcp(turnId: string, draft: QuantyChatDraft) {
+    if (savedDrafts[turnId]) return;
+    void run(turnId, async (signal) => {
+      setDraftErrors((cur) => ({ ...cur, [turnId]: '' }));
+      const outcome = await callMcpTool<{ draft?: unknown }>('mail_create_draft', {
+        ...(accountId ? { accountId } : {}),
+        ...(draft.to ? { to: [draft.to] } : {}),
+        subject: draft.subject, body: draft.body,
+      });
+      signal.throwIfAborted();
+      const id = outcome.ok ? draftIdOf(outcome.data?.draft) : undefined;
+      if (!id) throw new Error('Unconfirmed draft');
+      setSavedDrafts((cur) => ({ ...cur, [turnId]: id }));
+      onWorkspaceChanged?.('mail');
+      notify('Saved draft via QuantMail MCP', 'ok');
+    }, () => setDraftErrors((cur) => ({ ...cur, [turnId]: 'Could not confirm the save. Check Drafts before retrying.' })));
+  }
 
-  const saveDetectedEvent = useCallback(
-    async (key: string, ev: QuantyDetectedEvent) => {
-      setSavingEventKey(key);
-      try {
-        const win = eventWindow(ev);
-        const outcome = await callMcpTool<{
-          result?: { event?: { id?: string; calendarId?: string; start?: string; occurrenceStart?: string; title?: string } };
-        }>('calendar_create_event', {
-          title: ev.title,
-          start: win.start,
-          end: win.end,
-          description: ev.dateHint ? `Suggested by Quanty: ${ev.dateHint}` : 'Added from Quanty chat',
-        });
-        if (outcome.ok) {
-          const raw = outcome.data?.result?.event;
-          const savedEvent: SuiteTarget = {
-            kind: 'event',
-            id: raw?.id || key,
-            calendarId: raw?.calendarId || '',
-            start: raw?.occurrenceStart || raw?.start || win.start,
-            title: raw?.title || ev.title,
-          };
-          setSavedEvents((cur) => ({ ...cur, [key]: savedEvent }));
-          onWorkspaceChanged?.('calendar');
-          notify(`Saved "${ev.title}" to Calendar`, 'ok');
-        } else {
-          notify(outcome.message, 'error');
-        }
-      } finally {
-        setSavingEventKey(null);
-      }
-    },
-    [notify, onWorkspaceChanged],
+  const settingsLinks = typeof onOpenSettings === 'function' && (
+    <nav className="qm-review-settings" aria-label="Settings shortcuts">
+      {SETTINGS.map(([page, label]) => (
+        <button key={page} type="button" onClick={() => { onClose(); onOpenSettings(page); }}>{label}</button>
+      ))}
+    </nav>
   );
-
-  const openSource = useCallback(
-    (src: QuantyChatSource) => {
-      if (src.kind === 'thread') {
-        onNavigateModule('mail', { kind: 'mail', threadId: src.id });
-      } else if (src.kind === 'event') {
-        onNavigateModule('calendar', {
-          kind: 'event',
-          id: src.id,
-          calendarId: src.calendarId ?? '',
-          start: src.start ?? new Date().toISOString(),
-          title: src.title,
-        });
-      } else {
-        onNavigateModule('files', { kind: 'file', id: src.id, name: src.title });
-      }
-      onClose();
-    },
-    [onClose, onNavigateModule],
-  );
-
-  if (!isOpen) return null;
+  const cardProps = { actions, accountId, onWorkspaceChanged, onClose, onOpenFolder };
 
   return (
     <div
@@ -435,7 +352,13 @@ export default function QuantyDrawer({
           </div>
         </header>
 
-        <div className="qm-quanty-body qm-quanty-chat" aria-live="polite">
+        <div className="qm-quanty-shortcuts" role="group" aria-label="Quanty shortcuts">
+          {SHORTCUTS.map(({ label, intent, prompt }) => (
+            <button key={intent} type="button" className="qm-chat-followup-chip" disabled={busy}
+              onClick={() => sendMessage(prompt, intent)}>{label}</button>
+          ))}
+        </div>
+        <div className="qm-quanty-body qm-quanty-chat">
           {turns.length === 0 ? (
             <div className="qm-quanty-welcome">
               <div className="qm-quanty-welcome-mark">
@@ -487,6 +410,7 @@ export default function QuantyDrawer({
                   </button>
                 ))}
               </div>
+              {settingsLinks}
             </div>
           ) : (
             <div className="qm-chat-list">
@@ -496,6 +420,7 @@ export default function QuantyDrawer({
                   return (
                     <div key={turn.id} className="qm-chat-row user">
                       <div className="qm-chat-bubble user">{turn.content}</div>
+                      {/\b(settings?|preferences?|swipes?|appearance|themes?|dark mode|accounts?|mcp)\b/i.test(turn.content) && settingsLinks}
                     </div>
                   );
                 }
@@ -508,11 +433,11 @@ export default function QuantyDrawer({
                       </div>
                       <div className="qm-quanty-error" role="alert">
                         <span>{turn.content}</span>
-                        {lastPrompt ? (
+                        {isLast && !busy && turns[idx - 1]?.role === 'user' ? (
                           <button
                             type="button"
                             className="btn sm"
-                            onClick={() => void sendMessage(lastPrompt, true)}
+                            onClick={() => sendMessage(turns[idx - 1].content, turns[idx - 1].intent, true)}
                           >
                             Retry
                           </button>
@@ -531,7 +456,29 @@ export default function QuantyDrawer({
                       <QuantyMark size={20} animated={false} />
                     </div>
                     <div className="qm-chat-assistant-col">
-                      <ReplyBody text={turn.content} />
+                      <div aria-live="polite"><ReplyBody text={turn.content} /></div>
+                      {turn.brief && (
+                        <section className="qm-chat-card qm-review" aria-label="Today">
+                          <div className="qm-chat-card-label">Today · {turn.brief.timeZone}</div>
+                          <dl className="qm-brief-counts">
+                            {(['unread', 'flagged', 'meetings'] as const).map((key) => (
+                              <div key={key}><dt>{key}</dt><dd>{turn.brief![key] ?? <small>Unavailable</small>}</dd></div>
+                            ))}
+                          </dl>
+                        </section>
+                      )}
+                      {turn.intent === 'cleanup' && !!turn.candidates?.length && (
+                        <CleanupCard actions={actions} turnId={turn.id} candidates={turn.candidates}
+                          approvalId={turn.approvalId} onWorkspaceChanged={onWorkspaceChanged} />
+                      )}
+                      {turn.intent === 'reply-file' && (
+                        <ReplyFileCard {...cardProps} turnId={turn.id} thread={turn.thread} initialBody={turn.draft?.body}
+                          sources={turn.sources ?? []} onOpenReply={onOpenReply} />
+                      )}
+                      {turn.intent === 'meeting' && (
+                        <MeetingCard {...cardProps} turnId={turn.id} onNavigateModule={onNavigateModule}
+                          suggestion={turn.detectedEvents?.[0]} people={turn.sources?.filter((s) => s.kind === 'person') ?? []} />
+                      )}
 
                       {turn.detectedOtp ? (
                         <div className="qm-chat-card qm-chat-otp">
@@ -550,7 +497,7 @@ export default function QuantyDrawer({
                         </div>
                       ) : null}
 
-                      {turn.draft ? (
+                      {turn.draft && !turn.intent ? (
                         <div className="qm-chat-card">
                           <div className="qm-chat-card-label">Suggested draft</div>
                           {turn.draft.subject ? (
@@ -569,6 +516,7 @@ export default function QuantyDrawer({
                             <button
                               type="button"
                               className="qm-chat-pill-btn primary"
+                              disabled={busy}
                               onClick={() => {
                                 onOpenCompose({
                                   ...(turn.draft!.to ? { to: [turn.draft!.to] } : {}),
@@ -578,24 +526,25 @@ export default function QuantyDrawer({
                                 onClose();
                               }}
                             >
-                              <Send size={13} aria-hidden />
-                              Insert
+                              <Mail size={13} aria-hidden />
+                              Open composer
                             </button>
                             {savedDrafts[turn.id] ? null : (
                               <button
                                 type="button"
                                 className="qm-chat-pill-btn"
-                                disabled={savingDraftId === turn.id}
+                                disabled={busy}
                                 onClick={() => void saveDraftMcp(turn.id, turn.draft!)}
                               >
-                                {savingDraftId === turn.id ? <Loader2 size={13} className="qs-spin" aria-hidden /> : <Mail size={13} aria-hidden />}
+                                {pending === turn.id ? <Loader2 size={13} className="qs-spin" aria-hidden /> : <Mail size={13} aria-hidden />}
                                 Save Draft
                               </button>
                             )}
                           </div>
+                          {draftErrors[turn.id] && <div className="qm-quanty-error" role="alert">{draftErrors[turn.id]}</div>}
                           {savedDrafts[turn.id] ? (
                             <div className="qm-chat-saved-row">
-                              <span className="qm-chat-saved-note">
+                              <span className="qm-chat-saved-note" role="status">
                                 <Check size={13} aria-hidden />
                                 Saved to Drafts
                               </span>
@@ -603,7 +552,6 @@ export default function QuantyDrawer({
                                 type="button"
                                 className="qm-chat-pill-btn"
                                 onClick={() => {
-                                  onWorkspaceChanged?.('mail');
                                   onClose();
                                   onOpenFolder?.('DRAFTS');
                                 }}
@@ -616,60 +564,10 @@ export default function QuantyDrawer({
                         </div>
                       ) : null}
 
-                      {turn.detectedEvents && turn.detectedEvents.length > 0 ? (
-                        <div className="qm-chat-card">
-                          <div className="qm-chat-card-label">Calendar suggestion</div>
-                          {turn.detectedEvents.map((ev, eIdx) => {
-                            const evKey = `${turn.id}-ev-${eIdx}`;
-                            return (
-                              <div key={evKey} className="qm-quanty-event-block">
-                                <div className="qm-quanty-event">
-                                  <div>
-                                    <div className="qm-chat-card-title">{ev.title}</div>
-                                    <div className="qm-quanty-row-meta">{ev.dateHint || ev.startDate || 'Suggested time'}</div>
-                                  </div>
-                                  {savedEvents[evKey] ? null : (
-                                    <button
-                                      type="button"
-                                      className="qm-chat-pill-btn primary"
-                                      disabled={savingEventKey === evKey}
-                                      onClick={() => void saveDetectedEvent(evKey, ev)}
-                                    >
-                                      {savingEventKey === evKey ? (
-                                        <Loader2 size={13} className="qs-spin" aria-hidden />
-                                      ) : (
-                                        <CalendarPlus size={13} aria-hidden />
-                                      )}
-                                      Save to Calendar
-                                    </button>
-                                  )}
-                                </div>
-                                {savedEvents[evKey] ? (
-                                  <div className="qm-chat-saved-row">
-                                    <span className="qm-chat-saved-note">
-                                      <Check size={13} aria-hidden />
-                                      Saved to Calendar
-                                    </span>
-                                    <button
-                                      type="button"
-                                      className="qm-chat-pill-btn primary"
-                                      onClick={() => {
-                                        const target = savedEvents[evKey];
-                                        onClose();
-                                        if (target) onNavigateModule('calendar', target);
-                                        else onNavigateModule('calendar');
-                                      }}
-                                    >
-                                      <CalendarDays size={13} aria-hidden />
-                                      View in Calendar
-                                    </button>
-                                  </div>
-                                ) : null}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ) : null}
+                      {!turn.intent && turn.detectedEvents?.map((suggestion, index) => (
+                        <MeetingCard {...cardProps} key={index} turnId={`${turn.id}-ev-${index}`}
+                          suggestion={suggestion} onNavigateModule={onNavigateModule} />
+                      ))}
 
                       {turn.searchQuery ? (
                         <div className="qm-chat-actions">
@@ -703,29 +601,33 @@ export default function QuantyDrawer({
                           </button>
                           {srcOpen ? (
                             <div className="qm-chat-sources-list">
-                              {turn.sources!.map((src) => (
-                                <button
-                                  key={`${src.kind}:${src.id}`}
-                                  type="button"
-                                  className="qm-chat-source-pill"
-                                  onClick={() => openSource(src)}
-                                >
-                                  {src.kind === 'thread' ? (
-                                    <Mail size={13} aria-hidden />
-                                  ) : src.kind === 'event' ? (
-                                    <Calendar size={13} aria-hidden />
-                                  ) : (
-                                    <FileText size={13} aria-hidden />
-                                  )}
-                                  <span>{src.title}</span>
-                                </button>
-                              ))}
+                              {turn.sources!.map((src) => {
+                                const destination = sourceDestination(src);
+                                const Icon = src.kind === 'thread' ? Mail : src.kind === 'event' ? Calendar : src.kind === 'person' ? Users : FileText;
+                                return (
+                                  <button
+                                    key={`${src.kind}:${src.id}`}
+                                    type="button"
+                                    className="qm-chat-source-pill"
+                                    disabled={!destination}
+                                    title={destination ? src.title : 'Calendar or start time unavailable'}
+                                    onClick={() => {
+                                      if (!destination) return;
+                                      onNavigateModule(destination.module, destination.target);
+                                      onClose();
+                                    }}
+                                  >
+                                    <Icon size={13} aria-hidden />
+                                    <span>{src.title}</span>
+                                  </button>
+                                );
+                              })}
                             </div>
                           ) : null}
                         </div>
                       ) : null}
 
-                      {isLast && !sending && turn.followUps && turn.followUps.length > 0 ? (
+                      {isLast && !busy && turn.followUps && turn.followUps.length > 0 ? (
                         <div className="qm-chat-followups">
                           {turn.followUps.map((f) => (
                             <button
@@ -777,9 +679,10 @@ export default function QuantyDrawer({
               onChange={(event) => setInput(event.target.value)}
               placeholder="Ask Quanty…"
               aria-label="Message Quanty"
-              disabled={sending}
+              maxLength={4000}
+              readOnly={sending}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   void sendMessage(input);
                 }
@@ -788,7 +691,7 @@ export default function QuantyDrawer({
             <button
               type="submit"
               className={`qm-quanty-send${input.trim() ? ' ready' : ''}`}
-              disabled={sending || !input.trim()}
+              disabled={busy || !input.trim()}
               aria-label="Send message"
             >
               {sending ? <Loader2 size={17} className="qs-spin" aria-hidden /> : <ArrowUp size={18} aria-hidden />}

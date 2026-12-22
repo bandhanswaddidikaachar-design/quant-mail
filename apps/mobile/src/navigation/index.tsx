@@ -20,6 +20,7 @@ import {
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { BottomTabBar, createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { useNavigation, useRoute } from '@react-navigation/native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import {
   Mail as MailIcon,
@@ -58,6 +59,7 @@ import { storage } from '../lib/storage';
 import { registerPushNotifications } from '../lib/push';
 import { ScrollChromeProvider, useScrollChrome } from '../lib/scroll-chrome';
 import { rn } from '../lib/mail-utils';
+import { AddAccountModal } from '../components/settings/AddAccountModal';
 import { OnboardingScreen } from '../screens/OnboardingScreen';
 import { InboxScreen } from '../screens/InboxScreen';
 import { ThreadScreen } from '../screens/ThreadScreen';
@@ -831,143 +833,9 @@ export function ComposeScreen() {
 // ============================================================================
 
 export function AccountConnectScreen() {
-  const { colors } = useTheme();
-  const styles = useStyles();
   const navigation = useNavigation<any>();
-  const [email, setEmail] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [provider, setProvider] = useState<'QUANT_MOX' | 'GMAIL' | 'OUTLOOK' | 'IMAP'>('QUANT_MOX');
-  const [password, setPassword] = useState('');
-  const [host, setHost] = useState('');
-  const [port, setPort] = useState('993');
-  const [connecting, setConnecting] = useState(false);
-
-  const handleConnect = async () => {
-    if (!email.trim() || !displayName.trim()) {
-      Alert.alert('Validation', 'Provide both email address and display name.');
-      return;
-    }
-
-    setConnecting(true);
-    try {
-      const created = await apiClient.createAccount({
-        email: email.trim(),
-        displayName: displayName.trim(),
-        provider,
-        password: password || undefined,
-        host: host || undefined,
-        port: port ? parseInt(port, 10) : undefined,
-      });
-
-      const existing = await storage.getAccounts();
-      const updated = [...existing, created];
-      await storage.saveAccounts(updated);
-      await storage.setActiveAccountId(created.accountId);
-
-      Alert.alert('Connected', `Account ${created.email} configured successfully.`);
-      navigation.goBack();
-    } catch (err: any) {
-      Alert.alert('Connection Failed', err.message || 'Could not verify account credentials');
-    } finally {
-      setConnecting(false);
-    }
-  };
-
-  return (
-    <ScrollView style={styles.screenContainer} contentContainerStyle={styles.connectContent}>
-      <View style={styles.composeHeader}>
-        <TouchableOpacity onPress={() => navigation.goBack()} style={styles.backButton}>
-          <ArrowLeft size={20} color={colors.text} />
-        </TouchableOpacity>
-        <Text style={styles.composeTitle}>Connect Account</Text>
-      </View>
-
-      <Text style={styles.sectionHeader}>Choose Provider</Text>
-      <View style={styles.providerSelectRow}>
-        {(['QUANT_MOX', 'IMAP', 'GMAIL', 'OUTLOOK'] as const).map((p) => (
-          <TouchableOpacity
-            key={p}
-            style={[styles.providerOption, provider === p && styles.providerOptionActive]}
-            onPress={() => setProvider(p)}
-          >
-            <Text
-              style={[
-                styles.providerOptionText,
-                provider === p && styles.providerOptionTextActive,
-              ]}
-            >
-              {p.replace('_', ' ')}
-            </Text>
-          </TouchableOpacity>
-        ))}
-      </View>
-
-      <Text style={styles.inputLabel}>Display Name</Text>
-      <TextInput
-        style={styles.formInput}
-        placeholder="Ada Lovelace"
-        placeholderTextColor={colors.muted}
-        value={displayName}
-        onChangeText={setDisplayName}
-      />
-
-      <Text style={styles.inputLabel}>Email Address</Text>
-      <TextInput
-        style={styles.formInput}
-        placeholder="ada@quantmail.in"
-        placeholderTextColor={colors.muted}
-        value={email}
-        onChangeText={setEmail}
-        autoCapitalize="none"
-        keyboardType="email-address"
-      />
-
-      <Text style={styles.inputLabel}>Password / App Token</Text>
-      <TextInput
-        style={styles.formInput}
-        placeholder="Credentials (encrypted with AES-256-GCM)"
-        placeholderTextColor={colors.muted}
-        value={password}
-        onChangeText={setPassword}
-        secureTextEntry
-      />
-
-      {provider === 'IMAP' && (
-        <View>
-          <Text style={styles.inputLabel}>IMAP Host</Text>
-          <TextInput
-            style={styles.formInput}
-            placeholder="imap.mailserver.com"
-            placeholderTextColor={colors.muted}
-            value={host}
-            onChangeText={setHost}
-            autoCapitalize="none"
-          />
-          <Text style={styles.inputLabel}>Port</Text>
-          <TextInput
-            style={styles.formInput}
-            placeholder="993"
-            placeholderTextColor={colors.muted}
-            value={port}
-            onChangeText={setPort}
-            keyboardType="numeric"
-          />
-        </View>
-      )}
-
-      <TouchableOpacity
-        style={[buttonStyles.primary, { marginTop: spacing.xl }]}
-        onPress={handleConnect}
-        disabled={connecting}
-      >
-        {connecting ? (
-          <ActivityIndicator size="small" color={colors.text} />
-        ) : (
-          <Text style={styles.buttonText}>Authenticate & Sync</Text>
-        )}
-      </TouchableOpacity>
-    </ScrollView>
-  );
+  const close = () => navigation.goBack();
+  return <AddAccountModal visible onClose={close} onConnected={close} />;
 }
 
 // ============================================================================
@@ -976,19 +844,35 @@ export function AccountConnectScreen() {
 
 function InboxRoute() {
   const navigation = useNavigation<any>();
-  return <InboxScreen navigation={navigation} />;
+  const route = useRoute<{ params?: RootTabParamList['Mail'] }>();
+  return <InboxScreen navigation={navigation} route={route} />;
 }
 
 function ThreadRoute() {
   const navigation = useNavigation<any>();
   const route = useRoute<any>();
-  return <ThreadScreen navigation={navigation} route={route} />;
+  return <ThreadScreen key={route.params.threadId} navigation={navigation} route={route} />;
 }
+
+export type ComposeParams = NonNullable<RootStackParamList['Compose']>;
 
 function ComposeRoute() {
   const navigation = useNavigation<any>();
-  const route = useRoute<any>();
-  return <NotionComposeScreen navigation={navigation} route={route} />;
+  const route = useRoute<{ params?: ComposeParams }>();
+  const insets = useSafeAreaInsets();
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  useEffect(() => {
+    const show = rn.Keyboard.addListener('keyboardDidShow', (event: any) => setKeyboardHeight(event.endCoordinates.height));
+    const hide = rn.Keyboard.addListener('keyboardDidHide', () => setKeyboardHeight(0));
+    return () => { show.remove(); hide.remove(); };
+  }, []);
+  // The child owns iOS keyboard avoidance; Android resizes the window. Reserve
+  // only the part of the gesture inset not already covered by the keyboard.
+  return (
+    <View style={{ flex: 1, paddingBottom: Math.max(0, insets.bottom - keyboardHeight) }}>
+      <NotionComposeScreen navigation={navigation} route={route} />
+    </View>
+  );
 }
 
 // ============================================================================
@@ -996,26 +880,25 @@ function ComposeRoute() {
 // ============================================================================
 
 function AnimatedTabBar(props: any) {
-  const { chromeAnim, chromeHidden, setChromeHidden } = useScrollChrome();
+  const { chromeAnim, chromeHidden, setChromeHidden, tabBarHeight, setTabBarHeight } = useScrollChrome();
   const { colors } = useTheme();
   const translateY = chromeAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [0, 96],
-  });
-  const opacity = chromeAnim.interpolate({
-    inputRange: [0, 0.85, 1],
-    outputRange: [1, 0.35, 0],
+    outputRange: [0, tabBarHeight],
   });
   return (
     <rn.Animated.View
       pointerEvents={chromeHidden ? 'none' : 'auto'}
+      onLayout={({ nativeEvent }: any) => {
+        const height = Math.ceil(nativeEvent.layout.height);
+        if (height > 0) setTabBarHeight(height);
+      }}
       style={{
         position: 'absolute',
         left: 0,
         right: 0,
         bottom: 0,
         transform: [{ translateY }],
-        opacity,
         backgroundColor: colors.tabBarBackground,
         borderTopColor: colors.border,
         borderTopWidth: 0.5,
@@ -1034,6 +917,7 @@ function MainTabNavigatorInner() {
     <Tab.Navigator
       tabBar={(props: any) => <AnimatedTabBar {...props} />}
       screenListeners={{
+        focus: () => setChromeHidden(false),
         tabPress: () => setChromeHidden(false),
       }}
       screenOptions={{

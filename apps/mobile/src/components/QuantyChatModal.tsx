@@ -20,17 +20,21 @@ import {
   FileText,
   Search,
   Send,
+  Settings,
   Sparkles,
   SquarePen,
   X,
 } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
-import { errorMessage } from '../lib/mail-utils';
+import { rn } from '../lib/mail-utils';
+import { apiClient, isApiError } from '../lib/api-client';
+import { replyHeaders, type ReplyHeaders } from '../lib/quanty-actions';
+import { CleanupReview, FileReplyReview, MeetingReview } from './compose/QuantyReview';
 import {
   chatWithQuanty,
-  type AiDetectedEvent,
-  type QuantyChatDraft,
+  type QuantyChatSuccess,
+  type QuantyIntent,
   type QuantyChatMessage,
   type QuantyChatSource,
 } from '../lib/api-ai';
@@ -43,16 +47,33 @@ export interface QuantyChatModalProps {
   onOpenThread?: (threadId: string) => void;
   onOpenCompose?: (params?: ComposeParams) => void;
   onApplySearch?: (query: string) => void;
+  accountId?: string;
+  onOpenEvent?: (eventId: string, occurrenceStart?: string) => void;
+  onOpenFile?: (fileId: string) => void;
+  onOpenPerson?: (contactId: string) => void;
+  onOpenSettings?: () => void;
+  onOpenSearch?: (query: string) => void;
 }
 
-interface ChatTurn extends QuantyChatMessage {
+interface ChatTurn extends QuantyChatMessage, Partial<Omit<QuantyChatSuccess, 'ok' | 'reply'>> {
   id: string;
-  sources?: QuantyChatSource[];
-  draft?: QuantyChatDraft;
-  detectedEvents?: AiDetectedEvent[];
-  detectedOtp?: string | null;
-  searchQuery?: string;
-  followUps?: string[];
+  headers?: ReplyHeaders | null;
+}
+
+const SHORTCUTS: { intent: QuantyIntent; label: string }[] = [
+  { intent: 'today', label: 'Today' },
+  { intent: 'cleanup', label: 'Clean up inbox' },
+  { intent: 'meeting', label: 'Meeting' },
+  { intent: 'reply-file', label: 'Reply with file' },
+];
+
+async function loadReplyHeaders(target: { threadId: string; accountId?: string }): Promise<ReplyHeaders | null> {
+  try {
+    const [result, accounts] = await Promise.all([apiClient.getThread(target.threadId), apiClient.getAccounts()]);
+    return replyHeaders(target, result, accounts);
+  } catch {
+    return null;
+  }
 }
 
 const STARTER_PROMPTS = [
@@ -69,13 +90,20 @@ const THREAD_PROMPTS = [
   'Any OTP or deadline?',
 ];
 
-export function QuantyChatModal({
-  visible,
-  onClose,
-  activeThread,
-  onOpenThread,
-  onOpenCompose,
-  onApplySearch,
+export function QuantyChatModal(props: QuantyChatModalProps): React.ReactNode {
+  // Keep the Modal for its dismissal animation, but never reuse chat, approvals, or pickers
+  // across opens, accounts or threads. Late requests belong only to the unmounted session.
+  const key = JSON.stringify([props.accountId, props.activeThread?.threadId]);
+  return (
+    <Modal visible={props.visible} animationType="slide" onRequestClose={props.onClose} presentationStyle="pageSheet">
+      {props.visible ? <QuantySession key={key} {...props} /> : null}
+    </Modal>
+  );
+}
+
+function QuantySession({
+  onClose, activeThread, accountId, onOpenThread, onOpenCompose, onApplySearch,
+  onOpenEvent, onOpenPerson, onOpenFile, onOpenSettings, onOpenSearch,
 }: QuantyChatModalProps): React.ReactNode {
   const insets = useSafeAreaInsets();
   const { colors } = useTheme();
@@ -89,95 +117,113 @@ export function QuantyChatModal({
   const scrollRef = useRef<any>(null);
   const counterRef = useRef(0);
 
-  const threadId = activeThread?.threadId ?? '';
+  const active = useRef(true);
+  const requesting = useRef(false);
+  const scrollTarget = useRef('');
+  const otpTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [keyboardVisible, setKeyboardVisible] = useState(false);
   const threadSubject = activeThread?.subject ?? '';
-  const threadSender = activeThread?.sender ?? '';
+  const search = onOpenSearch ?? onApplySearch;
 
   useEffect(() => {
-    if (!visible) return;
-    setTurns([]);
-    setInput('');
-    setError(null);
-    setSending(false);
-    setCopiedOtp(null);
-  }, [visible, threadId, threadSubject, threadSender]);
+    active.current = true;
+    const show = rn.Keyboard.addListener('keyboardDidShow', () => setKeyboardVisible(true));
+    const hide = rn.Keyboard.addListener('keyboardDidHide', () => setKeyboardVisible(false));
+    return () => {
+      active.current = false;
+      show.remove();
+      hide.remove();
+      if (otpTimer.current) clearTimeout(otpTimer.current);
+    };
+  }, []);
 
   const nextId = (prefix: string): string => {
     counterRef.current += 1;
     return `${prefix}-${counterRef.current}`;
   };
 
-  const sendPrompt = async (rawText: string) => {
+  const sendPrompt = async (rawText: string, intent?: QuantyIntent) => {
     const text = rawText.trim();
-    if (!text || sending) return;
+    if (!text || requesting.current || !active.current) return;
+    requesting.current = true;
+    const target = activeThread?.threadId ? { threadId: activeThread.threadId, accountId } : undefined;
+    // Capture the reply context before waiting for Quanty, never from a selected file or a citation.
+    const snapshot = target && (intent === 'reply-file' || (!intent && /\b(reply|respond|attach\w*|jawab|javaab)\b/i.test(text)))
+      ? loadReplyHeaders(target) : undefined;
     const userTurn: ChatTurn = { id: nextId('u'), role: 'user', content: text };
-    const history: QuantyChatMessage[] = [
-      ...turns.map((t) => ({ role: t.role, content: t.content })),
-      { role: 'user', content: text },
-    ];
+    scrollTarget.current = userTurn.id;
     setTurns((prev) => [...prev, userTurn]);
     setInput('');
     setError(null);
     setSending(true);
     try {
       const res = await chatWithQuanty({
-        messages: history,
-        ...(activeThread?.threadId ? { activeThreadId: activeThread.threadId } : {}),
+        messages: [...turns.slice(-19), userTurn], activeThreadId: target?.threadId, accountId, intent, module: 'mail',
       });
-      if (!res || res.ok === false) {
-        const failMsg =
-          res && typeof res === 'object' && 'message' in res && typeof res.message === 'string'
-            ? res.message
-            : 'Quanty is temporarily unavailable.';
-        setError(failMsg);
+      if (!active.current) return;
+      if (!res.ok) {
+        setError(res.message);
         return;
       }
+      const headers = target && (res.intent === 'reply-file' || (!res.intent && res.draft))
+        ? await (snapshot ?? loadReplyHeaders(target)) : undefined;
+      if (!active.current) return;
       const assistantTurn: ChatTurn = {
-        id: nextId('a'),
-        role: 'assistant',
-        content: res.reply || 'Done.',
-        sources: Array.isArray(res.sources) ? res.sources : [],
-        draft: res.draft,
-        detectedEvents: Array.isArray(res.detectedEvents) ? res.detectedEvents : [],
-        detectedOtp: res.detectedOtp ?? null,
-        searchQuery: res.searchQuery,
-        followUps: Array.isArray(res.followUps) ? res.followUps : [],
+        id: nextId('a'), role: 'assistant', content: res.reply, headers,
+        intent: res.intent, brief: res.brief, candidates: res.candidates, approvalId: res.approvalId,
+        sources: res.sources, draft: res.draft, detectedEvents: res.detectedEvents,
+        detectedOtp: res.detectedOtp, searchQuery: res.searchQuery, followUps: res.followUps,
       };
+      scrollTarget.current = assistantTurn.id;
       setTurns((prev) => [...prev, assistantTurn]);
     } catch (cause) {
-      setError(errorMessage(cause));
+      if (active.current) setError(isApiError(cause) && cause.status === 429
+        ? 'Quanty limit reached. Try again later.' : 'Could not reach Quanty. Check your connection and try again.');
     } finally {
-      setSending(false);
-      setTimeout(() => scrollRef.current?.scrollToEnd({ animated: true }), 60);
+      requesting.current = false;
+      if (active.current) setSending(false);
     }
   };
 
   const copyOtp = async (code: string) => {
     try {
       await Clipboard.setStringAsync(code);
+      if (!active.current) return;
       setCopiedOtp(code);
-      setTimeout(() => setCopiedOtp((prev) => (prev === code ? null : prev)), 2200);
+      if (otpTimer.current) clearTimeout(otpTimer.current);
+      otpTimer.current = setTimeout(() => setCopiedOtp(null), 2200);
     } catch {
       // ignore clipboard error
     }
   };
 
-  const openDraft = (draft: QuantyChatDraft) => {
+  const compose = onOpenCompose ? (params: ComposeParams) => {
     onClose();
-    onOpenCompose?.({
-      subject: draft.subject || (activeThread?.subject ? `Re: ${activeThread.subject}` : ''),
-      body: draft.body || '',
-      ...(draft.to ? { to: [draft.to] } : {}),
-    });
+    onOpenCompose(params);
+  } : undefined;
+
+  const openDraft = (turn: ChatTurn) => {
+    if (!turn.draft || (activeThread && !turn.headers)) return;
+    const { subject, body, to } = turn.draft;
+    compose?.(turn.headers ? { ...turn.headers, body } : { accountId, subject, body, to: to ? [to] : [] });
+  };
+
+  const sourceAction = (source: QuantyChatSource) => {
+    switch (source.kind) {
+      case 'thread': return onOpenThread && (() => onOpenThread(source.id));
+      case 'event': return onOpenEvent && (() => onOpenEvent(source.id, source.start));
+      case 'file': return onOpenFile && (() => onOpenFile(source.id));
+      case 'person': return onOpenPerson && (() => onOpenPerson(source.id));
+    }
   };
 
   const hasTurns = turns.length > 0;
   const prompts = activeThread ? THREAD_PROMPTS : STARTER_PROMPTS;
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose} presentationStyle="pageSheet">
       <KeyboardAvoidingView
         style={styles.container}
+        enabled={Platform.OS === 'ios'}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
         <View style={[styles.header, { paddingTop: Platform.OS === 'android' ? insets.top + spacing.sm : spacing.sm }]}>
@@ -194,6 +240,12 @@ export function QuantyChatModal({
               </Text>
             </View>
           </View>
+          {onOpenSettings ? (
+            <TouchableOpacity style={styles.closeBtn} onPress={() => { onClose(); onOpenSettings(); }}
+              accessibilityRole="button" accessibilityLabel="Open settings">
+              <Settings size={19} color={colors.textSecondary} />
+            </TouchableOpacity>
+          ) : null}
           <TouchableOpacity
             style={styles.closeBtn}
             onPress={onClose}
@@ -239,6 +291,11 @@ export function QuantyChatModal({
             turns.map((turn) => (
               <View
                 key={turn.id}
+                onLayout={(event: { nativeEvent: { layout: { y: number } } }) => {
+                  if (scrollTarget.current !== turn.id) return;
+                  scrollTarget.current = '';
+                  scrollRef.current?.scrollTo({ y: Math.max(0, event.nativeEvent.layout.y - spacing.md), animated: true });
+                }}
                 style={[styles.turnWrap, turn.role === 'user' ? styles.userTurnWrap : styles.assistantTurnWrap]}
               >
                 <View style={[styles.bubble, turn.role === 'user' ? styles.userBubble : styles.assistantBubble]}>
@@ -252,6 +309,33 @@ export function QuantyChatModal({
                     {turn.content}
                   </Text>
                 </View>
+
+                {turn.brief ? (
+                  <View style={styles.draftCard}>
+                    <Text style={styles.cardTitle}>Today · {turn.brief.timeZone}</Text>
+                    <Text style={styles.draftSubject}>Unread: {turn.brief.unread ?? 'Unavailable'}</Text>
+                    <Text style={styles.draftSubject}>Flagged: {turn.brief.flagged ?? 'Unavailable'}</Text>
+                    <Text style={styles.draftSubject}>Meetings: {turn.brief.meetings ?? 'Unavailable'}</Text>
+                  </View>
+                ) : null}
+
+                {turn.intent === 'cleanup' && turn.candidates?.length && turn.approvalId ? (
+                  <CleanupReview candidates={turn.candidates} approvalId={turn.approvalId} />
+                ) : null}
+
+                {turn.intent === 'meeting' ? (
+                  <MeetingReview accountId={accountId} sources={turn.sources ?? []} onCompose={compose}
+                    onEvent={onOpenEvent && ((id, start) => { onClose(); onOpenEvent(id, start); })} />
+                ) : null}
+
+                {turn.intent === 'reply-file' ? (
+                  turn.headers && compose ? (
+                    <FileReplyReview headers={turn.headers} sources={turn.sources ?? []} body={turn.draft?.body ?? ''} onCompose={compose} />
+                  ) : (
+                    <Text style={styles.draftSubject}>{!activeThread ? 'Open a thread first, then choose Reply with file.'
+                      : !compose ? 'Compose is unavailable here.' : 'Could not verify reply details. Reopen the thread and try again.'}</Text>
+                  )
+                ) : null}
 
                 {turn.detectedOtp ? (
                   <TouchableOpacity
@@ -276,20 +360,20 @@ export function QuantyChatModal({
                   </TouchableOpacity>
                 ) : null}
 
-                {turn.draft ? (
+                {turn.draft && !turn.intent ? (
                   <View style={styles.draftCard}>
                     <View style={styles.cardHeader}>
                       <FileText size={15} color={colors.brand} />
                       <Text style={styles.cardTitle}>Draft ready</Text>
                     </View>
-                    {turn.draft.to ? (
+                    {turn.headers || (!activeThread && turn.draft.to) ? (
                       <Text style={styles.draftMeta} numberOfLines={1}>
-                        To: {turn.draft.to}
+                        To: {turn.headers?.to.join(', ') ?? turn.draft.to}
                       </Text>
                     ) : null}
-                    {turn.draft.subject ? (
+                    {turn.headers?.subject || turn.draft.subject ? (
                       <Text style={styles.draftSubject} numberOfLines={1}>
-                        {turn.draft.subject}
+                        {turn.headers?.subject ?? turn.draft.subject}
                       </Text>
                     ) : null}
                     {turn.draft.body ? (
@@ -297,25 +381,25 @@ export function QuantyChatModal({
                         {turn.draft.body}
                       </Text>
                     ) : null}
-                    <TouchableOpacity
-                      style={styles.primaryAction}
-                      onPress={() => openDraft(turn.draft as QuantyChatDraft)}
-                      accessibilityRole="button"
-                      accessibilityLabel="Open draft in Compose"
-                    >
-                      <SquarePen size={15} color={colors.onBrand} />
-                      <Text style={styles.primaryActionText}>Open in Compose</Text>
-                    </TouchableOpacity>
+                    {activeThread && !turn.headers ? (
+                      <Text style={styles.errorText}>Could not verify reply details. Reopen this thread and try again.</Text>
+                    ) : compose ? (
+                      <TouchableOpacity style={styles.primaryAction} onPress={() => openDraft(turn)}
+                        accessibilityRole="button" accessibilityLabel="Open draft in Compose">
+                        <SquarePen size={15} color={colors.onBrand} />
+                        <Text style={styles.primaryActionText}>Open in Compose</Text>
+                      </TouchableOpacity>
+                    ) : null}
                   </View>
                 ) : null}
 
-                {turn.searchQuery ? (
+                {turn.searchQuery && search ? (
                   <TouchableOpacity
                     style={styles.searchChip}
                     onPress={() => {
                       const q = turn.searchQuery as string;
                       onClose();
-                      onApplySearch?.(q);
+                      search(q);
                     }}
                     accessibilityRole="button"
                     accessibilityLabel={`Search inbox for ${turn.searchQuery}`}
@@ -328,7 +412,7 @@ export function QuantyChatModal({
                   </TouchableOpacity>
                 ) : null}
 
-                {turn.detectedEvents && turn.detectedEvents.length > 0 ? (
+                {turn.intent !== 'meeting' && turn.detectedEvents && turn.detectedEvents.length > 0 ? (
                   <View style={styles.eventsCard}>
                     {turn.detectedEvents.map((ev, idx) => (
                       <View key={`${ev.title}-${idx}`} style={styles.eventRow}>
@@ -352,25 +436,17 @@ export function QuantyChatModal({
                   <View style={styles.sourcesWrap}>
                     <Text style={styles.sourcesLabel}>SOURCES</Text>
                     <View style={styles.sourceChipsRow}>
-                      {turn.sources.map((src) => (
-                        <TouchableOpacity
-                          key={`${src.kind}-${src.id}`}
-                          style={styles.sourceChip}
-                          onPress={() => {
-                            if (src.kind === 'thread' && onOpenThread) {
-                              onClose();
-                              onOpenThread(src.id);
-                            }
-                          }}
-                          disabled={src.kind !== 'thread' || !onOpenThread}
-                          accessibilityRole="button"
-                          accessibilityLabel={src.title}
-                        >
-                          <Text style={styles.sourceChipText} numberOfLines={1}>
-                            {src.title}
-                          </Text>
-                        </TouchableOpacity>
-                      ))}
+                      {turn.sources.map((src) => {
+                        const open = sourceAction(src);
+                        const key = `${src.kind}-${src.id}`;
+                        const label = <Text style={styles.sourceChipText} numberOfLines={1}>{src.title}</Text>;
+                        return open ? (
+                          <TouchableOpacity key={key} style={styles.sourceChip} onPress={() => { onClose(); open(); }}
+                            accessibilityRole="button" accessibilityLabel={`Open ${src.kind}: ${src.title}`}>
+                            {label}
+                          </TouchableOpacity>
+                        ) : <View key={key} style={styles.sourceChip}>{label}</View>;
+                      })}
                     </View>
                   </View>
                 ) : null}
@@ -409,7 +485,16 @@ export function QuantyChatModal({
           ) : null}
         </ScrollView>
 
-        <View style={[styles.composerWrap, { paddingBottom: Math.max(insets.bottom, spacing.sm) }]}>
+        <View style={[styles.composerWrap, { paddingBottom: keyboardVisible ? spacing.sm : Math.max(insets.bottom, spacing.sm) }]}>
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
+            style={styles.shortcuts} contentContainerStyle={styles.shortcutRow}>
+            {SHORTCUTS.map(({ intent, label }) => (
+              <TouchableOpacity key={intent} style={styles.shortcut} accessibilityRole="button" disabled={sending}
+                onPress={() => void sendPrompt(input.trim() || label, intent)}>
+                <Text style={styles.followUpText}>{label}</Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
           <View style={styles.inputRow}>
             <TextInput
               style={styles.input}
@@ -418,7 +503,7 @@ export function QuantyChatModal({
               placeholder={activeThread ? 'Ask about this thread...' : 'Ask Quanty about your mail...'}
               placeholderTextColor={colors.muted}
               multiline
-              maxLength={1000}
+              maxLength={4000}
               editable={!sending}
               onSubmitEditing={() => void sendPrompt(input)}
               accessibilityLabel="Message Quanty"
@@ -435,7 +520,6 @@ export function QuantyChatModal({
           </View>
         </View>
       </KeyboardAvoidingView>
-    </Modal>
   );
 }
 
@@ -776,6 +860,12 @@ const useStyles = makeStyles((colors) => ({
     borderTopWidth: 1,
     borderTopColor: colors.borderSubtle,
     backgroundColor: colors.surfaceElevated,
+  },
+  shortcuts: { flexGrow: 0, marginBottom: spacing.sm },
+  shortcutRow: { gap: spacing.sm },
+  shortcut: {
+    justifyContent: 'center', minHeight: 40, paddingHorizontal: spacing.md,
+    borderRadius: radii.full, backgroundColor: colors.accentSubtle,
   },
   inputRow: {
     flexDirection: 'row',

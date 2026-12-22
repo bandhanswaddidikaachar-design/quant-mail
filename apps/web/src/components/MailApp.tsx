@@ -45,6 +45,8 @@ import {
   UNAUTHORIZED_EVENT,
   getAccountProviders,
   getMe,
+  getActiveAccountId,
+  getOwnerId,
   getThread,
   hydrateIdentity,
   listAccounts,
@@ -55,6 +57,7 @@ import {
   setActiveAccountId,
   setOwnerId,
   startAccountOAuth,
+  syncAccount,
   testAccountConnection,
   updateDraft,
   type AccountCredentials,
@@ -84,6 +87,7 @@ import {
   putPrefs,
   resolveHoverActions,
   searchThreadsPage,
+  searchThreadsWithCounts,
   shortcutsEnabled,
   snoozeThreadUntil,
   updateLabel,
@@ -107,6 +111,14 @@ import {
   waitForSendJob,
 } from '@/lib/api-compose';
 import { moveTargetFor, undoFolderFor } from '@/lib/mail-undo';
+import {
+  accountHealth,
+  createRefreshGate,
+  needsReconnect,
+  readAccountReturn,
+  syncFailure,
+  syncNotice,
+} from '@/lib/mail-refresh';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 import ConfirmDialog from './ConfirmDialog';
 import ComposeModal, { type ComposePrefill, type ComposeUndo } from './ComposeModal';
@@ -303,29 +315,11 @@ export default function MailApp() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  // Show OAuth account-connect feedback after redirect back from Google / Microsoft.
-  useEffect(() => {
-    if (authState !== 'authed' || typeof window === 'undefined') return;
-    const params = new URLSearchParams(window.location.search);
-    const connected = params.get('connected');
-    const connectedAcct = params.get('account');
-    const oauthErr = params.get('oauthError');
-    if (!connected && !oauthErr) return;
-    if (connected) {
-      notify(connectedAcct ? `Connected ${connectedAcct}` : `Connected ${connected} account`, 'ok');
-      void refreshAccounts();
-    } else if (oauthErr) {
-      notify(`Could not connect account (${oauthErr})`, 'error');
-    }
-    window.history.replaceState({}, '', `${window.location.pathname}${window.location.hash}`);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authState]);
-
   const [folderKey, setFolderKey] = useState<FolderKey>('INBOX');
   const [category, setCategory] = useState<MailCategory | ''>('');
   const [focus, setFocus] = useState<FocusFilter>('');
   const [query, setQuery] = useState('');
-  const [reloadToken, setReloadToken] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
   const [workspaceRefreshNonce, setWorkspaceRefreshNonce] = useState(0);
   const [listFilters, setListFilters] = useState<ListFilters>(EMPTY_LIST_FILTERS);
   const [pageOffset, setPageOffset] = useState(0);
@@ -361,6 +355,7 @@ export default function MailApp() {
   const [accounts, setAccounts] = useState<MailAccount[]>([]);
   const [activeAccountId, setActiveAccount] = useState<string | undefined>(undefined);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
 
@@ -385,7 +380,26 @@ export default function MailApp() {
 
   useEffect(() => {
     setChromeHidden(false);
-  }, [view, folderKey, readerOpen, selectedId, navDrawerOpen, composeOpen, settingsOpen, quantyOpen, paletteOpen, connectOpen, dialog]);
+  }, [view, folderKey, readerOpen, selectedId, navDrawerOpen, accountMenuOpen, switcherOpen, composeOpen, settingsOpen, quantyOpen, paletteOpen, connectOpen, dialog]);
+
+  const handleSuiteChromeHidden = useCallback(
+    (hidden: boolean) => {
+      if (view !== 'mail') setChromeHidden(hidden);
+    },
+    [view],
+  );
+  const handleListChromeHidden = useCallback(
+    (hidden: boolean) => {
+      if (view === 'mail' && !readerOpen) setChromeHidden(hidden);
+    },
+    [readerOpen, view],
+  );
+  const handleReaderChromeHidden = useCallback(
+    (hidden: boolean) => {
+      if (view === 'mail' && readerOpen) setChromeHidden(hidden);
+    },
+    [readerOpen, view],
+  );
 
   // Browser Back / a #module link changes the app behind the modal; close Settings so it doesn't linger over it.
   useEffect(() => {
@@ -395,8 +409,16 @@ export default function MailApp() {
   }, []);
 
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const toastsRef = useRef<Toast[]>([]);
   const toastSeq = useRef(0);
   const listSeq = useRef(0);
+  const countsSeq = useRef(0);
+  const loadedScopeRef = useRef<string | null>(null);
+  const loadListRef = useRef<() => Promise<boolean>>(async () => false);
+  const refreshGate = useRef(createRefreshGate());
+  const accountInitRef = useRef(false);
+  const activeAccountRef = useRef<string | undefined>(undefined);
+  const oauthReturnHandled = useRef(false);
   // Bumped on every thread open; a response from an older open is ignored.
   const threadSeq = useRef(0);
   const toastTimers = useRef(new Map<number, number>());
@@ -409,23 +431,49 @@ export default function MailApp() {
     };
   }, []);
 
-  const dismissToast = useCallback((id: number) => {
+  const commitToasts = useCallback((next: Toast[]) => {
+    toastsRef.current = next;
+    setToasts(next);
+  }, []);
+
+  const clearToastTimer = useCallback((id: number) => {
     const timer = toastTimers.current.get(id);
     if (timer !== undefined) {
       window.clearTimeout(timer);
       toastTimers.current.delete(id);
     }
-    setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
+
+  const dismissToast = useCallback(
+    (id: number) => {
+      clearToastTimer(id);
+      commitToasts(toastsRef.current.filter((toast) => toast.id !== id));
+    },
+    [clearToastTimer, commitToasts],
+  );
 
   const notify = useCallback(
     (message: string, kind: NotifyKind = 'info', action?: ToastAction, ttlMs = 3800) => {
+      const arm = (id: number) => {
+        clearToastTimer(id);
+        toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), ttlMs));
+      };
+      // The same plain message shown again extends the visible toast instead of stacking a copy.
+      const duplicate = action
+        ? undefined
+        : toastsRef.current.find((toast) => !toast.action && toast.kind === kind && toast.message === message);
+      if (duplicate) {
+        arm(duplicate.id);
+        return;
+      }
       toastSeq.current += 1;
       const id = toastSeq.current;
-      setToasts((current) => [...current.slice(-2), { id, message, kind, action }]);
-      toastTimers.current.set(id, window.setTimeout(() => dismissToast(id), ttlMs));
+      const kept = toastsRef.current.slice(-2);
+      for (const toast of toastsRef.current) if (!kept.includes(toast)) clearToastTimer(toast.id);
+      commitToasts([...kept, { id, message, kind, action }]);
+      arm(id);
     },
-    [dismissToast],
+    [clearToastTimer, commitToasts, dismissToast],
   );
 
   const resetMailboxState = useCallback(() => {
@@ -442,6 +490,13 @@ export default function MailApp() {
     setThreadDraft(null);
     setLabels([]);
     setViews([]);
+    refreshGate.current.invalidate();
+    loadedScopeRef.current = null;
+    accountInitRef.current = false;
+    listSeq.current += 1;
+    countsSeq.current += 1;
+    setListLoading(false);
+    setListError(null);
     threadSeq.current += 1;
     setSelectedId(null);
     setThread(null);
@@ -508,25 +563,50 @@ export default function MailApp() {
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
   }, [resetMailboxState]);
 
-  const refreshAccounts = useCallback(async () => {
+  activeAccountRef.current = activeAccountId;
+
+  const refreshAccounts = useCallback(async (): Promise<MailAccount[] | null> => {
+    const requestOwner = getOwnerId();
     try {
       const list = await listAccounts();
+      // A response for a signed-out or switched user must not repopulate this session.
+      if (getOwnerId() !== requestOwner) return null;
       setAccounts(list);
-      if (!activeAccountId && list.length > 0) {
+      const active = activeAccountRef.current;
+      if (active && !list.some((entry) => entry.accountId === active)) {
+        setActiveAccount(undefined);
+        setActiveAccountId(undefined);
+      } else if (!accountInitRef.current) {
+        // Pick the first mailbox once per session; later refreshes never undo a deliberate "All inboxes".
         const first = list[0];
-        if (first) {
+        if (!active && !getActiveAccountId() && first) {
           setActiveAccount(first.accountId);
           setActiveAccountId(first.accountId);
         }
       }
+      accountInitRef.current = true;
+      return list;
     } catch {
-      setAccounts([]);
+      // Keep the last known accounts; clearing them would also hide the account switcher.
+      return null;
     }
-  }, [activeAccountId]);
+  }, []);
 
   const refreshCounts = useCallback(async () => {
+    const seq = ++countsSeq.current;
+    const requestOwner = getOwnerId();
     try {
+      const [unread, flagged] = await Promise.all([
+        searchThreadsWithCounts({ folder: 'INBOX', unread: true, limit: 1 }),
+        searchThreadsWithCounts({ folder: 'INBOX', flaggedOnly: true, limit: 1 }),
+      ]);
+      if (seq !== countsSeq.current || getOwnerId() !== requestOwner) return;
+      if (unread.total !== undefined && flagged.total !== undefined) {
+        setCounts({ inboxUnread: unread.total, flagged: flagged.total });
+        return;
+      }
       const inbox = await listThreads({ folder: 'INBOX' });
+      if (seq !== countsSeq.current || getOwnerId() !== requestOwner) return;
       setCounts({
         inboxUnread: inbox.filter((item) => item.unread).length,
         flagged: inbox.filter((item) => item.flagged).length,
@@ -541,6 +621,8 @@ export default function MailApp() {
     void refreshAccounts();
     void refreshCounts();
   }, [identityReady, refreshAccounts, refreshCounts, owner]);
+
+
 
   const refreshLabels = useCallback(async () => {
     try {
@@ -656,72 +738,82 @@ export default function MailApp() {
     folderKey !== 'SPAM' &&
     folderKey !== 'DRAFTS';
 
-  useEffect(() => {
-    if (!identityReady) return;
+  const loadedIdentityRef = useRef<string | null>(null);
+  const listScope = [owner, activeAccountId ?? '', folderKey, activeLabelId ?? '', activeViewId ?? '', category, focus, query, pageOffset, JSON.stringify(listFilters), searchIncludeDeleted ? 1 : 0].join('|');
+
+  /**
+   * One awaitable loader for the visible list. It keeps the rows already on screen when the same
+   * scope is refreshed (or fails), and drops them when the owner or account changes so one
+   * mailbox can never show another's mail.
+   */
+  const loadList = useCallback(async (): Promise<boolean> => {
+    if (!identityReady) return false;
     const seq = ++listSeq.current;
+    const identity = `${owner}|${activeAccountId ?? ''}`;
+    const sameIdentity = loadedIdentityRef.current === identity;
     setListLoading(true);
     setListError(null);
-
-    if (folderKey === 'DRAFTS') {
-      listDrafts()
-        .then((items) => {
-          if (seq !== listSeq.current) return;
-          setDrafts(items);
-          setThreads([]);
-          setFocusCounts(undefined);
-        })
-        .catch((cause: unknown) => {
-          if (seq !== listSeq.current) return;
-          setListError(apiErrorMessage(cause, 'Load drafts'));
-          setDrafts([]);
-        })
-        .finally(() => {
-          if (seq === listSeq.current) setListLoading(false);
-        });
-      return;
+    if (!sameIdentity) {
+      setThreads([]);
+      setDrafts([]);
+      setHasMore(false);
+      setFocusCounts(undefined);
     }
-
-    const viewFilters: ThreadFilters = activeView?.filters ?? {};
-    const labelFilter = activeLabelId ?? (listFilters.label || viewFilters.label || undefined);
-    const scoped = Boolean(activeLabelId || activeView);
-    // A typed query searches every folder unless the user chose "Current folder" in Settings > Search.
-    const searchEverywhere = searchingEverywhere;
-    searchThreadsPage({
-      ...viewFilters,
-      folder: scoped ? viewFilters.folder : searchEverywhere ? undefined : folderToFolder(folderKey),
-      // All-folder search skips Trash and Spam unless Settings > Search > Include deleted items is on.
-      excludeFolders: searchEverywhere && !searchIncludeDeleted ? ['TRASH', 'SPAM'] : undefined,
-      focus: (focus || viewFilters.focus) || undefined,
-      category: (category || viewFilters.category) || undefined,
-      q: query || viewFilters.q,
-      flaggedOnly: Boolean(listFilters.flagged) || (scoped ? viewFilters.flaggedOnly : flaggedOnly),
-      label: labelFilter,
-      from: listFilters.from || viewFilters.from,
-      unread: listFilters.unread || viewFilters.unread,
-      hasAttachment: listFilters.hasAttachment || viewFilters.hasAttachment,
-      pinned: Boolean(listFilters.pinned) || viewFilters.pinned,
-      mentions: Boolean(listFilters.mentions) || viewFilters.mentions,
-      accountId: activeAccountId,
-      limit: PAGE_SIZE,
-      offset: pageOffset,
-    })
-      .then((page) => {
-        if (seq !== listSeq.current) return;
+    try {
+      if (folderKey === 'DRAFTS') {
+        const items = await listDrafts();
+        if (seq !== listSeq.current) return false;
+        setDrafts(activeAccountId ? items.filter((item) => !item.accountId || item.accountId === activeAccountId) : items);
+        setThreads([]);
+        setFocusCounts(undefined);
+      } else {
+        const viewFilters: ThreadFilters = activeView?.filters ?? {};
+        const labelFilter = activeLabelId ?? (listFilters.label || viewFilters.label || undefined);
+        const scoped = Boolean(activeLabelId || activeView);
+        // A typed query searches every folder unless the user chose "Current folder" in Settings > Search.
+        const searchEverywhere = searchingEverywhere;
+        const page = await searchThreadsPage({
+          ...viewFilters,
+          folder: scoped ? viewFilters.folder : searchEverywhere ? undefined : folderToFolder(folderKey),
+          // All-folder search skips Trash and Spam unless Settings > Search > Include deleted items is on.
+          excludeFolders: searchEverywhere && !searchIncludeDeleted ? ['TRASH', 'SPAM'] : undefined,
+          focus: (focus || viewFilters.focus) || undefined,
+          category: (category || viewFilters.category) || undefined,
+          q: query || viewFilters.q,
+          flaggedOnly: Boolean(listFilters.flagged) || (scoped ? viewFilters.flaggedOnly : flaggedOnly),
+          label: labelFilter,
+          from: listFilters.from || viewFilters.from,
+          unread: listFilters.unread || viewFilters.unread,
+          hasAttachment: listFilters.hasAttachment || viewFilters.hasAttachment,
+          pinned: Boolean(listFilters.pinned) || viewFilters.pinned,
+          mentions: Boolean(listFilters.mentions) || viewFilters.mentions,
+          accountId: activeAccountId,
+          limit: PAGE_SIZE,
+          offset: pageOffset,
+        });
+        if (seq !== listSeq.current) return false;
         setThreads(page.threads);
         setHasMore(page.hasMore);
         setFocusCounts(page.focusCounts);
         setDrafts([]);
-      })
-      .catch((cause: unknown) => {
-        if (seq !== listSeq.current) return;
-        setListError(apiErrorMessage(cause, 'Load threads'));
+      }
+      loadedIdentityRef.current = identity;
+      loadedScopeRef.current = listScope;
+      return true;
+    } catch (cause) {
+      if (seq !== listSeq.current) return false;
+      setListError(apiErrorMessage(cause, folderKey === 'DRAFTS' ? 'Load drafts' : 'Load threads'));
+      // A failed refresh of what is already shown keeps those rows; a different scope shows none.
+      if (loadedScopeRef.current !== listScope) {
         setThreads([]);
+        setDrafts([]);
         setHasMore(false);
         setFocusCounts(undefined);
-      })
-      .finally(() => {
-        if (seq === listSeq.current) setListLoading(false);
-      });
+      }
+      return false;
+    } finally {
+      if (seq === listSeq.current) setListLoading(false);
+    }
   }, [
     activeAccountId,
     activeLabelId,
@@ -732,24 +824,66 @@ export default function MailApp() {
     folderKey,
     identityReady,
     listFilters,
+    listScope,
     owner,
     pageOffset,
     query,
-    reloadToken,
     searchIncludeDeleted,
     searchingEverywhere,
   ]);
+  loadListRef.current = loadList;
+
+  useEffect(() => {
+    // Leaving this scope also drops a refresh that is still running for it.
+    refreshGate.current.invalidate();
+    void loadList();
+  }, [loadList]);
 
   const displayThreads = useMemo(
     () => (folderKey === 'DRAFTS' ? drafts.map(draftToThread) : threads),
     [drafts, folderKey, threads],
   );
 
+  /** Silent reload after an edit (archive, flag, send). It never syncs a provider or shows a success toast. */
   const reloadAll = useCallback(() => {
-    setReloadToken((token) => token + 1);
+    void loadListRef.current();
     void refreshCounts();
     void refreshAccounts();
   }, [refreshAccounts, refreshCounts]);
+
+  const refreshJobs = useRef(0);
+  /** Explicit Refresh: syncs the one selected linked mailbox (never "All" or the QuantMail mailbox), then reloads. */
+  const refreshMailbox = useCallback((): Promise<void> => {
+    const selected = accounts.find((entry) => entry.accountId === activeAccountId);
+    const linked = selected && selected.provider !== 'QUANT_MOX' ? selected : undefined;
+    const scope = `${owner}|${activeAccountId ?? ''}|${linked ? 'sync' : 'list'}`;
+    return refreshGate.current.run(scope, async (isCurrent) => {
+      refreshJobs.current += 1;
+      setRefreshing(true);
+      try {
+        let summary: ReturnType<typeof syncNotice> | null = null;
+        let failure: string | null = null;
+        if (linked && needsReconnect(linked)) {
+          failure = 'Reconnect this mailbox in Settings → Accounts.';
+        } else if (linked) {
+          try {
+            summary = syncNotice(await syncAccount(linked.accountId));
+          } catch (cause) {
+            failure = syncFailure(cause);
+          }
+        }
+        if (!isCurrent()) return;
+        const [listed] = await Promise.all([loadListRef.current(), refreshCounts(), refreshAccounts()]);
+        if (!isCurrent()) return;
+        if (failure) notify(failure, 'error');
+        else if (!listed) notify('Could not refresh this list.', 'error');
+        else notify(summary ?? 'Inbox refreshed.', 'ok');
+      } finally {
+        refreshJobs.current -= 1;
+        if (refreshJobs.current === 0) setRefreshing(false);
+      }
+    });
+  }, [accounts, activeAccountId, notify, owner, refreshAccounts, refreshCounts]);
 
   const handleAuthenticated = useCallback(
     (session: AuthSession) => {
@@ -792,6 +926,8 @@ export default function MailApp() {
         const draft = drafts.find((entry) => entry.draftId === item.threadId);
         if (draft) {
           setComposePrefill({
+            accountId: draft.accountId,
+            from: draft.from || accounts.find((entry) => entry.accountId === draft.accountId)?.email,
             to: draft.to,
             cc: draft.cc,
             bcc: draft.bcc,
@@ -1296,14 +1432,41 @@ export default function MailApp() {
   const openComposeReply = useCallback(() => {
     if (!thread) return;
     const last = thread.messages[thread.messages.length - 1];
+    const replyAccountId = thread.accountIds[0];
     openCompose({
+      accountId: replyAccountId,
+      from: accounts.find((account) => account.accountId === replyAccountId)?.email,
       to: last ? replyRecipients(last, ownAddresses) : [],
       subject: replySubject(thread.subject),
       inReplyTo: last?.messageId,
       references: last ? [...last.references, last.messageId] : undefined,
       threadId: thread.threadId,
     });
-  }, [openCompose, ownAddresses, thread]);
+  }, [accounts, openCompose, ownAddresses, thread]);
+
+  const handleQuantyReply = useCallback(
+    (threadId: string, body: string, attachments: NonNullable<ComposePrefill['attachments']>) => {
+      if (!thread || thread.threadId !== threadId || (activeAccountId && !thread.accountIds.includes(activeAccountId))) {
+        notify('Open the thread again before creating a reply.', 'error');
+        return;
+      }
+      const last = thread.messages[thread.messages.length - 1];
+      const replyAccountId = thread.accountIds[0];
+      setQuantyOpen(false);
+      openCompose({
+        accountId: replyAccountId,
+        from: accounts.find((account) => account.accountId === replyAccountId)?.email,
+        to: last ? replyRecipients(last, ownAddresses) : [],
+        subject: replySubject(thread.subject),
+        body,
+        inReplyTo: last?.messageId,
+        references: last ? [...last.references, last.messageId] : undefined,
+        threadId: thread.threadId,
+        attachments,
+      });
+    },
+    [accounts, activeAccountId, notify, openCompose, ownAddresses, thread],
+  );
 
   const openComposeReplyAll = useCallback(() => {
     if (!thread) return;
@@ -1319,7 +1482,10 @@ export default function MailApp() {
       taken.add(key);
       cc.push(entry.address);
     }
+    const replyAccountId = thread.accountIds[0];
     openCompose({
+      accountId: replyAccountId,
+      from: accounts.find((account) => account.accountId === replyAccountId)?.email,
       to,
       cc,
       subject: replySubject(thread.subject),
@@ -1327,7 +1493,7 @@ export default function MailApp() {
       references: [...last.references, last.messageId],
       threadId: thread.threadId,
     });
-  }, [openCompose, ownAddresses, thread]);
+  }, [accounts, openCompose, ownAddresses, thread]);
 
   const openComposeForward = useCallback(async () => {
     if (!thread) return;
@@ -1528,8 +1694,7 @@ export default function MailApp() {
         hint: '',
         icon: RefreshCw,
         run: () => {
-          reloadAll();
-          notify('Inbox synced.', 'ok');
+          void refreshMailbox();
         },
       },
       { id: 'new-label', label: 'Create label', hint: '', icon: Tag, run: () => setDialog({ kind: 'label' }) },
@@ -1703,21 +1868,51 @@ export default function MailApp() {
   ]);
 
   const handleAccountSelect = useCallback(
-    (account: MailAccount) => {
-      setActiveAccount(account.accountId);
-      setActiveAccountId(account.accountId);
+    (account: MailAccount | undefined) => {
+      refreshGate.current.invalidate();
+      setActiveAccount(account?.accountId);
+      setActiveAccountId(account?.accountId);
       setAccountMenuOpen(false);
       // Drop the open conversation so an in-flight load from the old account cannot land.
       threadSeq.current += 1;
       setSelectedId(null);
       setThread(null);
+      setThreadDraft(null);
       setThreadError(null);
       setThreadLoading(false);
       setReaderOpen(false);
-      notify(`Switched to ${account.email}`, 'info');
+      notify(account ? `Switched to ${account.email}` : 'Showing all mail', 'info');
     },
     [notify],
   );
+
+  // Provider redirect: the URL is only a hint. The connected mailbox is read back from the server.
+  useEffect(() => {
+    if (!identityReady || oauthReturnHandled.current || typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const returned = readAccountReturn(url);
+    if (!returned) return;
+    oauthReturnHandled.current = true;
+    window.history.replaceState({}, '', returned.cleanUrl);
+    if (returned.error) {
+      notify(returned.error, 'error');
+      return;
+    }
+    void refreshAccounts().then((list) => {
+      const account = list ? returned.match(list) : undefined;
+      if (!account) {
+        notify('Could not confirm the connected mailbox. Open Settings → Accounts to check it.', 'error');
+        return;
+      }
+      handleAccountSelect(account);
+      notify(
+        needsReconnect(account) || account.status === 'SYNC_ERROR'
+          ? `${account.email} is linked, but mail has not been imported yet.`
+          : `Connected ${account.email}.`,
+        needsReconnect(account) || account.status === 'SYNC_ERROR' ? 'error' : 'ok',
+      );
+    });
+  }, [handleAccountSelect, identityReady, notify, refreshAccounts]);
 
   const activeAccount = useMemo(
     () => accounts.find((entry) => entry.accountId === activeAccountId) ?? null,
@@ -1867,11 +2062,7 @@ export default function MailApp() {
             role="menuitemradio"
             aria-checked={!activeAccountId}
             className="account-option"
-            onClick={() => {
-              setAccountMenuOpen(false);
-              setActiveAccountId(undefined);
-              setActiveAccount(undefined);
-            }}
+            onClick={() => handleAccountSelect(undefined)}
           >
             <span className="nav-dot" style={{ background: 'var(--brand)' }} aria-hidden />
             <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>All inboxes</span>
@@ -1909,6 +2100,9 @@ export default function MailApp() {
           >
             <span className="nav-dot" style={{ background: account.badgeColor || 'var(--accent)' }} aria-hidden />
             <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>{account.email}</span>
+            {accountHealth(account) !== 'Not synced yet' && account.status !== 'CONNECTED' ? (
+              <span className="qa-warn">{accountHealth(account)}</span>
+            ) : null}
           </button>
         ))}
 
@@ -1958,7 +2152,7 @@ export default function MailApp() {
     onCompose: (prefill) => openCompose(prefill),
     onNotify: (message, kind) => notify(message, kind ?? 'info'),
     onNavigate: navigateModule,
-    onChromeHiddenChange: setChromeHidden,
+    onChromeHiddenChange: handleSuiteChromeHidden,
     target: suiteTarget,
     onTargetHandled: clearSuiteTarget,
     refreshToken: workspaceRefreshNonce,
@@ -1971,7 +2165,16 @@ export default function MailApp() {
       data-module={view}
       data-reader-open={readerOpen ? 'true' : undefined}
       data-chrome-hidden={
-        chromeHidden && !navDrawerOpen && !composeOpen && !settingsOpen && !quantyOpen && !paletteOpen && !connectOpen && !dialog
+        chromeHidden &&
+        !navDrawerOpen &&
+        !accountMenuOpen &&
+        !switcherOpen &&
+        !composeOpen &&
+        !settingsOpen &&
+        !quantyOpen &&
+        !paletteOpen &&
+        !connectOpen &&
+        !dialog
           ? 'true'
           : undefined
       }
@@ -2005,13 +2208,10 @@ export default function MailApp() {
         accountSlot={
           <AccountSwitcher
             compact
+            mailbox={{ accounts, activeId: activeAccountId, name: userName, email: userEmail, handle: userHandle }}
+            onMenuOpenChange={setSwitcherOpen}
             onAccountChange={(accountId) => {
-              setActiveAccount(accountId);
-              setSelectedId(null);
-              setThread(null);
-              setReaderOpen(false);
-              const account = accounts.find((entry) => entry.accountId === accountId);
-              notify(account ? `Switched to ${account.email}` : 'Showing all mail', 'info');
+              handleAccountSelect(accounts.find((entry) => entry.accountId === accountId));
             }}
             onAddAccount={() => setConnectOpen(true)}
             onOpenSettings={() => setSettingsOpen(true)}
@@ -2107,10 +2307,9 @@ export default function MailApp() {
             <button
               type="button"
               className="nav-tool"
-              onClick={() => {
-                reloadAll();
-                notify('Inbox synced.', 'ok');
-              }}
+              onClick={() => void refreshMailbox()}
+              disabled={refreshing}
+              aria-busy={refreshing}
               aria-label="Refresh"
               title="Refresh"
             >
@@ -2385,7 +2584,9 @@ export default function MailApp() {
             onQueryChange={handleMailQueryChange}
             onFocusChange={setFocus}
             onSelect={(item) => void openThread(item)}
-            onRefresh={reloadAll}
+            onRefresh={refreshMailbox}
+            refreshing={refreshing}
+            onRowsChanged={reloadAll}
             keyboardEnabled={
               shortcutsOn &&
               view === 'mail' &&
@@ -2399,6 +2600,9 @@ export default function MailApp() {
             onNotify={notify}
             labels={labels}
             hoverActions={hoverActions}
+            swipeLeft={prefs?.swipeLeft}
+            swipeRight={prefs?.swipeRight}
+            swipeActions={prefs?.swipeActions}
             filters={listFilters}
             onFiltersChange={setListFilters}
             page={folderKey === 'DRAFTS' ? undefined : { offset: pageOffset, limit: PAGE_SIZE, hasMore }}
@@ -2413,7 +2617,7 @@ export default function MailApp() {
                 : undefined
             }
             chromeHidden={chromeHidden}
-            onChromeHiddenChange={setChromeHidden}
+            onChromeHiddenChange={handleListChromeHidden}
           />
 
           {readerOpen ? <div className="reader-scrim" onClick={closeReader} aria-hidden /> : null}
@@ -2445,7 +2649,7 @@ export default function MailApp() {
             onForward={openComposeForward}
             replyToLabel={replyToLabel}
             notify={notify}
-            onChromeHiddenChange={setChromeHidden}
+            onChromeHiddenChange={handleReaderChromeHidden}
             onAskQuanty={() => setQuantyOpen(true)}
           />
         </>
@@ -2606,6 +2810,12 @@ export default function MailApp() {
         onClose={() => setQuantyOpen(false)}
         module={view}
         activeThread={thread ? { threadId: thread.threadId, subject: thread.subject } : null}
+        accountId={activeAccountId}
+        onOpenReply={handleQuantyReply}
+        onOpenSettings={(page) => {
+          setQuantyOpen(false);
+          openSettings(page);
+        }}
         onApplySearch={(q) => handleMailQueryChange(q)}
         onOpenCompose={(prefill) => openCompose(prefill)}
         onNavigateModule={(mod, target) => navigateModule(mod, { target })}

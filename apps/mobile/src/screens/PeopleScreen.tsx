@@ -16,7 +16,7 @@ import {
   onPeopleChanged,
 } from '../lib/api-people';
 import { Avatar } from '../components/people/Avatar';
-import { createMobileScrollChromeState, stepMobileScrollChrome, useScrollChrome } from '../lib/scroll-chrome';
+import { useTabScrollChrome } from '../lib/scroll-chrome';
 import {
   Fab,
   HeaderBar,
@@ -122,35 +122,11 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showFilter, setShowFilter] = useState(false);
-  const { setChromeHidden } = useScrollChrome();
-  const scrollChromeRef = useRef(createMobileScrollChromeState());
   const requestId = useRef(0);
-  const chromeLocked = showFilter || query.length > 0;
-
-  useEffect(() => {
-    if (chromeLocked) {
-      scrollChromeRef.current = createMobileScrollChromeState();
-      setChromeHidden(false);
-    }
-  }, [chromeLocked, setChromeHidden]);
-
-  useEffect(() => {
-    scrollChromeRef.current = createMobileScrollChromeState();
-    setChromeHidden(false);
-  }, [filter, setChromeHidden]);
-
-  useEffect(() => () => setChromeHidden(false), [setChromeHidden]);
-
-  const handleScroll = useCallback(
-    (event: any) => {
-      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
-      const next = stepMobileScrollChrome(scrollChromeRef.current, y, chromeLocked);
-      const changed = next.hidden !== scrollChromeRef.current.hidden;
-      scrollChromeRef.current = next;
-      if (changed) setChromeHidden(next.hidden);
-    },
-    [chromeLocked, setChromeHidden]
-  );
+  const inFlight = useRef(false);
+  const filterValue = filter.kind === 'all' ? 'all' : filter.kind === 'favorites' ? 'favorites' : `cat:${filter.name}`;
+  const [searchFocused, setSearchFocused] = useState(false);
+  const scrollHandlers = useTabScrollChrome(showFilter || searchFocused || !!query, filterValue);
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 250);
@@ -159,9 +135,13 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
 
   const load = useCallback(
     async (mode: 'initial' | 'refresh' | 'silent') => {
+      if (mode === 'refresh') {
+        setRefreshing(true);
+        if (inFlight.current) return;
+      }
+      inFlight.current = true;
       const id = (requestId.current += 1);
       if (mode === 'initial') setLoading(true);
-      if (mode === 'refresh') setRefreshing(true);
       try {
         const [list, cats, sugg] = await Promise.all([
           listAllContacts({
@@ -184,6 +164,7 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
         setError(errorText(e));
       } finally {
         if (id === requestId.current) {
+          inFlight.current = false;
           setLoading(false);
           setRefreshing(false);
         }
@@ -221,7 +202,6 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
   const open = (contact: Contact) => navigation?.navigate('ContactDetail', { contactId: contact.id });
 
   const filterLabel = filter.kind === 'favorites' ? 'Favorites' : filter.kind === 'category' ? filter.name : null;
-  const filterValue = filter.kind === 'all' ? 'all' : filter.kind === 'favorites' ? 'favorites' : `cat:${filter.name}`;
 
   const renderItem = ({ item }: { item: Row }) => {
     if (item.type === 'favorites') {
@@ -315,6 +295,8 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
           style={styles.searchInput}
           value={query}
           onChangeText={setQuery}
+          onFocus={() => setSearchFocused(true)}
+          onBlur={() => setSearchFocused(false)}
           placeholder="Search people"
           placeholderTextColor={colors.muted}
           autoCapitalize="none"
@@ -337,30 +319,34 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
         </View>
       ) : null}
 
-      {(loading && contacts.length === 0) || (error && contacts.length === 0) || empty ? (
-        <StateView
-          loading={loading && contacts.length === 0}
-          error={contacts.length === 0 ? error : null}
-          onRetry={() => void load('initial')}
-          empty={empty}
-          emptyIcon={<IconUsers size={40} color={colors.muted} />}
-          emptyTitle={debounced || filterLabel ? 'No matching contacts' : 'No contacts yet'}
-          emptyHint={debounced || filterLabel ? 'Try a different search or filter.' : 'Tap + to add your first contact.'}
-        />
-      ) : (
-        <FlatList
-          data={rows}
-          keyExtractor={(row: Row) => row.key}
-          renderItem={renderItem}
-          keyboardShouldPersistTaps="handled"
-          onScroll={handleScroll}
-          scrollEventThrottle={16}
-          refreshControl={
-            <RefreshControl refreshing={refreshing} onRefresh={() => void load('refresh')} tintColor={colors.accent} />
-          }
-          ListFooterComponent={<View style={{ height: 96 }} />}
-        />
-      )}
+      {error && rows.length > 0 ? (
+        <TouchableOpacity onPress={() => void load('refresh')} accessibilityRole="button">
+          <Text style={{ padding: 12, color: colors.danger }}>Could not refresh. Tap to retry.</Text>
+        </TouchableOpacity>
+      ) : null}
+      <FlatList
+        data={rows}
+        style={{ flex: 1 }}
+        contentContainerStyle={{ flexGrow: 1, paddingBottom: 80 }}
+        ListEmptyComponent={
+          <StateView
+            loading={loading && contacts.length === 0}
+            error={contacts.length === 0 ? error : null}
+            onRetry={() => void load('initial')}
+            empty={empty}
+            emptyIcon={<IconUsers size={40} color={colors.muted} />}
+            emptyTitle={debounced || filterLabel ? 'No matching contacts' : 'No contacts yet'}
+            emptyHint={debounced || filterLabel ? 'Try a different search or filter.' : 'Tap + to add your first contact.'}
+          />
+        }
+        keyExtractor={(row: Row) => row.key}
+        renderItem={renderItem}
+        keyboardShouldPersistTaps="handled"
+        {...scrollHandlers}
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={() => void load('refresh')} tintColor={colors.accent} />
+        }
+      />
 
       <Fab label="New contact" onPress={() => navigation?.navigate('ContactEditor')} />
 

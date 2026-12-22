@@ -131,7 +131,9 @@ export interface MailAccount {
   badgeColor: string;
   email: string;
   displayName: string;
-  status: 'CONNECTED' | 'SYNC_ERROR' | 'DISCONNECTED';
+  status: 'CONNECTED' | 'SYNC_ERROR' | 'DISCONNECTED' | 'NEEDS_REAUTH';
+  needsReauth?: boolean;
+  syncCursor?: { lastSyncedAt?: string; syncedMessageCount: number; lastError?: string | null; hasMore?: boolean };
   hasCredentials: boolean;
   createdAt: string;
   updatedAt: string;
@@ -553,7 +555,7 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     const envelope = parsed as { error?: { code?: string; message?: string; retryAfterSeconds?: number } } | undefined;
     // A stored token the server no longer accepts (expired, revoked, forged) must not
     // leave the UI on a stale mailbox. Drop it and let the app reopen sign-in.
-    if (response.status === 401 && currentToken && typeof window !== 'undefined') {
+    if (response.status === 401 && currentToken && currentToken === getSessionToken() && typeof window !== 'undefined') {
       clearSession();
       window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
     }
@@ -670,7 +672,15 @@ export async function getAccountProviders(): Promise<ExternalProviderInfo[]> {
 export async function startAccountOAuth(
   provider: 'google' | 'microsoft',
 ): Promise<{ ok: true; provider: string; authUrl: string }> {
-  return request(`/v1/accounts/oauth/${provider}/start`, { method: 'POST' });
+  const result = await request<{ ok: true; provider: string; authUrl: string }>(`/v1/accounts/oauth/${provider}/start`, {
+    method: 'POST',
+    body: { client: 'web' },
+  });
+  const expectedOrigin = provider === 'google' ? 'https://accounts.google.com' : 'https://login.microsoftonline.com';
+  if (!result?.ok || result.provider !== provider || !result.authUrl || new URL(result.authUrl).origin !== expectedOrigin) {
+    throw new ApiError('Invalid provider sign-in response.', 502, 'INVALID_OAUTH_RESPONSE');
+  }
+  return result;
 }
 
 export async function testAccountConnection(payload: {
@@ -683,9 +693,59 @@ export async function testAccountConnection(payload: {
   });
 }
 
-export async function syncAccount(accountId: string): Promise<void> {
-  await request(withOwner(`/v1/accounts/${encodeURIComponent(accountId)}/sync`), { method: 'POST' });
+export interface MailboxSyncResult {
+  accountId: string;
+  syncedCount: number;
+  ingested?: number;
+  duplicates?: number;
+  hasMore: boolean;
+  syncedAt?: string;
 }
+
+async function runAccountSync(accountId: string, action: 'sync' | 'resume'): Promise<MailboxSyncResult> {
+  const data = await request<
+    Partial<MailboxSyncResult> & {
+      ok?: boolean;
+      status?: string;
+      errors?: string[];
+      syncError?: string;
+      syncResult?: { syncedCount?: number; hasMore?: boolean; finishedAt?: string };
+      account?: { accountId?: string; status?: string };
+    }
+  >(withOwner(`/v1/accounts/${encodeURIComponent(accountId)}/${action}`), {
+    method: 'POST',
+    body: { maxMessages: 50 },
+  });
+  const status = data?.status ?? data?.account?.status;
+  if (status === 'NEEDS_REAUTH' || data?.errors?.includes('ACCOUNT_NEEDS_REAUTH')) {
+    throw new ApiError('Reconnect this mailbox.', 409, 'ACCOUNT_NEEDS_REAUTH');
+  }
+  const count = data?.syncedCount ?? data?.syncResult?.syncedCount ?? data?.ingested;
+  const responseId = data?.accountId ?? data?.account?.accountId;
+  if (
+    data?.ok !== true ||
+    data.syncError ||
+    data.errors?.length ||
+    (status && status !== 'CONNECTED') ||
+    (responseId && responseId !== accountId) ||
+    typeof count !== 'number' ||
+    !Number.isSafeInteger(count) ||
+    count < 0
+  ) {
+    throw new ApiError('Mailbox sync did not complete.', 502, 'SYNC_FAILED');
+  }
+  return {
+    accountId,
+    syncedCount: count,
+    ingested: data.ingested,
+    duplicates: data.duplicates,
+    hasMore: data.hasMore === true || data.syncResult?.hasMore === true,
+    syncedAt: data.syncedAt ?? data.syncResult?.finishedAt,
+  };
+}
+
+export const syncAccount = (accountId: string): Promise<MailboxSyncResult> => runAccountSync(accountId, 'sync');
+export const resumeAccount = (accountId: string): Promise<MailboxSyncResult> => runAccountSync(accountId, 'resume');
 
 export async function disconnectAccount(accountId: string): Promise<void> {
   await request(withOwner(`/v1/accounts/${encodeURIComponent(accountId)}`), { method: 'DELETE' });

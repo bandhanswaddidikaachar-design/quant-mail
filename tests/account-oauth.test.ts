@@ -12,6 +12,7 @@ const ENV_KEYS = [
 
 afterEach(() => {
   for (const key of ENV_KEYS) delete process.env[key];
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -80,6 +81,42 @@ describe('AccountOAuthManager', () => {
     await expect(mgr.completeOAuth('google', 'code_abc', started.state)).rejects.toMatchObject({
       code: 'INVALID_OAUTH_STATE',
     });
+  });
+
+  it('pins an explicit HTTPS origin in production and consumes even a denied mobile callback', async () => {
+    vi.stubEnv('NODE_ENV', 'production');
+    process.env.GOOGLE_OAUTH_CLIENT_ID = 'configured';
+    process.env.GOOGLE_OAUTH_CLIENT_SECRET = 'configured';
+    const fetchImpl = vi.fn<typeof fetch>();
+    const mgr = new AccountOAuthManager({ fetchImpl });
+    const start = () => mgr.startOAuth('google', 'owner', 'https://untrusted.test', 'mobile');
+    for (const origin of ['', 'http://example.test', 'https://example.test/redirect', 'https://user@example.test']) {
+      process.env.QUANTMAIL_PUBLIC_ORIGIN = origin;
+      expect(start).toThrowError(expect.objectContaining({ code: 'OAUTH_NOT_CONFIGURED', statusCode: 503 }));
+    }
+    process.env.QUANTMAIL_PUBLIC_ORIGIN = 'https://quantmail.in/';
+    const { state, authUrl } = start();
+    expect(new URL(authUrl).searchParams.get('redirect_uri')).toBe('https://quantmail.in/v1/accounts/oauth/google/callback');
+    expect(mgr.callbackClient('google', state)).toBe('mobile');
+    await expect(mgr.completeOAuth('google', '', state, true)).rejects.toMatchObject({ code: 'OAUTH_DENIED' });
+    await expect(mgr.completeOAuth('google', 'ignored', state)).rejects.toMatchObject({ code: 'INVALID_OAUTH_STATE' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('expires and invalidates pending consent without contacting a provider', async () => {
+    process.env.MICROSOFT_OAUTH_CLIENT_ID = 'configured';
+    process.env.MICROSOFT_OAUTH_CLIENT_SECRET = 'configured';
+    let now = 0;
+    const fetchImpl = vi.fn<typeof fetch>();
+    const mgr = new AccountOAuthManager({ fetchImpl, now: () => now });
+    const start = () => mgr.startOAuth('microsoft', 'owner', 'https://quantmail.in');
+    const first = start();
+    now = 600_000;
+    await expect(mgr.completeOAuth('microsoft', 'ignored', first.state)).rejects.toMatchObject({ code: 'INVALID_OAUTH_STATE' });
+    const second = start();
+    mgr.invalidate('owner', 'OUTLOOK_GRAPH');
+    await expect(mgr.completeOAuth('microsoft', 'ignored', second.state)).rejects.toMatchObject({ code: 'INVALID_OAUTH_STATE' });
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('rejects state tokens bound to a different provider', async () => {

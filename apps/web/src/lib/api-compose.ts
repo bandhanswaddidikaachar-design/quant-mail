@@ -178,9 +178,52 @@ export async function getDraft(draftId: string): Promise<MailDraft | null> {
   }
 }
 
+function validateAttachments(payload: SendPayload): void {
+  const files = payload.attachments ?? [];
+  if (files.some((file) => file.sizeBytes > 0 && !file.contentBase64?.trim())) {
+    throw new ApiError('File content is missing. Attach the file again.', 400, 'CONTENT_UNAVAILABLE');
+  }
+  if (files.reduce((n, file) => n + file.sizeBytes, 0) > MAX_ATTACHMENT_TOTAL_BYTES) {
+    throw new ApiError('Attachments are too large.', 413, 'ATTACHMENTS_TOO_LARGE');
+  }
+}
+
 /** Creates the draft when `draftId` is undefined, otherwise updates it. */
-export async function saveDraft(draftId: string | undefined, payload: SendPayload): Promise<MailDraft> {
-  return draftId ? updateDraft(draftId, payload) : createDraft(payload);
+export async function saveDraft(
+  draftId: string | undefined,
+  payload: SendPayload,
+  options?: { signal?: AbortSignal; onCreated?: (id: string) => void },
+): Promise<MailDraft> {
+  options?.signal?.throwIfAborted();
+  validateAttachments(payload);
+  let saved = draftId ? await updateDraft(draftId, payload) : await createDraft(payload);
+  options?.signal?.throwIfAborted();
+  if (!saved?.draftId?.trim() || (draftId && saved.draftId !== draftId)) {
+    throw new ApiError('Could not confirm the saved draft.', 502, 'BAD_RESPONSE');
+  }
+  const id = saved.draftId;
+  const files = payload.attachments ?? [];
+  const verifyHeaders = (draft: MailDraft) => {
+    if (draft?.draftId !== id || (payload.threadId && draft.threadId !== payload.threadId) ||
+        (payload.inReplyTo && draft.inReplyTo !== payload.inReplyTo) ||
+        payload.references?.some((ref, i) => draft.references?.[i] !== ref)) {
+      throw new ApiError('Could not verify the reply. Check Drafts before sending.', 502, 'INCOMPLETE_DRAFT');
+    }
+  };
+  verifyHeaders(saved);
+  if (!draftId) options?.onCreated?.(id);
+  // Older draft POST handlers omit attachments. PATCH that exact draft, never create a second one.
+  if (!draftId && files.length && !saved.attachments?.length) {
+    saved = await updateDraft(id, payload);
+    options?.signal?.throwIfAborted();
+    verifyHeaders(saved);
+  }
+  if ((payload.attachments && (saved.attachments?.length ?? 0) !== files.length) ||
+      files.some((file, i) => saved.attachments?.[i]?.filename !== file.filename.trim() ||
+        (saved.attachments?.[i]?.contentBase64 ?? '') !== file.contentBase64)) {
+    throw new ApiError('Could not verify the reply or attachments. Check Drafts before sending.', 502, 'INCOMPLETE_DRAFT');
+  }
+  return saved;
 }
 
 /* ------------------------------------------------------------------ */
@@ -208,10 +251,7 @@ export async function sendComposedMail(payload: ComposeSendPayload): Promise<Com
   const all = [...payload.to, ...(payload.cc ?? []), ...(payload.bcc ?? [])];
   const bad = all.find((a) => !isValidEmail(a));
   if (bad) throw new ApiError(`"${bad}" is not a valid email address.`, 400, 'VALIDATION');
-  const total = (payload.attachments ?? []).reduce((n, a) => n + a.sizeBytes, 0);
-  if (total > MAX_ATTACHMENT_TOTAL_BYTES) {
-    throw new ApiError('Attachments are too large.', 413, 'ATTACHMENTS_TOO_LARGE');
-  }
+  validateAttachments(payload);
   const { attachments, ...rest } = payload;
   const body: Omit<ComposeSendPayload, 'attachments'> & {
     ownerId: string;

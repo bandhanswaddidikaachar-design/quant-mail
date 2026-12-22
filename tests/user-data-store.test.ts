@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { UserDataError, UserDataStore, DEFAULT_PREFS } from '../src/user-data-store.js';
 
@@ -130,6 +131,64 @@ describe('UserDataStore', () => {
         language: DEFAULT_PREFS.language,
       });
       expect(store.getPrefs('u2')).toEqual(DEFAULT_PREFS);
+    });
+
+    it('migrates legacy-only, typed-only and previously default-filled swipe rows on read', () => {
+      // Seed the isolated SQLite database as an older version, without going through today's writer.
+      const db: DatabaseSync = store['db'];
+      const seed = db.prepare('INSERT INTO ud_prefs (owner_id, prefs_json, updated_at) VALUES (?, ?, ?)');
+      seed.run('legacy', JSON.stringify({ swipeActions: { left: ['star', 'snooze'], right: [] } }), now.toISOString());
+      seed.run('typed', JSON.stringify({ swipeLeft: 'move', swipeRight: 'delete' }), now.toISOString());
+      seed.run('mixed', JSON.stringify({
+        ...DEFAULT_PREFS, swipeRight: 'flag', swipeActions: { left: 'trash', right: 'markRead' },
+      }), now.toISOString());
+      expect(store.getPrefs('legacy')).toMatchObject({ swipeLeft: 'flag', swipeRight: 'none' });
+      expect(store.getPrefs('typed').swipeActions).toEqual({ left: 'move', right: 'trash' });
+      expect(store.getPrefs('mixed')).toMatchObject({
+        swipeLeft: 'delete', swipeRight: 'flag', swipeActions: { left: 'trash', right: 'star' },
+      });
+      expect(store.putPrefs('legacy', { theme: 'dark' }).swipeActions).toEqual({ left: ['star', 'snooze'], right: [] });
+    });
+
+    it('mirrors edits in either direction, preserving the secondary action and caller input', () => {
+      const swipeActions = { left: ['mark_read', 'pin'], right: ['star', 'trash'] };
+      const original = store.putPrefs('u1', { swipeActions });
+      expect(original).toMatchObject({ swipeLeft: 'read', swipeRight: 'flag' });
+      const saved = store.putPrefs('u1', { swipeLeft: 'delete', swipeRight: 'none' });
+      expect(saved.swipeActions).toEqual({ left: ['trash', 'pin'], right: ['none', 'trash'] });
+      expect(store.getPrefs('u1')).toEqual(saved);
+      expect(swipeActions).toEqual({ left: ['mark_read', 'pin'], right: ['star', 'trash'] });
+      expect(store.putPrefs('u1', { swipeRight: 'read' }).swipeActions.right).toEqual(['markRead', 'trash']);
+      expect(store.putPrefs('u1', { swipeActions: { left: 'archive', right: 'toggleRead' } })).toMatchObject({
+        swipeLeft: 'archive', swipeRight: 'read', swipeActions: { left: 'archive', right: 'toggleRead' },
+      });
+      expect(store.getPrefs('u2')).toEqual(DEFAULT_PREFS);
+    });
+
+    it('preserves disabled and unsupported legacy actions without falling through to a second action', () => {
+      for (const left of ['', 'off', [], ['none', 'trash'], ['pin', 'star'], 'future-action']) {
+        const saved = store.putPrefs('u1', { swipeActions: { left, right: 'markUnread' } });
+        expect(saved).toMatchObject({ swipeLeft: 'none', swipeRight: 'read' });
+        expect(store.getPrefs('u1').swipeActions.left).toEqual(left);
+      }
+    });
+
+    it('allows a typed disable to turn off a mobile-only primary without losing its secondary', () => {
+      store.putPrefs('u1', { swipeActions: { left: ['pin', 'archive'], right: 'star' } });
+      expect(store.getPrefs('u1').swipeActions.left).toEqual(['pin', 'archive']);
+      store.putPrefs('u1', { swipeLeft: 'none' });
+      expect(store.getPrefs('u1').swipeActions.left).toEqual(['none', 'archive']);
+    });
+
+    it('applies explicit typed changes over a stale alias and validates both before writing', () => {
+      const saved = store.putPrefs('u1', {
+        swipeLeft: 'snooze', swipeActions: { left: ['archive', 'star'], right: 'delete' },
+      });
+      expect(saved.swipeActions.left).toEqual(['snooze', 'star']);
+      expect(saved.swipeRight).toBe('delete');
+      expectUserDataError(() => store.putPrefs('u1', { swipeLeft: 'trash' } as never), 'INVALID_PREFS', 400);
+      expectUserDataError(() => store.putPrefs('u1', { swipeRight: 'markRead' } as never), 'INVALID_PREFS', 400);
+      expect(store.getPrefs('u1')).toEqual(saved);
     });
 
     it('does not let callers mutate the defaults', () => {

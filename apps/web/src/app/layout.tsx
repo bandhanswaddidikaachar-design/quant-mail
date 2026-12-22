@@ -9,6 +9,7 @@ import '../styles/auth.css';
 import '../styles/calendar.css';
 import '../styles/people.css';
 import '../styles/files.css';
+import '../styles/quanty.css';
 
 export const metadata: Metadata = {
   metadataBase: new URL('https://quantmail.in'),

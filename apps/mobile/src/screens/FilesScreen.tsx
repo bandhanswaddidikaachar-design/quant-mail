@@ -8,7 +8,7 @@ import { ActivityIndicator, FlatList, RefreshControl, ScrollView, Text, TextInpu
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { FileItem, FileKind, FileQuery, listFiles } from '../lib/api-files';
 import { Avatar } from '../components/people/Avatar';
-import { createMobileScrollChromeState, stepMobileScrollChrome, useScrollChrome } from '../lib/scroll-chrome';
+import { useTabScrollChrome } from '../lib/scroll-chrome';
 import { HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
 import { IconFilter, IconPaperclip, IconSearch, IconX } from '../components/calendar/icons';
 import { FileTypeIcon, formatBytes, formatFileDate, senderLabel } from '../components/files/FileParts';
@@ -87,35 +87,10 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showSort, setShowSort] = useState(false);
-  const { setChromeHidden } = useScrollChrome();
-  const scrollChromeRef = useRef(createMobileScrollChromeState());
   const requestId = useRef(0);
-  const chromeLocked = showSort || query.length > 0;
-
-  useEffect(() => {
-    if (chromeLocked) {
-      scrollChromeRef.current = createMobileScrollChromeState();
-      setChromeHidden(false);
-    }
-  }, [chromeLocked, setChromeHidden]);
-
-  useEffect(() => {
-    scrollChromeRef.current = createMobileScrollChromeState();
-    setChromeHidden(false);
-  }, [chip, setChromeHidden, sort]);
-
-  useEffect(() => () => setChromeHidden(false), [setChromeHidden]);
-
-  const handleScroll = useCallback(
-    (event: any) => {
-      const y = event?.nativeEvent?.contentOffset?.y ?? 0;
-      const next = stepMobileScrollChrome(scrollChromeRef.current, y, chromeLocked);
-      const changed = next.hidden !== scrollChromeRef.current.hidden;
-      scrollChromeRef.current = next;
-      if (changed) setChromeHidden(next.hidden);
-    },
-    [chromeLocked, setChromeHidden]
-  );
+  const inFlight = useRef(false);
+  const [searchFocused, setSearchFocused] = useState(false);
+  const scrollHandlers = useTabScrollChrome(showSort || searchFocused || !!query, `${chip}:${sort}`);
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 300);
@@ -134,9 +109,13 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
 
   const load = useCallback(
     async (mode: 'initial' | 'refresh') => {
+      if (mode === 'refresh') {
+        setRefreshing(true);
+        if (inFlight.current) return;
+      }
+      inFlight.current = true;
       const id = (requestId.current += 1);
       if (mode === 'initial') setLoading(true);
-      else setRefreshing(true);
       try {
         const res = await listFiles({ ...baseQuery(), offset: 0 });
         if (id !== requestId.current) return;
@@ -148,6 +127,7 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
         setError(errorText(e));
       } finally {
         if (id === requestId.current) {
+          inFlight.current = false;
           setLoading(false);
           setRefreshing(false);
         }
@@ -161,7 +141,7 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
   }, [load]);
 
   const loadMore = async () => {
-    if (loadingMore || loading || files.length >= total) return;
+    if (loadingMore || loading || refreshing || files.length >= total) return;
     const id = requestId.current;
     setLoadingMore(true);
     try {
@@ -219,6 +199,8 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
           style={styles.searchInput}
           value={query}
           onChangeText={setQuery}
+          onFocus={() => setSearchFocused(true)}
+          onBlur={() => setSearchFocused(false)}
           placeholder="Search files"
           placeholderTextColor={colors.muted}
           autoCapitalize="none"
@@ -250,41 +232,46 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
         </ScrollView>
       </View>
 
-      {loading || (error && files.length === 0) || files.length === 0 ? (
-        <StateView
-          loading={loading}
-          error={error}
-          onRetry={() => void load('initial')}
-          empty={!loading && !error}
-          emptyIcon={<IconPaperclip size={40} color={colors.muted} />}
-          emptyTitle={filtered ? 'No matching files' : 'No files yet'}
-          emptyHint={filtered ? 'Try a different search or type.' : 'Attachments you send and receive appear here.'}
-        />
-      ) : (
-        <FlatList
-          data={files}
-          keyExtractor={(f: FileItem) => f.id}
-          renderItem={renderItem}
-          keyboardShouldPersistTaps="handled"
-          onScroll={handleScroll}
-          scrollEventThrottle={16}
-          onEndReached={() => void loadMore()}
-          onEndReachedThreshold={0.5}
-          ListHeaderComponent={<Text style={styles.count}>{total === 1 ? '1 file' : `${total} files`}</Text>}
-          ListFooterComponent={
-            loadingMore ? (
-              <View style={{ padding: 16 }}>
-                <ActivityIndicator color={colors.accent} />
-              </View>
-            ) : (
-              <View style={{ height: 32 }} />
-            )
-          }
-          refreshControl={
-            <RefreshControl refreshing={refreshing} onRefresh={() => void load('refresh')} tintColor={colors.accent} />
-          }
-        />
-      )}
+      {error && files.length > 0 ? (
+        <TouchableOpacity onPress={() => void load('refresh')} accessibilityRole="button">
+          <Text style={{ padding: 12, color: colors.danger }}>Could not refresh. Tap to retry.</Text>
+        </TouchableOpacity>
+      ) : null}
+      <FlatList
+        data={files}
+        style={{ flex: 1 }}
+        contentContainerStyle={{ flexGrow: 1, paddingBottom: 80 }}
+        ListEmptyComponent={
+          <StateView
+            loading={loading}
+            error={error}
+            onRetry={() => void load('initial')}
+            empty={!loading && !error}
+            emptyIcon={<IconPaperclip size={40} color={colors.muted} />}
+            emptyTitle={filtered ? 'No matching files' : 'No files yet'}
+            emptyHint={filtered ? 'Try a different search or type.' : 'Attachments you send and receive appear here.'}
+          />
+        }
+        keyExtractor={(f: FileItem) => f.id}
+        renderItem={renderItem}
+        keyboardShouldPersistTaps="handled"
+        {...scrollHandlers}
+        onEndReached={() => void loadMore()}
+        onEndReachedThreshold={0.5}
+        ListHeaderComponent={files.length ? <Text style={styles.count}>{total === 1 ? '1 file' : `${total} files`}</Text> : null}
+        ListFooterComponent={
+          loadingMore ? (
+            <View style={{ padding: 16 }}>
+              <ActivityIndicator color={colors.accent} />
+            </View>
+          ) : (
+            <View style={{ height: 32 }} />
+          )
+        }
+        refreshControl={
+          <RefreshControl refreshing={refreshing} onRefresh={() => void load('refresh')} tintColor={colors.accent} />
+        }
+      />
 
       <OptionSheet<SortKey>
         visible={showSort}

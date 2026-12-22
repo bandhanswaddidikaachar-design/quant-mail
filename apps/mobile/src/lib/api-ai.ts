@@ -1,17 +1,16 @@
 import { apiClient } from './api-client';
+import { meetingEventId, meetingRequest, type MeetingEvent } from './quanty-actions';
+import {
+  cleanupRequest, normalizeQuantyChat, quantyRequest, verifiedCleanup,
+  type AiDetectedEvent, type AiFailure, type QuantyChatInput, type QuantyChatResult,
+  type QuantyCleanupResult, type QuantyCleanupSelection,
+} from './quanty-chat';
 
-export interface AiFailure {
-  ok: false;
-  code: 'AI_UNAVAILABLE' | 'AI_QUOTA_EXCEEDED' | string;
-  message: string;
-  retryAfter: number | null;
-}
-
-export interface AiDetectedEvent {
-  title: string;
-  dateHint: string;
-  startDate?: string;
-}
+export type {
+  AiDetectedEvent, AiFailure, QuantyBrief, QuantyChatDraft, QuantyChatInput, QuantyChatMessage,
+  QuantyChatResult, QuantyChatSource, QuantyChatSuccess, QuantyCleanupCandidate, QuantyCleanupResult,
+  QuantyCleanupSelection, QuantyIntent,
+} from './quanty-chat';
 
 export interface ThreadSummarySuccess {
   ok: true;
@@ -24,37 +23,6 @@ export interface ThreadSummarySuccess {
 export type ThreadSummaryResult =
   | ThreadSummarySuccess
   | (AiFailure & { detectedOtp?: string | null });
-
-export interface QuantyChatMessage {
-  role: 'user' | 'assistant';
-  content: string;
-}
-
-export interface QuantyChatSource {
-  kind: 'thread' | 'event' | 'file' | string;
-  id: string;
-  title: string;
-  subtitle?: string;
-}
-
-export interface QuantyChatDraft {
-  to?: string;
-  subject: string;
-  body: string;
-}
-
-export interface QuantyChatSuccess {
-  ok: true;
-  reply: string;
-  sources: QuantyChatSource[];
-  draft?: QuantyChatDraft;
-  detectedEvents: AiDetectedEvent[];
-  detectedOtp: string | null;
-  searchQuery?: string;
-  followUps: string[];
-}
-
-export type QuantyChatResult = QuantyChatSuccess | AiFailure;
 
 export interface AccountProviderInfo {
   id: string;
@@ -84,22 +52,25 @@ export async function summarizeThreadWithQuanty(threadId: string): Promise<Threa
   });
 }
 
-export async function chatWithQuanty(params: {
-  messages: QuantyChatMessage[];
-  activeThreadId?: string;
-  module?: string;
-}): Promise<QuantyChatResult> {
-  const body: Record<string, unknown> = { messages: params.messages };
-  if (params.activeThreadId) {
-    body.activeThreadId = params.activeThreadId;
-  }
-  if (params.module) {
-    body.module = params.module;
-  }
-  return apiClient.call<QuantyChatResult>('/v1/ai/chat', {
-    method: 'POST',
-    body,
-  });
+export async function chatWithQuanty(params: QuantyChatInput): Promise<QuantyChatResult> {
+  const body = quantyRequest(params);
+  if (!body) return { ok: false, code: 'INVALID_MESSAGES', message: 'Enter a message for Quanty.', retryAfter: null };
+  const response = await apiClient.call<unknown>('/v1/ai/chat', { method: 'POST', body });
+  return normalizeQuantyChat(response, body.intent);
+}
+
+export async function archiveQuantyCleanup(selection: QuantyCleanupSelection): Promise<QuantyCleanupResult> {
+  const body = cleanupRequest(selection);
+  const response = await apiClient.call<unknown>('/v1/ai/cleanup/archive', { method: 'POST', body });
+  return verifiedCleanup(response, body.threadIds);
+}
+
+let rpcId = 0;
+
+export async function createQuantyMeeting(event: MeetingEvent): Promise<string> {
+  const body = meetingRequest(event, ++rpcId);
+  const response = await apiClient.call<unknown>('/mcp', { method: 'POST', body });
+  return meetingEventId(response, body.id);
 }
 
 export async function buildSmartSearchWithQuanty(query: string): Promise<SmartSearchResult | AiFailure> {

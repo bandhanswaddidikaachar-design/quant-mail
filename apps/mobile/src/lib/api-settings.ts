@@ -4,11 +4,16 @@
  * callers surface errors and empty states themselves.
  */
 
-import { apiClient, AuthSessionResponse, UserProfile } from './api-client';
+import * as WebBrowser from 'expo-web-browser';
+import { apiClient, AuthSessionResponse, isApiError, UserProfile } from './api-client';
 import { storage } from './storage';
 import { unregisterPushNotifications } from './push';
 import { clearOfflineCache } from './offline-cache';
-import { Account, AccountProvider, Thread } from '../types';
+import { Account, Thread } from '../types';
+import {
+  MAILBOX_CALLBACK, mailboxBody, verifiedOAuthAccount, type MailboxConnectInput, type MailboxPreset, type OAuthProvider,
+} from './account-mapping';
+export type { MailboxConnectInput, MailboxServerConfig } from './account-mapping';
 
 // ============================================================================
 // Preferences
@@ -30,8 +35,8 @@ export interface NotificationPrefs {
 }
 
 export interface SwipeActionPrefs {
-  left: string[];
-  right: string[];
+  left: string | string[];
+  right: string | string[];
 }
 
 export type DensityPref = 'comfortable' | 'cozy' | 'compact';
@@ -215,80 +220,67 @@ export async function unblockSender(address: string): Promise<void> {
 // Connected mailboxes
 // ============================================================================
 
-export interface MailboxServerConfig {
-  host: string;
-  port: number;
-  secure: boolean;
-}
-
-export interface MailboxConnectInput {
-  provider: Extract<AccountProvider, 'GMAIL' | 'OUTLOOK' | 'IMAP'>;
-  email: string;
-  displayName?: string;
-  /** App password for Gmail/Outlook, or the mailbox password for IMAP. */
-  password: string;
-  username?: string;
-  imap?: MailboxServerConfig;
-  smtp?: MailboxServerConfig;
-}
-
 export interface MailboxTestResult {
   imap: { ok: boolean; error?: string };
   smtp: { ok: boolean; error?: string };
 }
 
-export const PROVIDER_PRESETS: Record<'GMAIL' | 'OUTLOOK', { imap: MailboxServerConfig; smtp: MailboxServerConfig }> = {
-  GMAIL: {
-    imap: { host: 'imap.gmail.com', port: 993, secure: true },
-    smtp: { host: 'smtp.gmail.com', port: 465, secure: true },
-  },
-  OUTLOOK: {
-    imap: { host: 'outlook.office365.com', port: 993, secure: true },
-    smtp: { host: 'smtp.office365.com', port: 587, secure: false },
-  },
-};
-
-function mailboxBody(input: MailboxConnectInput) {
-  const preset = input.provider === 'IMAP' ? undefined : PROVIDER_PRESETS[input.provider];
-  return {
-    provider: input.provider,
-    email: input.email.trim().toLowerCase(),
-    displayName: input.displayName?.trim() || input.email.trim(),
-    username: input.username?.trim() || input.email.trim().toLowerCase(),
-    password: input.password,
-    imap: input.imap ?? preset?.imap,
-    smtp: input.smtp ?? preset?.smtp,
-  };
+export async function getMailboxProviders(): Promise<MailboxPreset[]> {
+  const response = await apiClient.call<{ providers: MailboxPreset[] }>('/v1/accounts/providers');
+  if (!Array.isArray(response?.providers)) throw new Error('Mailbox providers unavailable.');
+  return response.providers;
 }
 
-export async function listAccounts(): Promise<Account[]> {
-  const res = await apiClient.call<{ accounts?: Account[] }>('/v1/accounts');
-  return Array.isArray(res?.accounts) ? res.accounts : [];
+export function listAccounts(): Promise<Account[]> {
+  return apiClient.getAccounts();
 }
 
-/** POST /v1/accounts/test -> { imap:{ok,error?}, smtp:{ok,error?} } */
-export async function testMailbox(input: MailboxConnectInput): Promise<MailboxTestResult> {
+export function testMailbox(input: MailboxConnectInput): Promise<MailboxTestResult> {
   return apiClient.call<MailboxTestResult>('/v1/accounts/test', { method: 'POST', body: mailboxBody(input) });
 }
 
-/** POST /v1/accounts -> { account } */
-export async function connectMailbox(input: MailboxConnectInput): Promise<Account> {
-  const res = await apiClient.call<{ account: Account }>('/v1/accounts', { method: 'POST', body: mailboxBody(input) });
-  return res.account;
+export function connectMailbox(input: MailboxConnectInput): Promise<Account> {
+  return apiClient.createAccount(mailboxBody(input));
 }
 
-export async function resumeAccount(accountId: string): Promise<Account | null> {
-  const res = await apiClient.call<{ account?: Account }>(`/v1/accounts/${encodeURIComponent(accountId)}/resume`, {
-    method: 'POST',
-  });
-  return res?.account ?? null;
+export function resumeAccount(accountId: string): Promise<Account | null> {
+  return apiClient.resumeAccount(accountId);
 }
 
-export async function syncAccount(accountId: string): Promise<{ syncedCount?: number; errors?: string[] }> {
-  return apiClient.call<{ syncedCount?: number; errors?: string[] }>(
-    `/v1/accounts/${encodeURIComponent(accountId)}/sync`,
-    { method: 'POST' }
+export function syncAccount(accountId: string) {
+  return apiClient.syncAccount(accountId);
+}
+
+export function needsReconnect(err: unknown): boolean {
+  return isApiError(err) && err.status === 409 && err.code === 'ACCOUNT_NEEDS_REAUTH';
+}
+
+export async function connectOAuthMailbox(provider: OAuthProvider): Promise<Account | null> {
+  const start = await apiClient.call<{ ok: boolean; provider: OAuthProvider; authUrl: string }>(
+    `/v1/accounts/oauth/${provider}/start`, { method: 'POST', body: { client: 'mobile' } },
   );
+  const origin = provider === 'google' ? 'https://accounts.google.com/' : 'https://login.microsoftonline.com/';
+  if (!start?.ok || start.provider !== provider || !start.authUrl?.startsWith(origin)) {
+    throw new Error('Unable to start mailbox authorization.');
+  }
+  const session = await WebBrowser.openAuthSessionAsync(start.authUrl, MAILBOX_CALLBACK);
+  if (session.type !== 'success') return null;
+  const accounts = await listAccounts();
+  const connected = verifiedOAuthAccount(session.url, provider, accounts);
+  if (!connected) throw new Error('Mailbox authorization was not confirmed.');
+  return connected;
+}
+
+export async function getMcpManifest(): Promise<string> {
+  const manifest = await apiClient.call<{ service: string; tools: unknown[] }>('/mcp');
+  if (!manifest?.service || !Array.isArray(manifest.tools)) throw new Error('Manifest unavailable.');
+  return JSON.stringify(manifest, null, 2);
+}
+
+export async function getPendingApprovalCount(): Promise<number> {
+  const response = await apiClient.call<{ pending: unknown[] }>('/v1/mcp/approvals');
+  if (!Array.isArray(response?.pending)) throw new Error('Approvals unavailable.');
+  return response.pending.length;
 }
 
 export async function disconnectAccount(accountId: string): Promise<void> {
@@ -429,7 +421,7 @@ export async function searchThreads(params: ThreadSearchParams): Promise<SearchT
       from: params.from?.trim() || undefined,
       label: params.label || undefined,
       unread: params.unread ? true : undefined,
-      hasAttachment: params.hasAttachment ? true : undefined,
+      hasAttachments: params.hasAttachment ? true : undefined,
       folder: params.folder || undefined,
       limit: params.limit ?? 30,
       offset: params.offset ?? 0,

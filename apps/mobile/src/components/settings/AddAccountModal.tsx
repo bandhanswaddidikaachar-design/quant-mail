@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import React, { useEffect, useRef, useState } from 'react';
+import { KeyboardAvoidingView, Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { CheckCircle, Eye, EyeOff, XCircle } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../../theme/ThemeProvider';
@@ -7,18 +7,24 @@ import { radii, spacing, typography } from '../../theme/spacing';
 import { Account } from '../../types';
 import {
   connectMailbox,
-  errorText,
+  connectOAuthMailbox,
+  getMailboxProviders,
   MailboxConnectInput,
   MailboxServerConfig,
   MailboxTestResult,
-  PROVIDER_PRESETS,
   testMailbox,
 } from '../../lib/api-settings';
+import { isApiError } from '../../lib/api-client';
+import type { MailboxPreset, OAuthProvider } from '../../lib/account-mapping';
 import { isValidEmail } from '../../lib/mail-utils';
 import { storage } from '../../lib/storage';
-import { InlineState, ObsidianSwitch, SettingsSection, SheetHeader } from './SettingsPrimitives';
+import { InlineState, SettingsSection, SheetHeader } from './SettingsPrimitives';
 
 export type AddAccountProvider = MailboxConnectInput['provider'];
+
+const PRESET_IDS: Record<AddAccountProvider, MailboxPreset['id']> = {
+  GMAIL: 'google', OUTLOOK: 'microsoft', ICLOUD: 'icloud', YAHOO: 'yahoo', IMAP: 'imap',
+};
 
 const PROVIDERS: { key: AddAccountProvider; label: string; hint: string }[] = [
   {
@@ -31,6 +37,8 @@ const PROVIDERS: { key: AddAccountProvider; label: string; hint: string }[] = [
     label: 'Outlook',
     hint: 'In your Microsoft account security settings, turn on two-step verification and create an app password.',
   },
+  { key: 'ICLOUD', label: 'iCloud', hint: 'Use an app-specific password from your Apple Account.' },
+  { key: 'YAHOO', label: 'Yahoo', hint: 'Generate an app password in Yahoo Account Security.' },
   {
     key: 'IMAP',
     label: 'IMAP / SMTP',
@@ -43,21 +51,21 @@ export interface AddAccountModalProps {
   onClose: () => void;
   onConnected: (account: Account) => void;
   initialProvider?: AddAccountProvider;
+  initialEmail?: string;
 }
 
 interface ServerFields {
   host: string;
   port: string;
-  secure: boolean;
 }
 
-const EMPTY_IMAP: ServerFields = { host: '', port: '993', secure: true };
-const EMPTY_SMTP: ServerFields = { host: '', port: '465', secure: true };
+const EMPTY_IMAP: ServerFields = { host: '', port: '993' };
+const EMPTY_SMTP: ServerFields = { host: '', port: '465' };
 
 function toServer(fields: ServerFields): MailboxServerConfig | null {
   const port = Number(fields.port);
   if (!fields.host.trim() || !Number.isInteger(port) || port <= 0 || port > 65535) return null;
-  return { host: fields.host.trim().toLowerCase(), port, secure: fields.secure };
+  return { host: fields.host.trim().toLowerCase(), port };
 }
 
 /** Adds the account to the local list and makes it active. */
@@ -72,10 +80,15 @@ export function AddAccountModal({
   onClose,
   onConnected,
   initialProvider = 'GMAIL',
+  initialEmail = '',
 }: AddAccountModalProps): React.ReactNode {
   const insets = useSafeAreaInsets();
   const styles = useStyles();
   const { colors } = useTheme();
+  const [presets, setPresets] = useState<MailboxPreset[]>([]);
+  const [presetError, setPresetError] = useState(false);
+  const [reload, setReload] = useState(0);
+  const generation = useRef(0);
   const [provider, setProvider] = useState<AddAccountProvider>(initialProvider);
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -89,12 +102,35 @@ export function AddAccountModal({
   const [testResult, setTestResult] = useState<MailboxTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const presetId = PRESET_IDS[provider];
+  const preset = presets.find((item) => item.id === presetId);
+  const oauth = presetId === 'google' || presetId === 'microsoft' ? presetId : null;
+
   useEffect(() => {
+    if (!visible) return;
+    let active = true;
+    setPresetError(false);
+    setPresets([]);
+    getMailboxProviders().then((list) => {
+      if (!active) return;
+      setPresets(list);
+      const custom = list.find((item) => item.id === 'imap');
+      if (custom) {
+        setImap((current) => current.host ? current : { ...current, port: String(custom.imapPort) });
+        setSmtp((current) => current.host ? current : { ...current, port: String(custom.smtpPort) });
+      }
+    }).catch(() => { if (active) setPresetError(true); });
+    return () => { active = false; };
+  }, [visible, reload]);
+
+  useEffect(() => {
+    setPassword('');
     if (visible) {
       setProvider(initialProvider);
-      setEmail('');
+      setEmail(initialEmail);
       setDisplayName('');
-      setPassword('');
+      setTesting(false);
+      setConnecting(false);
       setShowPassword(false);
       setUsername('');
       setImap(EMPTY_IMAP);
@@ -102,7 +138,8 @@ export function AddAccountModal({
       setTestResult(null);
       setError(null);
     }
-  }, [visible, initialProvider]);
+    return () => { generation.current++; };
+  }, [visible, initialProvider, initialEmail]);
 
   const invalidateTest = () => {
     setTestResult(null);
@@ -113,11 +150,9 @@ export function AddAccountModal({
     const address = email.trim().toLowerCase();
     if (!isValidEmail(address)) return 'Enter a valid email address.';
     if (!password) return provider === 'IMAP' ? 'Enter the mailbox password.' : 'Enter the app password.';
-    if (provider !== 'IMAP') {
-      return { provider, email: address, displayName: displayName.trim() || undefined, password };
-    }
-    const imapServer = toServer(imap);
-    const smtpServer = toServer(smtp);
+    if (provider !== 'IMAP' && (!preset?.imapHost || !preset.smtpHost)) return 'Server presets unavailable. Try again or choose IMAP.';
+    const imapServer = toServer(provider === 'IMAP' ? imap : { host: preset?.imapHost ?? '', port: String(preset?.imapPort) });
+    const smtpServer = toServer(provider === 'IMAP' ? smtp : { host: preset?.smtpHost ?? '', port: String(preset?.smtpPort) });
     if (!imapServer) return 'Enter a valid IMAP server and port.';
     if (!smtpServer) return 'Enter a valid SMTP server and port.';
     return {
@@ -137,44 +172,66 @@ export function AddAccountModal({
       setError(input);
       return;
     }
+    const current = generation.current;
     setTesting(true);
     setError(null);
     setTestResult(null);
     try {
       const result = await testMailbox(input);
+      if (current !== generation.current) return;
       if (!result?.imap || !result?.smtp) throw new Error('The server returned an incomplete test result.');
       setTestResult(result);
-    } catch (err) {
-      setError(errorText(err, 'Connection test failed.'));
+    } catch {
+      if (current === generation.current) setError('Connection test failed. Check the servers and your app password.');
     } finally {
-      setTesting(false);
+      if (current === generation.current) setTesting(false);
     }
   };
 
-  const connect = async () => {
-    const input = buildInput();
-    if (typeof input === 'string') {
-      setError(input);
-      return;
-    }
+  const finishConnect = async (authorize: () => Promise<Account | null>) => {
+    const current = generation.current;
     setConnecting(true);
     setError(null);
     try {
-      const account = await connectMailbox(input);
-      if (!account?.accountId) throw new Error('The server did not return the connected account.');
+      const account = await authorize();
+      if (!account || current !== generation.current) return;
+      if (account.status !== 'ACTIVE') throw new Error('Mailbox not connected.');
+      if (initialEmail && initialEmail.toLowerCase() !== account.email.toLowerCase()) {
+        setError('This is a different mailbox. Choose the original address to reconnect it.');
+        return;
+      }
+      setPassword('');
       await rememberConnectedAccount(account);
-      onConnected(account);
+      if (current === generation.current) onConnected(account);
     } catch (err) {
-      setError(errorText(err, 'Account could not be connected.'));
+      if (current !== generation.current) return;
+      if (isApiError(err) && err.status === 503 && err.code === 'OAUTH_NOT_CONFIGURED') {
+        setError('Not available on this server yet');
+      } else if (isApiError(err) && err.code === 'ACCOUNT_CONFLICT') {
+        setError('This address is already linked. Manage the existing mailbox in Accounts.');
+      } else {
+        setError('The server could not confirm the connection. Check your account and try again.');
+      }
     } finally {
-      setConnecting(false);
+      if (current === generation.current) setConnecting(false);
     }
+  };
+
+  const authorize = (id: OAuthProvider) => {
+    setPassword('');
+    invalidateTest();
+    void finishConnect(() => connectOAuthMailbox(id));
+  };
+
+  const connect = () => {
+    const input = buildInput();
+    if (typeof input === 'string') return setError(input);
+    void finishConnect(() => connectMailbox(input));
   };
 
   const testPassed = !!testResult?.imap.ok && !!testResult?.smtp.ok;
   const busy = testing || connecting;
   const active = PROVIDERS.find((p) => p.key === provider) ?? PROVIDERS[0];
-  const preset = provider === 'IMAP' ? null : PROVIDER_PRESETS[provider];
 
   const renderServer = (
     title: string,
@@ -214,18 +271,6 @@ export function AddAccountModal({
           accessibilityLabel={`${title} port`}
         />
       </View>
-      <View style={styles.switchRow}>
-        <Text style={styles.switchLabel}>Use SSL/TLS</Text>
-        <ObsidianSwitch
-          value={fields.secure}
-          onValueChange={(secure) => {
-            onChange({ ...fields, secure });
-            invalidateTest();
-          }}
-          disabled={busy}
-          accessibilityLabel={`${title} SSL`}
-        />
-      </View>
     </View>
   );
 
@@ -239,7 +284,7 @@ export function AddAccountModal({
           <XCircle size={16} color={colors.danger} />
         )}
         <Text style={[styles.checkText, { color: result.ok ? colors.success : colors.danger }]}>
-          {label}: {result.ok ? 'connected' : result.error || 'failed'}
+          {label}: {result.ok ? 'connected' : 'failed'}
         </Text>
       </View>
     );
@@ -247,9 +292,9 @@ export function AddAccountModal({
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <View style={[styles.container, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={[styles.container, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
         <SheetHeader
-          title="Add account"
+          title={initialEmail ? 'Reconnect account' : 'Add account'}
           onClose={onClose}
           actionLabel="Connect"
           onAction={connect}
@@ -268,6 +313,9 @@ export function AddAccountModal({
                   key={item.key}
                   style={[styles.segmentItem, selected && styles.segmentItemActive]}
                   onPress={() => {
+                    setPassword('');
+                    setShowPassword(false);
+                    setUsername('');
                     setProvider(item.key);
                     invalidateTest();
                   }}
@@ -280,7 +328,16 @@ export function AddAccountModal({
               );
             })}
           </View>
-          <Text style={styles.hint}>{active.hint}</Text>
+          {oauth ? (
+            <TouchableOpacity style={styles.connectButton} onPress={() => authorize(oauth)} disabled={busy} accessibilityRole="button">
+              <Text style={styles.connectText}>Continue with {oauth === 'google' ? 'Google' : 'Microsoft'}</Text>
+            </TouchableOpacity>
+          ) : null}
+          {error ? <InlineState error={error} /> : null}
+          {presetError && provider !== 'IMAP' ? (
+            <InlineState error="Could not load server presets." onRetry={() => setReload((n) => n + 1)} />
+          ) : null}
+          <Text style={styles.hint}>{oauth ? 'Or use an app password. ' : ''}{active.hint}</Text>
 
           <SettingsSection>
             <View style={styles.form}>
@@ -371,7 +428,7 @@ export function AddAccountModal({
             </SettingsSection>
           ) : preset ? (
             <Text style={styles.hint}>
-              Servers: {preset.imap.host}:{preset.imap.port} (IMAP) and {preset.smtp.host}:{preset.smtp.port} (SMTP)
+              Servers: {preset.imapHost}:{preset.imapPort} (IMAP) and {preset.smtpHost}:{preset.smtpPort} (SMTP)
             </Text>
           ) : null}
 
@@ -395,8 +452,6 @@ export function AddAccountModal({
             </View>
           ) : null}
 
-          {error ? <InlineState error={error} /> : null}
-
           {testPassed ? (
             <TouchableOpacity
               style={[styles.connectButton, busy && styles.disabled]}
@@ -409,7 +464,7 @@ export function AddAccountModal({
             </TouchableOpacity>
           ) : null}
         </ScrollView>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }
@@ -419,11 +474,12 @@ const useStyles = makeStyles((c) => ({
   content: { padding: spacing.base, gap: spacing.md },
   segment: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     backgroundColor: c.surface,
     borderRadius: radii.md,
     padding: spacing.xxs,
   },
-  segmentItem: { flex: 1, minHeight: 36, borderRadius: radii.sm, alignItems: 'center', justifyContent: 'center' },
+  segmentItem: { flexGrow: 1, minWidth: 78, minHeight: 44, borderRadius: radii.sm, alignItems: 'center', justifyContent: 'center' },
   segmentItemActive: { backgroundColor: c.background, borderWidth: 1, borderColor: c.border },
   segmentText: { fontSize: typography.fontSizes.sm, color: c.textSecondary, fontWeight: typography.fontWeights.medium },
   segmentTextActive: { color: c.text, fontWeight: typography.fontWeights.semibold },
@@ -461,8 +517,6 @@ const useStyles = makeStyles((c) => ({
   serverRow: { flexDirection: 'row', gap: spacing.sm },
   hostInput: { flex: 1 },
   portInput: { width: 84 },
-  switchRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: spacing.xs },
-  switchLabel: { fontSize: typography.fontSizes.sm, color: c.text },
   testButton: {
     minHeight: 44,
     borderRadius: radii.md,

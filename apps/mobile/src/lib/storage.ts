@@ -5,6 +5,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Account, Thread, Folder } from '../types';
+import { mapAccount } from './account-mapping';
 
 export const STORAGE_KEYS = {
   ACCOUNTS: 'quantmail:accounts',
@@ -92,7 +93,9 @@ export class StorageClient {
     const raw = await this.getItem(STORAGE_KEYS.ACCOUNTS);
     if (!raw) return [];
     try {
-      return JSON.parse(raw) as Account[];
+      // Older versions cached the server wire shape rather than the native model.
+      const accounts: unknown = JSON.parse(raw);
+      return Array.isArray(accounts) ? accounts.map(mapAccount) : [];
     } catch {
       return [];
     }
@@ -102,7 +105,7 @@ export class StorageClient {
    * Saves updated Accounts to storage.
    */
   async saveAccounts(accounts: Account[]): Promise<void> {
-    await this.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(accounts));
+    await this.setItem(STORAGE_KEYS.ACCOUNTS, JSON.stringify(accounts.map(mapAccount)));
   }
 
   /**

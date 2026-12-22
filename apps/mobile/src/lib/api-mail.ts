@@ -48,7 +48,7 @@ export interface MailPrefs {
   hideSignatures?: boolean;
   sidebarHidden?: boolean;
   hoverActions?: string[];
-  swipeActions?: { left?: string[]; right?: string[] };
+  swipeActions?: { left?: string | string[]; right?: string | string[] };
   undoSendSeconds?: number;
   [key: string]: unknown;
 }
@@ -92,7 +92,7 @@ export async function listThreads(query: ThreadListQuery): Promise<LabeledThread
     label: query.label,
     from: query.from && query.from.trim() ? query.from.trim() : undefined,
     unread: query.unread ? true : undefined,
-    hasAttachment: query.hasAttachment ? true : undefined,
+    hasAttachments: query.hasAttachment ? true : undefined,
     limit: query.limit ?? 50,
     offset: query.offset ?? 0,
   };

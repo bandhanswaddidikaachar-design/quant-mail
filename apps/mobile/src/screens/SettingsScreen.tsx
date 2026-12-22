@@ -5,7 +5,7 @@
  * failures inline; nothing is faked locally.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -19,6 +19,8 @@ import {
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useFocusEffect, useNavigation } from '@react-navigation/native';
+import { canSyncAccount, syncSummary } from '../lib/account-mapping';
 import {
   Bell,
   Calendar,
@@ -37,6 +39,7 @@ import {
   Shield,
   ShieldCheck,
   Sliders,
+  Sparkles,
   SquarePen,
   Tag,
   UserPlus,
@@ -54,7 +57,10 @@ import {
   exportData,
   fetchMe,
   fetchPrefs,
+  getMcpManifest,
+  getPendingApprovalCount,
   listAccounts,
+  needsReconnect,
   logout,
   NotificationMode,
   Prefs,
@@ -103,6 +109,7 @@ type SheetName =
   | 'feedback'
   | 'addAccount'
   | 'accounts'
+  | 'manifest'
   | 'server'
   | null;
 
@@ -137,10 +144,9 @@ export function providerLabel(provider: AccountProvider): string {
 
 function accountSubtitle(account: Account): string {
   const provider = providerLabel(account.provider);
-  if (account.status === 'ERROR') return `${provider} · Needs attention`;
-  if (account.status === 'PAUSED') return `${provider} · Paused`;
-  if (account.status === 'SYNCING') return `${provider} · Syncing`;
-  return provider;
+  const status = account.needsReauth ? 'Needs reconnect' : account.status === 'ERROR' ? 'Sync error'
+    : account.status === 'PAUSED' ? 'Disconnected' : account.status === 'SYNCING' ? 'Syncing' : '';
+  return [provider, status, account.provider === 'QUANT_MOX' ? '' : syncSummary(account)].filter(Boolean).join(' · ');
 }
 
 function undoLabel(seconds: number): string {
@@ -156,6 +162,10 @@ export const SettingsScreen: React.FC = () => {
   const styles = useStyles();
   const { colors, prefs: themePrefs } = useTheme();
 
+  const navigation = useNavigation<any>();
+  const [manifest, setManifest] = useState<string | null>(null);
+  const [pending, setPending] = useState<number | null>(null);
+  const [mcpLoading, setMcpLoading] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountIdState] = useState<string | null>(null);
@@ -213,8 +223,8 @@ export const SettingsScreen: React.FC = () => {
         const list = accountsRes.value;
         setAccounts(list);
         await storage.saveAccounts(list);
-        if (!list.some((a) => a.accountId === activeId)) {
-          const nextId = list[0]?.accountId ?? null;
+        if (activeId !== 'all' && !list.some((a) => a.accountId === activeId)) {
+          const nextId = list.find((row) => row.status !== 'PAUSED')?.accountId ?? null;
           await storage.setActiveAccountId(nextId);
           setActiveAccountIdState(nextId);
         }
@@ -242,9 +252,18 @@ export const SettingsScreen: React.FC = () => {
     }
   }, []);
 
-  useEffect(() => {
-    load('initial');
-  }, [load]);
+  const loadMcp = useCallback(async () => {
+    setMcpLoading(true);
+    const [tools, approvals] = await Promise.allSettled([getMcpManifest(), getPendingApprovalCount()]);
+    setManifest(tools.status === 'fulfilled' ? tools.value : null);
+    setPending(approvals.status === 'fulfilled' ? approvals.value : null);
+    setMcpLoading(false);
+  }, []);
+
+  useFocusEffect(useCallback(() => {
+    void load('initial');
+    void loadMcp();
+  }, [load, loadMcp]));
 
   const closeSheet = () => setSheet(null);
 
@@ -261,19 +280,27 @@ export const SettingsScreen: React.FC = () => {
   // --------------------------------------------------------------------------
 
   const switchAccount = async (account: Account) => {
-    if (switchingId || account.accountId === activeAccount?.accountId) return;
+    if (switchingId) return;
+    if (account.needsReauth || account.status === 'PAUSED') return setSheet('accounts');
+    if (account.accountId === activeAccount?.accountId) return;
     setSwitchingId(account.accountId);
     setAccountNotice(null);
     try {
       await storage.setActiveAccountId(account.accountId);
       setActiveAccountIdState(account.accountId);
       try {
-        const resumed = await resumeAccount(account.accountId);
+        const resumed = canSyncAccount(account) ? await resumeAccount(account.accountId) : null;
         if (resumed) {
           setAccounts((prev) => prev.map((a) => (a.accountId === resumed.accountId ? { ...a, ...resumed } : a)));
         }
       } catch (err) {
-        setAccountNotice(`Switched to ${account.email}, but sync could not resume: ${errorText(err)}`);
+        if (needsReconnect(err)) {
+          setAccounts((prev) => prev.map((row) => row.accountId === account.accountId
+            ? { ...row, needsReauth: true, status: 'NEEDS_REAUTH' } : row));
+          setAccountNotice('Needs reconnect. Open Manage accounts to reconnect this mailbox.');
+        } else {
+          setAccountNotice(`Switched to ${account.email}, but sync could not resume.`);
+        }
       }
     } catch (err) {
       setAccountNotice(errorText(err, 'Could not switch accounts.'));
@@ -493,7 +520,7 @@ export const SettingsScreen: React.FC = () => {
               onPress={() => switchAccount(account)}
               disabled={switchingId !== null}
               isLast={isLast}
-              accessibilityHint={isActive ? 'Active mailbox' : 'Makes this the active mailbox'}
+              accessibilityHint={account.needsReauth ? 'Manage accounts to reconnect' : isActive ? 'Active mailbox' : 'Makes this the active mailbox'}
               rightElement={
                 switchingId === account.accountId ? (
                   <ActivityIndicator size="small" color={colors.muted} />
@@ -513,7 +540,7 @@ export const SettingsScreen: React.FC = () => {
         <SettingsRow
           icon={<UserPlus size={18} color={iconColor} />}
           label="Add account"
-          subtitle="Gmail, IMAP or any other mailbox"
+          subtitle="Gmail, Outlook, iCloud, Yahoo or IMAP"
           onPress={() => setSheet('addAccount')}
           showChevron
           isLast={isLast}
@@ -532,6 +559,24 @@ export const SettingsScreen: React.FC = () => {
           showChevron
           isLast={isLast}
         />
+      ),
+    },
+  ];
+
+  const quantyItems: Item[] = [
+    {
+      id: 'quantyChat', keys: ['ask quanty', 'chat', 'assistant'],
+      render: (isLast) => (
+        <SettingsRow icon={<Sparkles size={18} color={iconColor} />} label="Open Quanty chat"
+          onPress={() => navigation.navigate('Mail', { openQuanty: true })} showChevron isLast={isLast} />
+      ),
+    },
+    {
+      id: 'manifest', keys: ['mcp', 'manifest', 'tools', 'pending approvals'],
+      render: (isLast) => (
+        <SettingsRow icon={<Server size={18} color={iconColor} />} label="MCP manifest"
+          subtitle={`Pending approvals: ${mcpLoading ? 'Checking…' : pending ?? 'Unavailable'} · Read-only`}
+          onPress={() => { setSheet('manifest'); if (!mcpLoading) void loadMcp(); }} showChevron isLast={isLast} />
       ),
     },
   ];
@@ -815,6 +860,7 @@ export const SettingsScreen: React.FC = () => {
 
   const sections = [
     group('accounts', 'Accounts', accountItems, 'Tap an address to make it your active mailbox.'),
+    group('quanty', 'Quanty & AI', quantyItems),
     group('mail', 'Mail', mailItems),
     group('calendar', 'Calendar', calendarItems),
     group('display', 'Display', displayItems),
@@ -830,7 +876,7 @@ export const SettingsScreen: React.FC = () => {
         contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + spacing.huge }]}
         keyboardShouldPersistTaps="handled"
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={() => load('refresh')} tintColor={colors.muted} />
+          <RefreshControl refreshing={refreshing} onRefresh={() => { void load('refresh'); void loadMcp(); }} tintColor={colors.muted} />
         }
       >
         <Text style={styles.title} accessibilityRole="header">
@@ -959,6 +1005,23 @@ export const SettingsScreen: React.FC = () => {
           onClose={closeAccountManager}
           onAccountChanged={(account) => setActiveAccountIdState(account?.accountId ?? null)}
         />
+      </Modal>
+
+      <Modal visible={sheet === 'manifest'} animationType="slide" presentationStyle="pageSheet" onRequestClose={closeSheet}>
+        <View style={[styles.sheet, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
+          <SheetHeader title="MCP manifest" onClose={closeSheet} />
+          <ScrollView contentContainerStyle={[styles.sheetContent, { paddingBottom: insets.bottom + spacing.xxl }]}>
+            <Text style={styles.fieldLabel}>Pending approvals: {mcpLoading ? 'Checking…' : pending ?? 'Unavailable'}</Text>
+            {mcpLoading ? <InlineState loading /> : (
+              <>
+                {manifest === null || pending === null ? (
+                  <InlineState error={manifest === null ? 'Manifest unavailable.' : 'Approvals unavailable.'} onRetry={loadMcp} />
+                ) : null}
+                {manifest ? <Text selectable style={styles.helpText}>{manifest}</Text> : null}
+              </>
+            )}
+          </ScrollView>
+        </View>
       </Modal>
 
       <Modal visible={sheet === 'server'} animationType="slide" presentationStyle="pageSheet" onRequestClose={closeSheet}>

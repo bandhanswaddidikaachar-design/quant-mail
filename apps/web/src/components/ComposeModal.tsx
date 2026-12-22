@@ -53,6 +53,8 @@ export interface ComposeAttachment {
 }
 
 export interface ComposePrefill {
+  accountId?: string;
+  from?: string;
   to?: string[];
   cc?: string[];
   bcc?: string[];
@@ -468,6 +470,7 @@ export default function ComposeModal({
   /** True when autosave created the draft, so Discard should delete it. */
   const autoCreatedRef = useRef(false);
   const autosavingRef = useRef(false);
+  const draftScope = useRef<AbortController | null>(null);
   const [autosavedAt, setAutosavedAt] = useState<Date | null>(null);
   const undoSecondsRef = useRef<number | null>(null);
   const savedRange = useRef<Range | null>(null);
@@ -517,6 +520,8 @@ export default function ComposeModal({
     if (!open) return;
     touchedRef.current = false;
     dirtyRef.current = false;
+    const scope = new AbortController();
+    draftScope.current = scope;
     draftIdRef.current = prefill?.draftId;
     autoCreatedRef.current = false;
     setAutosavedAt(null);
@@ -524,7 +529,10 @@ export default function ComposeModal({
     setTo(prefill?.to ?? []);
     setCc(prefill?.cc ?? []);
     setBcc(prefill?.bcc ?? []);
-    setFrom(defaultFrom || accounts[0]?.email || '');
+    const prefillFrom =
+      prefill?.from ||
+      (prefill?.accountId ? accounts.find((account) => account.accountId === prefill.accountId)?.email : undefined);
+    setFrom(prefillFrom || defaultFrom || accounts[0]?.email || '');
     setSubject(prefill?.subject ?? '');
     setBodyText(prefill?.body ?? '');
     setAttachments(prefill?.attachments ?? []);
@@ -567,6 +575,7 @@ export default function ComposeModal({
       });
     return () => {
       cancelled = true;
+      scope.abort();
     };
     // `accounts` is read only for the initial From value.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -643,8 +652,13 @@ export default function ComposeModal({
     };
     if (html) payload.htmlBody = html;
     const chosen = accounts.find((account) => account.email === payload.from);
-    if (chosen && payload.from !== defaultFrom) payload.accountId = chosen.accountId;
+    if (chosen && (payload.from !== defaultFrom || prefill?.threadId || prefill?.accountId || prefill?.draftId)) {
+      payload.accountId = chosen.accountId;
+    } else if (prefill?.accountId && accounts.some((account) => account.accountId === prefill.accountId)) {
+      payload.accountId = prefill.accountId;
+    }
     if (importance !== 'normal') payload.importance = importance;
+    if (prefill?.threadId) payload.threadId = prefill.threadId;
     if ((prefill?.inReplyTo ?? '') !== '') payload.inReplyTo = prefill?.inReplyTo;
     if (prefill?.references && prefill.references.length > 0) payload.references = prefill.references;
     if (draftIdRef.current) payload.draftId = draftIdRef.current;
@@ -738,7 +752,7 @@ export default function ComposeModal({
             inReplyTo: payload.inReplyTo,
             references: payload.references,
             draftId: payload.draftId,
-            threadId: prefill?.threadId,
+            threadId: payload.threadId,
             attachments: payload.attachments,
           },
         });
@@ -755,20 +769,25 @@ export default function ComposeModal({
       inFlightRef.current = false;
       setSending(false);
     }
-  }, [buildPayload, onClose, onSent, prefill?.threadId, sending]);
+  }, [buildPayload, onClose, onSent, sending]);
 
   sendRef.current = () => {
     void handleSend();
   };
 
+  const rememberDraft = useCallback((id: string) => {
+    draftIdRef.current = id;
+    autoCreatedRef.current = true;
+  }, []);
+
   const handleDraft = useCallback(async () => {
-    if (sending || inFlightRef.current) return;
+    if (sending || inFlightRef.current || autosavingRef.current) return;
     const payload = buildPayload();
     inFlightRef.current = true;
     setSending(true);
     setError(null);
     try {
-      await saveDraft(draftIdRef.current, payload);
+      await saveDraft(draftIdRef.current, payload, { signal: draftScope.current?.signal, onCreated: rememberDraft });
       onSent('Saved to Drafts');
       onClose();
     } catch (cause) {
@@ -777,7 +796,7 @@ export default function ComposeModal({
       inFlightRef.current = false;
       setSending(false);
     }
-  }, [buildPayload, onClose, onSent, sending]);
+  }, [buildPayload, onClose, onSent, rememberDraft, sending]);
 
   /* Draft autosave: every 5 s while there are unsaved edits. */
   useEffect(() => {
@@ -793,24 +812,19 @@ export default function ComposeModal({
       const existing = draftIdRef.current;
       // Autosave never schedules; the scheduled time is applied on Send only.
       delete payload.scheduledAt;
-      saveDraft(existing, payload)
-        .then((draft) => {
-          if (!existing && draft?.draftId) {
-            draftIdRef.current = draft.draftId;
-            autoCreatedRef.current = true;
-          }
-          setAutosavedAt(new Date());
-        })
+      const signal = draftScope.current?.signal;
+      saveDraft(existing, payload, { signal, onCreated: rememberDraft })
+        .then(() => setAutosavedAt(new Date()))
         .catch(() => {
-          // Retry on the next tick.
-          dirtyRef.current = true;
+          // Retry on the next tick, but never against a different prefill.
+          if (!signal?.aborted) dirtyRef.current = true;
         })
         .finally(() => {
           autosavingRef.current = false;
         });
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [buildPayload, open, sending]);
+  }, [buildPayload, open, rememberDraft, sending]);
 
   const handleDiscard = useCallback(() => {
     const draftId = draftIdRef.current;

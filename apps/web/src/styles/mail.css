@@ -493,6 +493,29 @@
 
   .focus-filter-sticky {
     padding: 7px 10px;
+    transition: transform 180ms cubic-bezier(.2, .8, .2, 1);
+  }
+
+  .list[data-chrome-hidden='true'] .focus-filter-sticky:not(:focus-within) {
+    transform: translateY(-100%);
+    pointer-events: none;
+  }
+
+  /* Keep the scrollport and its overflow constant across chrome transitions. */
+  .qm-suite[data-module='mail'] .qm-tabbar,
+  .qm-suite[data-module='mail'] .qm-fab {
+    transition-property: transform;
+    will-change: transform;
+  }
+
+  .qm-suite[data-module='mail'][data-chrome-hidden='true'] .qm-tabbar,
+  .qm-suite[data-module='mail'][data-chrome-hidden='true'] .qm-fab,
+  .qm-suite[data-module='mail'][data-chrome-hidden='true'] .qm-fab .qm-fab-label {
+    opacity: 1;
+  }
+
+  .qm-suite[data-module='mail'][data-chrome-hidden='true'] .qm-fab {
+    transform: translateY(calc(100% + var(--tabbar-h) + 24px + env(safe-area-inset-bottom, 0px)));
   }
 
   .focus-filter-bar .focus-tabs {
@@ -964,8 +987,8 @@
     scrollbar-width: none;
     padding: 0 24px 2px 2px;
     gap: 5px;
-    -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 24px), transparent 100%);
-    mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 24px), transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, var(--text) 0%, var(--text) calc(100% - 24px), transparent 100%);
+    mask-image: linear-gradient(to right, var(--text) 0%, var(--text) calc(100% - 24px), transparent 100%);
   }
   .list-head > .filter-bar::-webkit-scrollbar {
     display: none;
@@ -1800,10 +1823,51 @@
 
 /* Mobile swipe actions & pull-to-refresh --------------------------- */
 
+.list-scroll {
+  position: relative;
+  overscroll-behavior-y: none;
+}
+
+.list-refresh-error {
+  align-items: center;
+  margin: 8px 12px;
+  overflow-wrap: anywhere;
+}
+
+.list-refresh-error .btn {
+  margin-left: auto;
+  flex: none;
+}
+
 .thread-swipe-wrap {
   position: relative;
   overflow: hidden;
   background: var(--obsidian);
+  touch-action: pan-y pinch-zoom;
+}
+
+/* A pinned chooser must be able to extend beyond the swiped row. */
+.thread-swipe-wrap.menu-open {
+  overflow: visible;
+  z-index: 7;
+}
+
+.row-actions.swipe-menu {
+  padding: 0;
+  border: 0;
+}
+
+.row-actions.swipe-menu > .row-act {
+  display: none;
+}
+
+.row-actions.swipe-menu .row-menu {
+  max-height: min(320px, 55dvh);
+  overscroll-behavior: contain;
+}
+
+.row-actions.swipe-menu .batch-menu-item {
+  min-height: 44px;
 }
 
 .thread-swipe-wrap > .thread-row {
@@ -1811,11 +1875,11 @@
   z-index: 1;
   background: var(--obsidian);
   transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
 }
 
 .thread-swipe-wrap > .thread-row.is-swiping {
   transition: none;
+  will-change: transform;
 }
 
 .swipe-bg {
@@ -1823,41 +1887,48 @@
   inset: 0;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 20px;
-  font-size: 13px;
+  gap: 5px;
+  padding: 0 8px;
+  font-size: 12px;
   font-weight: 600;
-  color: #ffffff;
+  color: var(--text);
+  background: var(--accent-soft);
   pointer-events: none;
 }
 
-.swipe-bg-right {
-  justify-content: flex-start;
-  background: #1d4ed8;
-}
-
-.swipe-bg-right.ready {
-  background: #2563eb;
-}
-
 .swipe-bg-left {
-  justify-content: flex-end;
-  background: #047857;
+  flex-direction: row-reverse;
 }
 
-.swipe-bg-left.ready {
-  background: #059669;
+.swipe-bg[data-action='archive'] {
+  background: var(--ok-soft);
 }
 
-.swipe-bg-left.danger {
-  background: #b91c1c;
+.swipe-bg[data-action='trash'] {
+  background: var(--danger-soft);
 }
 
-.swipe-bg-left.danger.ready {
-  background: #dc2626;
+.swipe-bg.ready {
+  background: var(--brand);
+  color: var(--brand-text);
+}
+
+.swipe-bg.ready[data-action='archive'] {
+  background: var(--ok);
+  color: var(--obsidian);
+}
+
+.swipe-bg.ready[data-action='trash'] {
+  background: var(--danger);
+  color: var(--obsidian);
 }
 
 .ptr-indicator {
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 8;
+  min-height: 44px;
+  pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1880,6 +1951,12 @@
 
 @media (prefers-reduced-motion: reduce) {
   .thread-swipe-wrap > .thread-row,
+  .focus-filter-sticky,
+  .batch-menu.row-menu {
+    transition: none;
+    animation: none;
+  }
+
   .ptr-spin,
   .thread-avatar,
   .list-head,

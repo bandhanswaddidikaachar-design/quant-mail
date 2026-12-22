@@ -163,13 +163,14 @@ export function StateView(props: {
 
 export function Fab(props: { onPress: () => void; label: string; bottom?: number }): React.ReactElement {
   const styles = useStyles();
-  const { chromeAnim } = useScrollChrome();
+  const { chromeAnim, tabBarHeight } = useScrollChrome();
+  const insets = useSafeAreaInsets();
   const translateY = chromeAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [0, 44],
+    outputRange: [0, Math.max(0, tabBarHeight - insets.bottom)],
   });
   return (
-    <rn.Animated.View style={{ position: 'absolute', right: 20, bottom: props.bottom ?? 20, transform: [{ translateY }] }}>
+    <rn.Animated.View style={{ position: 'absolute', right: 20, bottom: (props.bottom ?? 20) + tabBarHeight, transform: [{ translateY }] }}>
       <TouchableOpacity
         style={[styles.fab, { position: 'relative', right: 0, bottom: 0 }]}
         onPress={props.onPress}

@@ -26,6 +26,7 @@ import {
   DomainDnsRecord,
 } from '../types';
 import { storage } from './storage';
+import { mapAccount, mapSyncResult, type AccountSyncResult } from './account-mapping';
 
 /** Production API origin used when no custom server URL is saved. */
 export const DEFAULT_API_BASE_URL = 'https://api.quantmail.in';
@@ -324,7 +325,8 @@ export class ApiClient {
     const res = await this.request<{ accounts: Account[] }>('/v1/accounts', {
       params: ownerId ? { ownerId } : undefined,
     });
-    return res.accounts ?? [];
+    if (!Array.isArray(res?.accounts)) throw new Error('Incomplete mailbox list.');
+    return res.accounts.map(mapAccount);
   }
 
   async createAccount(input: AccountCreateInput, ownerId?: string): Promise<Account> {
@@ -335,14 +337,31 @@ export class ApiClient {
         ...input,
       },
     });
-    return res.account;
+    return mapAccount(res.account);
   }
 
-  async syncAccount(accountId: string, ownerId?: string): Promise<{ syncedCount: number; errors?: string[] }> {
-    return this.request<{ syncedCount: number; errors?: string[] }>(`/v1/accounts/${accountId}/sync`, {
+  async syncAccount(accountId: string, ownerId?: string): Promise<AccountSyncResult> {
+    return this.runAccountSync(accountId, 'sync', ownerId);
+  }
+
+  async resumeAccount(accountId: string): Promise<Account | null> {
+    const result = await this.runAccountSync(accountId, 'resume');
+    return result.account ?? null;
+  }
+
+  private async runAccountSync(accountId: string, operation: 'resume' | 'sync', ownerId?: string): Promise<AccountSyncResult> {
+    const response = await this.request<unknown>(`/v1/accounts/${encodeURIComponent(accountId)}/${operation}`, {
       method: 'POST',
       body: { ownerId: ownerId ?? this.ownerId },
     });
+    const result = mapSyncResult(response, accountId);
+    if (!result.ok) {
+      if (result.errors?.includes('ACCOUNT_NEEDS_REAUTH')) {
+        throw new ApiError('Reconnect this mailbox.', 409, 'ACCOUNT_NEEDS_REAUTH');
+      }
+      throw new ApiError('Mailbox sync failed.', 502, result.errors?.[0] ?? 'SYNC_FAILED');
+    }
+    return result;
   }
 
   async deleteAccount(accountId: string, ownerId?: string): Promise<void> {
@@ -364,7 +383,7 @@ export class ApiClient {
       category: filters.category,
       focus: filters.focus,
       q: filters.q,
-      unreadOnly: filters.unreadOnly,
+      unread: filters.unreadOnly,
       flaggedOnly: filters.flaggedOnly,
       limit: filters.limit ?? 50,
       offset: filters.offset ?? 0,

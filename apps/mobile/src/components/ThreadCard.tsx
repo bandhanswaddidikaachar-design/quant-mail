@@ -1,4 +1,4 @@
-﻿import React, { useEffect, useMemo, useRef } from 'react';
+﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   Check,
@@ -25,68 +25,8 @@ import {
   threadSenderName,
 } from '../lib/mail-utils';
 import { FlagIcon, MailOpenIcon, PinIcon, PinOffIcon } from './mail-icons';
-
-export type ThreadAction = 'toggleRead' | 'toggleFlag' | 'togglePin' | 'archive' | 'trash' | 'snooze';
-
-export interface SwipePrefs {
-  left: ThreadAction | null;
-  right: ThreadAction | null;
-}
-
-export const SWIPE_PREFS_KEY = 'quantmail.swipePrefs';
-
-export const DEFAULT_SWIPE_PREFS: SwipePrefs = { left: 'archive', right: 'toggleRead' };
-
-function normalizeSwipeAction(value: unknown, fallback: ThreadAction | null): ThreadAction | null {
-  if (value === null) return null;
-  // Settings stores an ordered list per side (short swipe first); the row acts on the first entry.
-  if (Array.isArray(value)) return value.length === 0 ? null : normalizeSwipeAction(value[0], fallback);
-  if (typeof value !== 'string') return fallback;
-  const key = value.toLowerCase().replace(/[^a-z]/g, '');
-  switch (key) {
-    case 'archive':
-      return 'archive';
-    case 'trash':
-    case 'delete':
-      return 'trash';
-    case 'read':
-    case 'unread':
-    case 'markread':
-    case 'markunread':
-    case 'toggleread':
-    case 'readtoggle':
-      return 'toggleRead';
-    case 'star':
-    case 'starred':
-    case 'flag':
-    case 'toggleflag':
-    case 'togglestar':
-      return 'toggleFlag';
-    case 'pin':
-    case 'unpin':
-    case 'pinned':
-    case 'togglepin':
-      return 'togglePin';
-    case 'snooze':
-      return 'snooze';
-    case 'none':
-    case 'off':
-    case 'disabled':
-      return null;
-    default:
-      return fallback;
-  }
-}
-
-/** Converts the raw stored swipe preference object into canonical actions with safe defaults. */
-export function resolveSwipePrefs(raw: unknown): SwipePrefs {
-  if (!raw || typeof raw !== 'object') return DEFAULT_SWIPE_PREFS;
-  const record = raw as Record<string, unknown>;
-  return {
-    left: normalizeSwipeAction(record.left, DEFAULT_SWIPE_PREFS.left),
-    right: normalizeSwipeAction(record.right, DEFAULT_SWIPE_PREFS.right),
-  };
-}
+import { resolveSwipe, type ThreadAction } from '../lib/swipe-core';
+export { DEFAULT_SWIPE_PREFS, resolveSwipePrefs, SWIPE_PREFS_KEY, type SwipePrefs, type ThreadAction } from '../lib/swipe-core';
 
 /** Short verb phrase used in helper copy, e.g. "archive". */
 export function swipeActionVerb(action: ThreadAction | null): string | null {
@@ -116,10 +56,9 @@ export interface ThreadCardProps {
   selected?: boolean;
   selectionMode?: boolean;
   /** Action fired when the row is swiped to the left. `null` disables the gesture. Defaults to archive. */
-  swipeLeft?: ThreadAction | null;
+  swipeLeft?: ThreadAction | ThreadAction[] | null;
   /** Action fired when the row is swiped to the right. `null` disables the gesture. Defaults to read toggle. */
-  swipeRight?: ThreadAction | null;
-  /** Called when a horizontal swipe begins; lets the parent refresh swipe preferences. */
+  swipeRight?: ThreadAction | ThreadAction[] | null;
   onSwipeStart?: () => void;
   /** Show the recipients instead of the sender (Sent view). */
   recipientMode?: boolean;
@@ -143,8 +82,7 @@ interface SwipeActionSpec {
   Icon: any;
 }
 
-const SWIPE_THRESHOLD = 96;
-const SWIPE_MAX = 132;
+const SWIPE_MAX = 192;
 const AVATAR_SIZE = 36;
 
 function twoLetterInitials(name: string, address?: string): string {
@@ -225,9 +163,9 @@ function settle(value: any): void {
 
 interface SwipeRowProps {
   /** Spec revealed while the row is dragged to the left. */
-  leftAction: SwipeActionSpec | null;
+  leftActions: SwipeActionSpec[];
   /** Spec revealed while the row is dragged to the right. */
-  rightAction: SwipeActionSpec | null;
+  rightActions: SwipeActionSpec[];
   onTrigger: (key: string) => void;
   onSwipeStart?: () => void;
   disabled?: boolean;
@@ -236,8 +174,8 @@ interface SwipeRowProps {
 }
 
 function SwipeRow({
-  leftAction,
-  rightAction,
+  leftActions,
+  rightActions,
   onTrigger,
   onSwipeStart,
   disabled = false,
@@ -247,46 +185,54 @@ function SwipeRow({
   const { colors } = useTheme();
   const styles = useStyles();
   const translateX = useRef(new rn.Animated.Value(0)).current;
-  const latest = useRef({ leftAction, rightAction, onTrigger, onSwipeStart, disabled });
-  latest.current = { leftAction, rightAction, onTrigger, onSwipeStart, disabled };
+  const latest = useRef({ leftActions, rightActions, onTrigger, onSwipeStart, disabled });
+  latest.current = { leftActions, rightActions, onTrigger, onSwipeStart, disabled };
+  const dragging = useRef(false);
+  const armed = useRef<string | null>(null);
+  const [preview, setPreview] = useState<SwipeActionSpec | null>(null);
+  const leftAction = leftActions.find((action) => action.key === preview?.key) ?? leftActions[0];
+  const rightAction = rightActions.find((action) => action.key === preview?.key) ?? rightActions[0];
 
   useEffect(() => {
+    dragging.current = false;
+    armed.current = null;
+    setPreview(null);
     translateX.setValue(0);
-  }, [resetKey, translateX]);
+  }, [resetKey, disabled, translateX]);
 
-  const responder = useMemo(
-    () =>
-      rn.PanResponder.create({
-        onMoveShouldSetPanResponder: (_event: any, gesture: any) => {
-          const state = latest.current;
-          if (state.disabled) return false;
-          if (Math.abs(gesture.dx) < 12 || Math.abs(gesture.dx) <= Math.abs(gesture.dy)) return false;
-          return gesture.dx > 0 ? state.rightAction !== null : state.leftAction !== null;
-        },
-        onPanResponderGrant: () => {
-          const callback = latest.current.onSwipeStart;
-          if (callback) callback();
-        },
-        onPanResponderMove: (_event: any, gesture: any) => {
-          const state = latest.current;
-          let dx: number = gesture.dx;
-          if (dx > 0 && !state.rightAction) dx = 0;
-          if (dx < 0 && !state.leftAction) dx = 0;
-          translateX.setValue(Math.max(-SWIPE_MAX, Math.min(SWIPE_MAX, dx)));
-        },
-        onPanResponderRelease: (_event: any, gesture: any) => {
-          const state = latest.current;
-          if (gesture.dx >= SWIPE_THRESHOLD && state.rightAction) {
-            state.onTrigger(state.rightAction.key);
-          } else if (gesture.dx <= -SWIPE_THRESHOLD && state.leftAction) {
-            state.onTrigger(state.leftAction.key);
-          }
-          settle(translateX);
-        },
-        onPanResponderTerminate: () => settle(translateX),
-      }),
-    [translateX],
-  );
+  const responder = useMemo(() => {
+    const finish = (dx: number, cancelled: boolean) => {
+      const state = latest.current;
+      const { commit } = resolveSwipe(state.leftActions, state.rightActions, dx, cancelled || state.disabled || !dragging.current);
+      const trigger = commit && commit.key === armed.current;
+      dragging.current = false;
+      armed.current = null;
+      settle(translateX);
+      if (trigger && commit) state.onTrigger(commit.key);
+    };
+    return rn.PanResponder.create({
+      onMoveShouldSetPanResponder: (_event: any, { dx, dy }: any) => {
+        const state = latest.current;
+        if (state.disabled || Math.abs(dx) < 12 || Math.abs(dx) <= Math.abs(dy)) return false;
+        return (dx > 0 ? state.rightActions : state.leftActions).length > 0;
+      },
+      onPanResponderGrant: () => {
+        dragging.current = true;
+        armed.current = null;
+        latest.current.onSwipeStart?.();
+      },
+      onPanResponderMove: (_event: any, { dx }: any) => {
+        const state = latest.current;
+        if (!dragging.current || state.disabled) return;
+        const action = resolveSwipe(state.leftActions, state.rightActions, dx);
+        armed.current = action.commit?.key ?? null;
+        setPreview(action.preview);
+        translateX.setValue(action.preview ? Math.max(-SWIPE_MAX, Math.min(SWIPE_MAX, dx)) : 0);
+      },
+      onPanResponderRelease: (_event: any, { dx }: any) => finish(dx, false),
+      onPanResponderTerminate: () => finish(0, true),
+    });
+  }, [translateX]);
 
   const rightOpacity = translateX.interpolate({
     inputRange: [0, 24],
@@ -375,12 +321,16 @@ export function ThreadCard({
   const snoozedAt = thread.folder === 'SNOOZED' && thread.snoozedUntil ? thread.snoozedUntil : null;
   const unread = thread.unread;
 
+  const specs = (actions: ThreadAction | ThreadAction[] | null) =>
+    (Array.isArray(actions) ? actions : [actions])
+      .map((action) => specFor(action, thread, colors))
+      .filter((spec): spec is SwipeActionSpec => spec !== null);
   const trigger = (key: string) => onAction(key as ThreadAction, thread);
 
   return (
     <SwipeRow
-      leftAction={specFor(swipeLeft, thread, colors)}
-      rightAction={specFor(swipeRight, thread, colors)}
+      leftActions={specs(swipeLeft)}
+      rightActions={specs(swipeRight)}
       onTrigger={trigger}
       onSwipeStart={onSwipeStart}
       disabled={selectionMode}
@@ -556,8 +506,8 @@ export function DraftRow({
 
   return (
     <SwipeRow
-      leftAction={deleteSpec}
-      rightAction={deleteSpec}
+      leftActions={[deleteSpec]}
+      rightActions={[deleteSpec]}
       onTrigger={() => onDelete(draft)}
       onSwipeStart={onSwipeStart}
       resetKey={draft.draftId}

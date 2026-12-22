@@ -15,7 +15,8 @@ import { Account, AccountProvider } from '../types';
 import { storage } from '../lib/storage';
 import { clearOfflineCache } from '../lib/offline-cache';
 import { avatarColor, initialsFor } from '../lib/mail-utils';
-import { disconnectAccount, errorText, listAccounts, resumeAccount, syncAccount } from '../lib/api-settings';
+import { disconnectAccount, errorText, listAccounts, needsReconnect, resumeAccount, syncAccount } from '../lib/api-settings';
+import { canSyncAccount, requiresReconnect, syncSummary } from '../lib/account-mapping';
 import { InlineState, SettingsSection, SheetHeader } from '../components/settings/SettingsPrimitives';
 import { DisconnectModal } from '../components/settings/DisconnectModal';
 import { AddAccountModal } from '../components/settings/AddAccountModal';
@@ -65,6 +66,7 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [connectOpen, setConnectOpen] = useState(initialOpenConnect);
+  const [reconnect, setReconnect] = useState<Account | null>(null);
   const [disconnectTarget, setDisconnectTarget] = useState<Account | null>(null);
   const [disconnecting, setDisconnecting] = useState(false);
   const [disconnectError, setDisconnectError] = useState<string | null>(null);
@@ -91,13 +93,14 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
       const list = await listAccounts();
       setAccounts(list);
       await storage.saveAccounts(list);
-      if (!list.some((a) => a.accountId === storedActive)) {
-        const fallback = list[0]?.accountId ?? null;
+      if (storedActive !== 'all' && !list.some((a) => a.accountId === storedActive)) {
+        const fallback = list.find((account) => account.status !== 'PAUSED')?.accountId ?? null;
         await storage.setActiveAccountId(fallback);
         setActiveId(fallback);
       }
     } catch (err) {
-      setAccounts(await storage.getAccounts());
+      const cached = await storage.getAccounts();
+      setAccounts((previous) => previous.length ? previous : cached);
       setLoadError(errorText(err, 'Could not load your accounts.'));
     } finally {
       setLoading(false);
@@ -112,23 +115,36 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
   const replaceAccount = (updated: Account) =>
     setAccounts((prev) => prev.map((a) => (a.accountId === updated.accountId ? { ...a, ...updated } : a)));
 
+  const offerReconnect = (account: Account) => {
+    setReconnect(account);
+    setConnectOpen(true);
+  };
+
+  const syncFailure = (account: Account, cause: unknown) => {
+    if (needsReconnect(cause)) {
+      replaceAccount({ ...account, status: 'NEEDS_REAUTH', needsReauth: true });
+      showNotice({ accountId: account.accountId, kind: 'error', message: 'Needs reconnect. Sign in to this mailbox again.' });
+    } else {
+      showNotice({ accountId: account.accountId, kind: 'error', message: 'Could not sync this mailbox. Try again.' });
+    }
+  };
+
   const makeActive = async (account: Account) => {
-    if (busyId || account.accountId === activeId) return;
+    if (busyId) return;
+    if (requiresReconnect(account)) return offerReconnect(account);
+    if (account.status === 'PAUSED') return;
+    if (account.accountId === activeId) return;
     setBusyId(account.accountId);
     try {
       await storage.setActiveAccountId(account.accountId);
       setActiveId(account.accountId);
       onAccountChanged?.(account);
       try {
-        const resumed = await resumeAccount(account.accountId);
+        const resumed = canSyncAccount(account) ? await resumeAccount(account.accountId) : null;
         if (resumed) replaceAccount(resumed);
         showNotice({ accountId: account.accountId, kind: 'ok', message: `Switched to ${account.email}` });
       } catch (err) {
-        showNotice({
-          accountId: account.accountId,
-          kind: 'error',
-          message: `Switched, but sync could not resume: ${errorText(err)}`,
-        });
+        syncFailure(account, err);
       }
     } catch (err) {
       showNotice({ accountId: account.accountId, kind: 'error', message: errorText(err, 'Could not switch.') });
@@ -137,25 +153,32 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
     }
   };
 
-  const runSync = async (account: Account) => {
-    if (busyId) return;
+  const resumePaused = async (account: Account) => {
+    if (busyId || account.provider !== 'IMAP' || account.status !== 'PAUSED') return;
     setBusyId(account.accountId);
     try {
-      const res = await syncAccount(account.accountId);
-      const problems = res?.errors?.filter(Boolean) ?? [];
-      if (problems.length > 0) {
-        showNotice({ accountId: account.accountId, kind: 'error', message: problems.join(' · ') });
-      } else {
-        const count = typeof res?.syncedCount === 'number' ? res.syncedCount : null;
-        showNotice({
-          accountId: account.accountId,
-          kind: 'ok',
-          message: count === null ? 'Sync finished' : `Synced ${count} ${count === 1 ? 'message' : 'messages'}`,
-        });
-      }
-      load(false);
+      await resumeAccount(account.accountId);
+      await load(false);
     } catch (err) {
-      showNotice({ accountId: account.accountId, kind: 'error', message: errorText(err, 'Sync failed.') });
+      syncFailure(account, err);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const runSync = async (account: Account) => {
+    if (busyId || !canSyncAccount(account)) return;
+    setBusyId(account.accountId);
+    try {
+      const { syncedCount: count, hasMore } = await syncAccount(account.accountId);
+      showNotice({
+        accountId: account.accountId,
+        kind: 'ok',
+        message: `Synced ${count} ${count === 1 ? 'message' : 'messages'}${hasMore ? ' · Sync again for more' : ''}`,
+      });
+      await load(false);
+    } catch (err) {
+      syncFailure(account, err);
     } finally {
       setBusyId(null);
     }
@@ -172,7 +195,7 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
       setAccounts(remaining);
       await storage.saveAccounts(remaining);
       if (disconnectTarget.accountId === activeId) {
-        const next = remaining[0] ?? null;
+        const next = remaining.find((account) => account.status !== 'PAUSED') ?? null;
         await storage.setActiveAccountId(next?.accountId ?? null);
         setActiveId(next?.accountId ?? null);
         onAccountChanged?.(next);
@@ -187,6 +210,7 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
 
   const handleConnected = (account: Account) => {
     setConnectOpen(false);
+    setReconnect(null);
     setAccounts((prev) => [account, ...prev.filter((a) => a.accountId !== account.accountId)]);
     setActiveId(account.accountId);
     onAccountChanged?.(account);
@@ -195,8 +219,9 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
   };
 
   const statusText = (account: Account): string | null => {
-    if (account.status === 'ERROR') return 'Needs attention';
-    if (account.status === 'PAUSED') return 'Paused';
+    if (account.needsReauth || account.status === 'NEEDS_REAUTH') return 'Needs reconnect';
+    if (account.status === 'ERROR') return 'Sync error';
+    if (account.status === 'PAUSED') return 'Disconnected';
     if (account.status === 'SYNCING') return 'Syncing';
     return null;
   };
@@ -208,13 +233,16 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
     const isActive = account.accountId === activeId;
     const busy = busyId === account.accountId;
     const status = statusText(account);
+    const reconnectable = requiresReconnect(account);
+    const resumable = account.status === 'PAUSED' && account.provider === 'IMAP' && !reconnectable;
+    const actionLabel = reconnectable ? 'Reconnect' : resumable ? 'Resume' : 'Sync';
     const rowNotice = notice?.accountId === account.accountId ? notice : null;
     return (
       <View key={account.accountId} style={[styles.row, index === total - 1 ? null : styles.rowDivider]}>
         <TouchableOpacity
           style={styles.rowMain}
           onPress={() => makeActive(account)}
-          disabled={busyId !== null}
+          disabled={busyId !== null || resumable}
           accessibilityRole="button"
           accessibilityLabel={`${account.email}${isActive ? ', active' : ''}`}
           accessibilityHint={isActive ? undefined : 'Makes this the active mailbox'}
@@ -242,6 +270,7 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
                 </View>
               ) : null}
             </View>
+            {!isPrimary ? <Text style={styles.meta}>{syncSummary(account)}</Text> : null}
           </View>
           {busy ? (
             <ActivityIndicator size="small" color={colors.muted} />
@@ -251,17 +280,19 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
         </TouchableOpacity>
 
         <View style={styles.actions}>
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={() => runSync(account)}
-            disabled={busyId !== null}
-            accessibilityRole="button"
-            accessibilityLabel={`Sync ${account.email}`}
-          >
-            <RefreshCw size={14} color={colors.textSecondary} />
-            <Text style={styles.actionText}>Sync</Text>
-          </TouchableOpacity>
-          {!isPrimary ? (
+          {reconnectable || resumable || canSyncAccount(account) ? (
+            <TouchableOpacity
+              style={styles.actionButton}
+              onPress={() => reconnectable ? offerReconnect(account) : resumable ? resumePaused(account) : runSync(account)}
+              disabled={busyId !== null}
+              accessibilityRole="button"
+              accessibilityLabel={`${actionLabel} ${account.email}`}
+            >
+              <RefreshCw size={14} color={colors.textSecondary} />
+              <Text style={styles.actionText}>{actionLabel}</Text>
+            </TouchableOpacity>
+          ) : null}
+          {!isPrimary && account.status !== 'PAUSED' ? (
             <TouchableOpacity
               style={styles.actionButton}
               onPress={() => {
@@ -336,7 +367,13 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
         </TouchableOpacity>
       </ScrollView>
 
-      <AddAccountModal visible={connectOpen} onClose={() => setConnectOpen(false)} onConnected={handleConnected} />
+      <AddAccountModal
+        visible={connectOpen}
+        initialProvider={reconnect ? (reconnect.provider === 'GMAIL' || reconnect.provider === 'OUTLOOK' ? reconnect.provider : 'IMAP') : undefined}
+        initialEmail={reconnect?.email}
+        onClose={() => { setConnectOpen(false); setReconnect(null); }}
+        onConnected={handleConnected}
+      />
       <DisconnectModal
         visible={disconnectTarget !== null}
         email={disconnectTarget?.email ?? ''}

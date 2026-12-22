@@ -1,12 +1,30 @@
 import { describe, expect, it } from 'vitest';
 import {
   createScrollChromeState,
+  mailPaneMode,
+  resetScrollChromeState,
   SCROLL_DELTA_HIDE_PX,
   SCROLL_DELTA_SHOW_PX,
   SCROLL_NOISE_PX,
   SCROLL_TOGGLE_COOLDOWN_MS,
   stepScrollChrome,
 } from './scroll-chrome';
+
+describe('mailPaneMode', () => {
+  it('gives only the foreground phone pane control, even when a hidden pane has a lock', () => {
+    const shell = { module: 'mail', readerOpen: false, visible: true, phone: true, locked: false };
+    expect(mailPaneMode('list', shell)).toBe('active');
+    expect(mailPaneMode('reader', { ...shell, locked: true })).toBe('inactive');
+    const reading = { ...shell, readerOpen: true };
+    expect(mailPaneMode('list', reading)).toBe('inactive');
+    expect(mailPaneMode('reader', reading)).toBe('active');
+    expect(mailPaneMode('reader', { ...reading, locked: true })).toBe('locked');
+    expect(mailPaneMode('reader', { ...reading, visible: false })).toBe('inactive');
+    expect(mailPaneMode('reader', { ...reading, module: 'calendar' })).toBe('inactive');
+    expect(mailPaneMode('list', { ...shell, module: 'files' })).toBe('inactive');
+    expect(mailPaneMode('list', { ...reading, phone: false })).toBe('desktop');
+  });
+});
 
 describe('stepScrollChrome', () => {
   it('ignores sub-noise jitter and keeps chrome visible', () => {
@@ -47,6 +65,42 @@ describe('stepScrollChrome', () => {
     // After cooldown elapses, sustained downward movement hides again.
     state = stepScrollChrome(state, 140, { now: 730 });
     expect(state.hidden).toBe(true);
+  });
+
+  it('keeps the reveal timestamp through multiple subthreshold, reversed and locked samples', () => {
+    let state = stepScrollChrome(createScrollChromeState(), 150, { now: 1000 });
+    state = stepScrollChrome(state, 130, { now: 1001 });
+    for (const [i, y] of [132, 138, 133, 149, 172, 188].entries()) {
+      state = stepScrollChrome(state, y, { now: 1010 + i * 20 });
+      expect(state).toMatchObject({ hidden: false, lastToggleAt: 1001 });
+    }
+    state = stepScrollChrome(state, 210, { now: 1120, lockedVisible: true });
+    expect(state).toMatchObject({ hidden: false, accum: 0, lastToggleAt: 1001 });
+    state = stepScrollChrome(state, 240, { now: 1179 });
+    expect(state.hidden).toBe(false);
+    state = stepScrollChrome(state, 261, { now: 1001 + SCROLL_TOGGLE_COOLDOWN_MS });
+    expect(state.hidden).toBe(true);
+  });
+
+  it('coalesces continuous high-resolution movement without counting alternating jitter', () => {
+    let state = createScrollChromeState(90);
+    for (let i = 0; i < 20; i++) state = stepScrollChrome(state, 90 + (i % 2), { now: 10 * i });
+    expect(state.hidden).toBe(false);
+    for (let i = 1; i <= 20; i++) state = stepScrollChrome(state, 90 + i, { now: 200 + 10 * i });
+    expect(state.hidden).toBe(true);
+    for (let i = 1; i <= 12; i++) state = stepScrollChrome(state, 110 - i, { now: 400 + 10 * i });
+    expect(state.hidden).toBe(false);
+  });
+
+  it('rebases at the actual owner offset and retains the cooldown when an overlay closes', () => {
+    const hidden = stepScrollChrome(createScrollChromeState(), 100, { now: 200 });
+    const opened = resetScrollChromeState(hidden, 900, 300);
+    const closed = resetScrollChromeState(opened, 860, 340);
+    expect(closed).toMatchObject({ lastY: 860, lastToggleAt: 300, hidden: false, accum: 0 });
+    expect(stepScrollChrome(closed, 861, { now: 600 }).hidden).toBe(false);
+    expect(stepScrollChrome(closed, 915, { now: 350 }).hidden).toBe(false);
+    expect(resetScrollChromeState(closed, -24).lastY).toBe(0);
+    expect(createScrollChromeState(NaN).lastY).toBe(0);
   });
 
   it('absorbs bottom-edge overscroll bounce without toggling hidden state', () => {

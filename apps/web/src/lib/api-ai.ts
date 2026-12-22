@@ -5,7 +5,7 @@
  * the same conventions as `lib/api.ts` (bearer session token + `apiBase()`).
  * Failures are returned as structured values so callers keep the `code` and `retryAfter`.
  */
-import { apiBase, clearSession, getSessionToken, UNAUTHORIZED_EVENT } from '@/lib/api';
+import { ApiError, apiBase, clearSession, getSessionToken, request, UNAUTHORIZED_EVENT } from '@/lib/api';
 
 export type AiFailureCode =
   | 'AI_UNAVAILABLE'
@@ -140,6 +140,7 @@ function failureFrom(parsed: unknown, response: Response): InternalFailure {
 async function aiPost(
   path: string,
   body: unknown,
+  signal?: AbortSignal,
 ): Promise<{ ok: true; parsed: unknown } | { ok: false; failure: InternalFailure }> {
   const url = `${apiBase()}${path}`;
   const headers: Record<string, string> = {
@@ -156,6 +157,7 @@ async function aiPost(
       headers,
       cache: 'no-store',
       body: JSON.stringify(body),
+      signal,
     });
   } catch {
     return { ok: false, failure: unavailableFailure() };
@@ -172,7 +174,7 @@ async function aiPost(
   }
 
   if (response.status === 401) {
-    if (token && typeof window !== 'undefined') {
+    if (!signal?.aborted && token && token === getSessionToken() && typeof window !== 'undefined') {
       clearSession();
       window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
     }
@@ -280,8 +282,33 @@ export interface QuantyChatMessage {
   content: string;
 }
 
+export type QuantyIntent = 'today' | 'cleanup' | 'meeting' | 'reply-file';
+
+export interface QuantyChatInput {
+  messages: QuantyChatMessage[];
+  activeThreadId?: string;
+  module?: string;
+  intent?: QuantyIntent;
+  timeZone?: string;
+  accountId?: string;
+}
+
+export interface QuantyBrief {
+  timeZone: string;
+  unread: number | null;
+  flagged: number | null;
+  meetings: number | null;
+}
+
+export interface QuantyCleanupCandidate {
+  threadId: string;
+  subject: string;
+  sender: string;
+  lastMessageAt: string;
+}
+
 export interface QuantyChatSource {
-  kind: 'thread' | 'event' | 'file';
+  kind: 'thread' | 'event' | 'file' | 'person';
   id: string;
   title: string;
   subtitle?: string;
@@ -291,6 +318,9 @@ export interface QuantyChatSource {
   calendarId?: string;
   /** Thread id for mail attachment file sources. */
   threadId?: string;
+  contentType?: string;
+  hasContent?: boolean;
+  email?: string;
 }
 
 export interface QuantyChatDraft {
@@ -308,47 +338,99 @@ export interface QuantyChatSuccess {
   detectedOtp: string | null;
   searchQuery?: string;
   followUps: string[];
+  intent?: QuantyIntent;
+  brief?: QuantyBrief;
+  candidates?: QuantyCleanupCandidate[];
+  approvalId?: string;
 }
 
 export type QuantyChatResult = QuantyChatSuccess | QuantyAiFailure;
 
-export async function chatWithQuanty(input: {
-  messages: QuantyChatMessage[];
-  activeThreadId?: string;
-  module?: string;
-}): Promise<QuantyChatResult> {
-  const payload: {
-    messages: QuantyChatMessage[];
-    activeThreadId?: string;
-    module?: string;
-  } = {
-    messages: input.messages.slice(-20),
+function isIntent(value: unknown): value is QuantyIntent {
+  return value === 'today' || value === 'cleanup' || value === 'meeting' || value === 'reply-file';
+}
+
+function validZone(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value.trim() || /^[+-]/.test(value.trim())) return undefined;
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: value.trim() });
+    return value.trim();
+  } catch {
+    return undefined;
+  }
+}
+
+function briefCount(value: unknown): number | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function cleanupCandidates(items: unknown[]): QuantyCleanupCandidate[] {
+  const seen = new Set<string>();
+  const candidates: QuantyCleanupCandidate[] = [];
+  for (const row of items) {
+    if (!isRecord(row)) continue;
+    const { threadId, subject, sender, lastMessageAt } = row;
+    if (typeof threadId !== 'string' || !threadId.trim() || threadId !== threadId.trim() || seen.has(threadId)) continue;
+    if (typeof subject !== 'string' || typeof sender !== 'string' ||
+        typeof lastMessageAt !== 'string' || !Number.isFinite(Date.parse(lastMessageAt))) continue;
+    seen.add(threadId);
+    candidates.push({ threadId, subject, sender, lastMessageAt });
+  }
+  return candidates;
+}
+
+export async function chatWithQuanty(input: QuantyChatInput, signal?: AbortSignal): Promise<QuantyChatResult> {
+  // Whitelist text only, even when a caller passes richer UI turns. Never serialize picker state.
+  const messages = input.messages.slice(-20).map(({ role, content }) => ({
+    role, content: content.trim().slice(0, 4000).replace(/[\uD800-\uDBFF]$/, ''),
+  }));
+  if (messages.at(-1)?.role !== 'user' || messages.some((m) => !m.content || (m.role !== 'user' && m.role !== 'assistant'))) {
+    return { ok: false, code: 'INVALID_MESSAGES', message: 'Enter a message for Quanty.', retryAfter: null };
+  }
+  const timeZone = validZone(input.timeZone) ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const payload: QuantyChatInput = {
+    messages,
     ...(input.activeThreadId ? { activeThreadId: input.activeThreadId } : {}),
     ...(input.module ? { module: input.module } : {}),
+    ...(isIntent(input.intent) ? { intent: input.intent } : {}),
+    ...(timeZone ? { timeZone } : {}),
+    ...(input.accountId?.trim() ? { accountId: input.accountId.trim() } : {}),
   };
-  const outcome = await aiPost('/v1/ai/chat', payload);
+  const outcome = await aiPost('/v1/ai/chat', payload, signal);
   if (!outcome.ok) return toPublicFailure(outcome.failure);
   const parsed = outcome.parsed;
   if (!isRecord(parsed) || parsed['ok'] !== true || typeof parsed['reply'] !== 'string' || !parsed['reply'].trim()) {
     return unavailableFailure();
   }
 
+  const intent = isIntent(parsed.intent) ? parsed.intent : payload.intent;
+  const brief = isRecord(parsed.brief) ? parsed.brief : undefined;
+  const zone = validZone(brief?.timeZone);
+  const candidates = intent === 'cleanup' && Array.isArray(parsed.candidates)
+    ? cleanupCandidates(parsed.candidates) : undefined;
   const sources: QuantyChatSource[] = [];
+  const seen = new Set<string>();
   if (Array.isArray(parsed['sources'])) {
     for (const item of parsed['sources']) {
       if (!isRecord(item)) continue;
       const kind = item['kind'];
-      if (kind !== 'thread' && kind !== 'event' && kind !== 'file') continue;
+      if (kind !== 'thread' && kind !== 'event' && kind !== 'file' && kind !== 'person') continue;
       if (typeof item['id'] !== 'string' || !item['id'].trim()) continue;
       if (typeof item['title'] !== 'string' || !item['title'].trim()) continue;
+      const key = `${kind}:${item.id.trim()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       sources.push({
         kind,
         id: item['id'].trim(),
         title: item['title'].trim(),
         ...(typeof item['subtitle'] === 'string' && item['subtitle'].trim() ? { subtitle: item['subtitle'].trim() } : {}),
-        ...(typeof item['start'] === 'string' && item['start'].trim() ? { start: item['start'].trim() } : {}),
-        ...(typeof item['calendarId'] === 'string' && item['calendarId'].trim() ? { calendarId: item['calendarId'].trim() } : {}),
-        ...(typeof item['threadId'] === 'string' && item['threadId'].trim() ? { threadId: item['threadId'].trim() } : {}),
+        ...(kind === 'event' && typeof item.start === 'string' && Number.isFinite(Date.parse(item.start)) ? { start: item.start.trim() } : {}),
+        ...(kind === 'event' && typeof item.calendarId === 'string' && item.calendarId.trim() ? { calendarId: item.calendarId.trim() } : {}),
+        ...(kind === 'file' && typeof item.threadId === 'string' && item.threadId.trim() ? { threadId: item.threadId.trim() } : {}),
+        ...(kind === 'file' && typeof item.contentType === 'string' && item.contentType.trim() ? { contentType: item.contentType.trim() } : {}),
+        ...(kind === 'file' && typeof item.hasContent === 'boolean' ? { hasContent: item.hasContent } : {}),
+        ...(kind === 'person' && typeof item.email === 'string' && item.email.trim() ? { email: item.email.trim() } : {}),
       });
     }
   }
@@ -371,6 +453,13 @@ export async function chatWithQuanty(input: {
   return {
     ok: true,
     reply: parsed['reply'].trim(),
+    ...(intent ? { intent } : {}),
+    ...(brief && zone ? { brief: {
+      timeZone: zone, unread: briefCount(brief.unread), flagged: briefCount(brief.flagged), meetings: briefCount(brief.meetings),
+    } } : {}),
+    ...(candidates ? { candidates } : {}),
+    ...(candidates && typeof parsed.approvalId === 'string' && parsed.approvalId.trim()
+      ? { approvalId: parsed.approvalId.trim() } : {}),
     sources,
     ...(draft ? { draft } : {}),
     detectedEvents: normalizeEvents(parsed['detectedEvents']),
@@ -380,4 +469,27 @@ export async function chatWithQuanty(input: {
       : {}),
     followUps,
   };
+}
+
+export interface QuantyCleanupResult {
+  ok: true;
+  archived: string[];
+  skipped: string[];
+}
+
+export async function archiveQuantyCleanup(input: { approvalId: string; threadIds: string[] }): Promise<QuantyCleanupResult> {
+  const { approvalId, threadIds } = input;
+  const requested = new Set(threadIds);
+  if (!approvalId.trim() || !requested.size || requested.size !== threadIds.length || threadIds.some((id) => !id.trim())) {
+    throw new ApiError('Select messages from a current preview.', 400, 'INVALID_SELECTION');
+  }
+  const result = await request<QuantyCleanupResult>('/v1/ai/cleanup/archive', {
+    method: 'POST', body: { approvalId, threadIds, confirm: true },
+  });
+  // An unexpected id must never become a target of Undo.
+  if (result?.ok !== true || !Array.isArray(result.archived) || !Array.isArray(result.skipped) ||
+      ![...result.archived, ...result.skipped].every((id) => requested.delete(id)) || requested.size) {
+    throw new ApiError('Could not verify the archive result.', 502, 'INVALID_ARCHIVE_RESULT');
+  }
+  return { ok: true, archived: result.archived, skipped: result.skipped };
 }

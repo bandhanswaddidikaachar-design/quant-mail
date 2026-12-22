@@ -8,9 +8,10 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, FlatList, RefreshControl, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useRoute } from '@react-navigation/native';
+import type { RootTabParamList } from '../types';
 import { Clock, Mail, Paperclip, Search, User, XCircle } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
@@ -122,8 +123,10 @@ export const SearchScreen: React.FC = () => {
   const inputRef = useRef<any>(null);
   const requestSeq = useRef(0);
 
-  const [query, setQuery] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const route = useRoute<{ params?: RootTabParamList['Search'] }>();
+  const initialQuery = route.params?.query;
+  const [query, setQuery] = useState(initialQuery ?? '');
+  const [debouncedQuery, setDebouncedQuery] = useState(initialQuery?.trim() ?? '');
   const [filters, setFilters] = useState<Filters>({ unread: false, hasAttachment: false });
   const [focused, setFocused] = useState(false);
   const [recents, setRecents] = useState<string[]>([]);
@@ -132,8 +135,27 @@ export const SearchScreen: React.FC = () => {
   const [status, setStatus] = useState<SearchStatus>('idle');
   const [error, setError] = useState<string | null>(null);
   const [retryToken, setRetryToken] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const pending = useRef(false);
+  const lastSearch = useRef('');
+
+  const refresh = () => {
+    if (pending.current) return;
+    pending.current = true;
+    setRefreshing(true);
+    setRetryToken((n) => n + 1);
+  };
 
   useEffect(() => {
+    if (initialQuery === undefined) return;
+    setQuery(initialQuery);
+    setDebouncedQuery(initialQuery.trim());
+    setFilters({ unread: false, hasAttachment: false });
+    navigation.setParams({ query: undefined });
+  }, [initialQuery, navigation]);
+
+  useEffect(() => {
+    if (initialQuery) return;
     const timer = setTimeout(() => inputRef.current?.focus(), 50);
     return () => clearTimeout(timer);
   }, []);
@@ -162,7 +184,12 @@ export const SearchScreen: React.FC = () => {
 
   useEffect(() => {
     const seq = ++requestSeq.current;
+    const key = JSON.stringify([debouncedQuery, filters.unread, filters.hasAttachment]);
+    const sameSearch = key === lastSearch.current;
+    lastSearch.current = key;
     if (!debouncedQuery && !hasFilter) {
+      pending.current = false;
+      setRefreshing(false);
       setResults([]);
       setPeople([]);
       setError(null);
@@ -170,7 +197,12 @@ export const SearchScreen: React.FC = () => {
       return;
     }
 
-    setStatus('loading');
+    pending.current = true;
+    if (!sameSearch) {
+      setResults([]);
+      setPeople([]);
+      setStatus('loading');
+    }
     setError(null);
     const threadsReq = searchThreads({
       q: debouncedQuery || undefined,
@@ -182,9 +214,9 @@ export const SearchScreen: React.FC = () => {
 
     Promise.allSettled([threadsReq, contactsReq]).then(([threadsRes, contactsRes]) => {
       if (seq !== requestSeq.current) return;
+      pending.current = false;
+      setRefreshing(false);
       if (threadsRes.status === 'rejected') {
-        setResults([]);
-        setPeople([]);
         setError(errorText(threadsRes.reason, 'Search request failed.'));
         setStatus('error');
         return;
@@ -374,44 +406,33 @@ export const SearchScreen: React.FC = () => {
       );
     }
 
-    if (status === 'error') {
-      return (
-        <View style={styles.centerBox}>
-          <Text style={styles.emptyTitle}>Search failed</Text>
-          <Text style={styles.emptySubtitle}>{error}</Text>
-          <TouchableOpacity
-            style={styles.retryButton}
-            onPress={() => setRetryToken((n) => n + 1)}
-            activeOpacity={0.7}
-            accessibilityRole="button"
-          >
-            <Text style={styles.retryText}>Try again</Text>
-          </TouchableOpacity>
-        </View>
-      );
-    }
-
-    if (status === 'done' && rows.length === 0) {
-      return (
-        <View style={styles.centerBox}>
-          <Mail size={36} color={colors.border} />
-          <Text style={styles.emptyTitle}>No results</Text>
-          <Text style={styles.emptySubtitle}>
-            {debouncedQuery
-              ? `Nothing matched "${debouncedQuery}". Try a different sender, subject or keyword.`
-              : 'No messages match these filters.'}
-          </Text>
-        </View>
-      );
-    }
+    const noResults = (
+      <View style={styles.centerBox}>
+        <Mail size={36} color={colors.border} />
+        <Text style={styles.emptyTitle}>No results</Text>
+        <Text style={styles.emptySubtitle}>
+          {debouncedQuery
+            ? `Nothing matched "${debouncedQuery}". Try a different sender, subject or keyword.`
+            : 'No messages match these filters.'}
+        </Text>
+      </View>
+    );
 
     return (
       <FlatList
         data={rows}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={colors.accent} />}
+        ListHeaderComponent={error ? (
+          <TouchableOpacity onPress={refresh} style={styles.retryButton} accessibilityRole="button">
+            <Text style={styles.emptySubtitle}>{error}</Text>
+            <Text style={styles.retryText}>Try again</Text>
+          </TouchableOpacity>
+        ) : null}
+        ListEmptyComponent={status === 'done' ? noResults : null}
         keyExtractor={(item: ListRow) => item.key}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
-        contentContainerStyle={{ paddingBottom: insets.bottom + 80 }}
+        contentContainerStyle={{ flexGrow: 1, paddingBottom: insets.bottom + 80 }}
         renderItem={({ item }: { item: ListRow }) => {
           if (item.kind === 'header') {
             return (

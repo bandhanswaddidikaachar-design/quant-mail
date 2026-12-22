@@ -1169,7 +1169,8 @@ export class SmartInboxEngine {
    * Ingests an inbound (or sent) email, parses RFC 5322 if raw, threads by References/In-Reply-To,
    * categorizes with learned overrides + heuristics, and scans for phishing/suspicious links.
    */
-  ingestEmail(input: IngestEmailInput): IngestEmailResult {
+  // Import controls are deliberately separate from the HTTP-supplied message input.
+  ingestEmail(input: IngestEmailInput, internal?: { suppressObserver?: boolean }): IngestEmailResult {
     const ownerId = input.ownerId?.trim();
     const accountId = input.accountId?.trim();
     if (!ownerId) {
@@ -1450,7 +1451,7 @@ export class SmartInboxEngine {
 
     const thread = this.threads.get(threadId)!;
     this.emitThreadChanged(thread, [storedMessage]);
-    if (this.ingestObserver && explicitFolder !== 'SENT' && explicitFolder !== 'DRAFTS') {
+    if (!internal?.suppressObserver && this.ingestObserver && explicitFolder !== 'SENT' && explicitFolder !== 'DRAFTS') {
       try {
         this.ingestObserver({
           message: { ...storedMessage },

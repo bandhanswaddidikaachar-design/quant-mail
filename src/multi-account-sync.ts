@@ -384,7 +384,30 @@ export interface MailAlias {
   verified: boolean;
 }
 
+interface ProviderItem {
+  id: string;
+  unread?: boolean;
+}
+
+/** Only IDs and read state, never message content. Apply `end` only once pending is empty. */
+interface ProviderPage {
+  kind: 'list' | 'history' | 'graph';
+  pending: ProviderItem[];
+  next?: string;
+  end?: string;
+}
+
+interface VaultedCursor {
+  kind: 'oauth-sync-v1';
+  provider: MailProviderType;
+  email: string;
+  cursor: SyncCursor;
+}
+
 export interface SyncCursor {
+  mailbox?: string;
+  page?: ProviderPage;
+  hasMore?: boolean;
   /** Gmail incremental sync cursor (`users.history.list`) */
   historyId?: string;
   /** Microsoft Graph incremental sync cursor (`/messages/delta`) */
@@ -438,6 +461,9 @@ export interface ConnectAccountRequest {
 }
 
 export interface SyncCursorPatch {
+  mailbox?: string;
+  page?: ProviderPage;
+  hasMore?: boolean;
   historyId?: string;
   deltaToken?: string;
   uidValidity?: number;
@@ -536,7 +562,7 @@ export class CredentialVault {
     return Buffer.from(`${accountId}:${ownerId}`, 'utf8');
   }
 
-  encrypt(credentials: AccountCredentials, accountId: string, ownerId: string): EncryptedCredentialEnvelope {
+  encrypt(credentials: AccountCredentials | VaultedCursor, accountId: string, ownerId: string): EncryptedCredentialEnvelope {
     const iv = randomBytes(12); // Strict 96-bit NIST-recommended GCM IV
     const aad = this.buildAad(accountId, ownerId);
     const cipher = createCipheriv('aes-256-gcm', this.masterKey, iv, { authTagLength: 16 });
@@ -556,7 +582,9 @@ export class CredentialVault {
     };
   }
 
-  decrypt(envelope: EncryptedCredentialEnvelope, accountId: string, ownerId: string): AccountCredentials {
+  decrypt<T extends AccountCredentials | VaultedCursor = AccountCredentials>(
+    envelope: EncryptedCredentialEnvelope, accountId: string, ownerId: string,
+  ): T {
     if (envelope.algorithm !== 'aes-256-gcm') {
       throw new MultiAccountSyncError('UNSUPPORTED_CIPHER', `Unsupported vault algorithm '${envelope.algorithm}'`, 500);
     }
@@ -577,7 +605,7 @@ export class CredentialVault {
       decipher.setAAD(aad);
       decipher.setAuthTag(authTag);
       const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-      return JSON.parse(decrypted) as AccountCredentials;
+      return JSON.parse(decrypted) as T;
     } catch {
       throw new MultiAccountSyncError(
         'CREDENTIAL_DECRYPTION_FAILED',
@@ -658,6 +686,9 @@ export interface RestoreAccountRequest {
   email: string;
   displayName?: string;
   aliases?: MailAlias[];
+  /** Only supplied by trusted persistence when an explicit vault key is configured. */
+  oauthEnvelope?: unknown;
+  syncCursor?: unknown;
   status?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -683,6 +714,7 @@ export interface SyncMessageEnvelope {
   messageId: string;
   raw: string;
   parsed: ParsedRawEmail;
+  unread?: boolean;
   folder: string;
   uid?: number;
   flags: string[];
@@ -703,6 +735,8 @@ export interface LiveSyncOptions {
   onMessage?: (message: SyncMessageEnvelope) => void | Promise<void>;
   /** IMAP client factory override (tests / custom transports) */
   imapClientFactory?: ImapClientFactory;
+  /** Internal resume path for non-OAuth accounts retaining their credentials. */
+  resume?: boolean;
   /** Force a full mailbox resync even when a cursor exists */
   forceFullResync?: boolean;
 }
@@ -712,6 +746,7 @@ export interface LiveSyncResult {
   provider: MailProviderType;
   messages: SyncMessageEnvelope[];
   syncedCount: number;
+  hasMore: boolean;
   cursor: SyncCursorPatch;
   requiresFullResync: boolean;
   warnings: string[];
@@ -1766,6 +1801,75 @@ interface SmtpResponse {
 // Provider payload helpers
 // ---------------------------------------------------------------------------
 
+export function isOAuthMailbox(provider: MailProviderType): provider is 'GMAIL_OAUTH' | 'OUTLOOK_GRAPH' {
+  return provider === 'GMAIL_OAUTH' || provider === 'OUTLOOK_GRAPH';
+}
+
+function providerData(valid: unknown): asserts valid {
+  if (!valid) throw new MultiAccountSyncError('PROVIDER_INVALID_RESPONSE', 'Invalid mailbox response', 502);
+}
+
+function checkedGraphLink(link: unknown): string {
+  providerData(typeof link === 'string' && link.length <= 16384 && URL.canParse(link));
+  const url = new URL(link);
+  providerData(url.protocol === 'https:' && url.origin === 'https://graph.microsoft.com' && !url.username && !url.password && !url.hash);
+  return url.href;
+}
+
+function checkedHistoryId(value: unknown): string {
+  providerData(typeof value === 'string' && /^\d{1,24}$/.test(value));
+  return value;
+}
+
+function checkedPage(page: ProviderPage, graph: boolean): ProviderPage {
+  providerData(graph ? page.kind === 'graph' : page.kind === 'list' || page.kind === 'history');
+  providerData(Array.isArray(page.pending) && page.pending.length <= 10000);
+  for (const item of page.pending) {
+    providerData(typeof item.id === 'string' && /^[a-zA-Z0-9_+/=-]{1,1024}$/.test(item.id));
+    providerData(item.unread === undefined || typeof item.unread === 'boolean');
+  }
+  providerData((page.next === undefined) !== (page.end === undefined));
+  if (graph) checkedGraphLink(page.next ?? page.end);
+  else if (page.next !== undefined) providerData(typeof page.next === 'string' && /^\S{1,4096}$/.test(page.next));
+  else checkedHistoryId(page.end);
+  return page;
+}
+
+function checkedOAuthCursor(cursor: SyncCursor, provider: MailProviderType): SyncCursor {
+  const graph = provider === 'OUTLOOK_GRAPH';
+  providerData(Number.isSafeInteger(cursor.syncedMessageCount) && cursor.syncedMessageCount >= 0);
+  if (cursor.mailbox === undefined) {
+    // A failed first pass has diagnostic state but no position from which to resume.
+    providerData(cursor.syncedMessageCount === 0 && !cursor.lastSyncedAt && !cursor.page && !cursor.historyId && !cursor.deltaToken);
+    return cursor;
+  }
+  providerData(typeof cursor.mailbox === 'string' && cursor.mailbox.length > 0 && cursor.mailbox.length <= 512);
+  providerData(typeof cursor.lastSyncedAt === 'string' && Number.isFinite(Date.parse(cursor.lastSyncedAt)));
+  if (cursor.page) checkedPage(cursor.page, graph);
+  if (graph) {
+    if (!cursor.page || cursor.deltaToken !== undefined) checkedGraphLink(cursor.deltaToken);
+  } else checkedHistoryId(cursor.historyId);
+  return cursor;
+}
+
+function validEnvelope(value: unknown, keyId: string): value is EncryptedCredentialEnvelope {
+  const data = value as Partial<EncryptedCredentialEnvelope> | null;
+  return data?.algorithm === 'aes-256-gcm' && data.keyId === keyId &&
+    typeof data.ivHex === 'string' && /^[a-f0-9]{24}$/i.test(data.ivHex) &&
+    typeof data.authTagHex === 'string' && /^[a-f0-9]{32}$/i.test(data.authTagHex) &&
+    typeof data.ciphertextB64 === 'string' && /^[a-zA-Z0-9+/]+={0,2}$/.test(data.ciphertextB64) &&
+    typeof data.encryptedAt === 'string' && Number.isFinite(Date.parse(data.encryptedAt));
+}
+
+/** Shared by account lists (including sign-in responses) and account REST responses. */
+export function publicMailAccount(account: RedactedMailAccount): RedactedMailAccount {
+  const { syncedMessageCount, lastSyncedAt, syncState, requiresFullResync, lastError, hasMore } = account.syncCursor;
+  return { ...account, syncCursor: {
+    syncedMessageCount, lastSyncedAt, syncState, requiresFullResync, hasMore,
+    lastError: lastError && !/^[A-Z][A-Z0-9_]{1,63}$/.test(lastError) ? 'SYNC_FAILED' : lastError,
+  } };
+}
+
 function decodeBase64Url(value: string): string {
   const normalized = value.replace(/-/g, '+').replace(/_/g, '/');
   return Buffer.from(normalized, 'base64').toString('utf8');
@@ -1843,6 +1947,8 @@ export interface GraphEmailAddress {
 
 export interface GraphMessage {
   id?: string;
+  isRead?: boolean;
+  '@removed'?: unknown;
   internetMessageId?: string;
   subject?: string;
   body?: { contentType?: string; content?: string };
@@ -1913,6 +2019,8 @@ export function buildRawFromGraphMessage(message: GraphMessage): string {
 export class MultiAccountSyncEngine {
   private readonly vault: CredentialVault;
   private readonly accounts = new Map<string, StoredAccountRecord>();
+  private readonly refreshing = new WeakMap<StoredAccountRecord, Promise<AccountCredentials>>();
+  private saveAccount?: (account: RedactedMailAccount) => void;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
   private readonly imapFactory: ImapClientFactory;
@@ -1920,7 +2028,6 @@ export class MultiAccountSyncEngine {
   private readonly moxInbox?: MoxInboxPort;
   /** Internal ingest cursor for providers without a readable inbox API */
   private readonly pendingIngest = new Map<string, Array<{ raw: string; folder?: string }>>();
-  private readonly pendingSequence = new Map<string, number>();
 
   constructor(options: MultiAccountSyncEngineOptions = {}) {
     this.vault = options.vault ?? new CredentialVault({ masterKey: options.masterKey });
@@ -1931,13 +2038,51 @@ export class MultiAccountSyncEngine {
     this.moxInbox = options.moxInbox;
   }
 
+  /** The server installs a synchronous, throwing write-through hook (including token rotation). */
+  setAccountPersistence(save: (account: RedactedMailAccount) => void): void {
+    this.saveAccount = save;
+  }
+
+  /** A reconnect may replace credentials, never the mailbox identity or its owner. */
+  linkAccount(request: ConnectAccountRequest, localDomains: readonly string[]): RedactedMailAccount {
+    const ownerId = request.ownerId?.trim();
+    const email = normalizeEmail(request.email);
+    const oauth = isOAuthMailbox(request.provider);
+    if (oauth) {
+      for (const address of [email, ...(request.aliases ?? []).map((alias) => normalizeEmail(alias.email))]) {
+        const domain = address.slice(address.lastIndexOf('@') + 1).replace(/\.$/, '');
+        if (domain === 'quantmail.in' || localDomains.includes(domain)) {
+          throw new MultiAccountSyncError('LOCAL_DOMAIN_RESERVED', 'Cannot link a local mailbox via OAuth', 403);
+        }
+      }
+    }
+    const existing = [...this.accounts.values()].find((item) => item.ownerId === ownerId && item.email === email);
+    const requestedId = request.accountId?.trim();
+    if (requestedId && this.accounts.has(requestedId)) this.requireOwnedRecord(requestedId, ownerId);
+    if ((existing && (!oauth || existing.provider !== request.provider)) ||
+        (oauth && requestedId && requestedId !== existing?.accountId)) {
+      throw new MultiAccountSyncError('ACCOUNT_CONFLICT', 'Mailbox identity does not match', 409);
+    }
+    const account = existing
+      ? this.rotateAccountCredentials(existing.accountId, ownerId, request.credentials)
+      : this.connectAccount({ ...request, ownerId, email });
+    try {
+      this.saveAccount?.(account);
+      return account;
+    } catch (error) {
+      if (existing) this.accounts.set(existing.accountId, existing);
+      else this.accounts.delete(account.accountId);
+      throw error;
+    }
+  }
+
   connectAccount(request: ConnectAccountRequest): RedactedMailAccount {
     const ownerId = request.ownerId?.trim();
     if (!ownerId) {
       throw new MultiAccountSyncError('INVALID_OWNER_ID', 'ownerId is required', 400);
     }
 
-    if (!(request.provider in MAIL_PROVIDER_CATALOG)) {
+    if (typeof request.provider !== 'string' || !Object.hasOwn(MAIL_PROVIDER_CATALOG, request.provider)) {
       throw new MultiAccountSyncError('UNSUPPORTED_PROVIDER', `Unsupported mail provider '${String(request.provider)}'`, 400);
     }
 
@@ -1973,6 +2118,8 @@ export class MultiAccountSyncEngine {
       .slice(0, 16);
 
     const now = new Date().toISOString();
+    // OAuth checkpoints originate only in successful provider passes, never in connect payloads.
+    const initial = isOAuthMailbox(request.provider) ? undefined : request.initialCursor;
     const record: StoredAccountRecord = {
       accountId,
       ownerId,
@@ -1985,11 +2132,9 @@ export class MultiAccountSyncEngine {
       credentialFingerprint,
       hasCredentials: true,
       syncCursor: {
-        historyId: request.initialCursor?.historyId,
-        deltaToken: request.initialCursor?.deltaToken,
-        uidValidity: request.initialCursor?.uidValidity,
-        lastUid: request.initialCursor?.lastUid,
-        modSeq: request.initialCursor?.modSeq,
+        uidValidity: initial?.uidValidity,
+        lastUid: initial?.lastUid,
+        modSeq: initial?.modSeq,
         syncedMessageCount: 0,
         requiresFullResync: false,
         syncState: 'IDLE',
@@ -2008,40 +2153,74 @@ export class MultiAccountSyncEngine {
    *
    * - `QUANT_MOX`: platform-managed mailbox; a fresh internal `moxApiKey` is vaulted so the
    *   account is immediately usable. The user's password is never required.
-   * - External providers: their secrets are not recoverable from persistence, so the account
-   *   is restored with an empty vault entry and status `NEEDS_REAUTH`. Sync and send refuse
-   *   to run until credentials are rotated in.
+   * - External accounts without an authenticated OAuth envelope fail closed. Legacy
+   *   fingerprints and custom IMAP credentials cannot be used to authorize a sync.
    *
    * Idempotent: an already-registered accountId is returned unchanged.
    */
   restoreAccount(request: RestoreAccountRequest): RedactedMailAccount {
-    const existing = this.accounts.get(request.accountId);
+    const existing = this.accounts.get(request.accountId.trim());
     if (existing) {
-      return this.toRedactedAccount(existing);
+      return this.toRedactedAccount(this.requireOwnedRecord(existing.accountId, request.ownerId.trim()));
     }
     const ownerId = request.ownerId?.trim();
     if (!ownerId) {
       throw new MultiAccountSyncError('INVALID_OWNER_ID', 'ownerId is required', 400);
     }
-    if (!(request.provider in MAIL_PROVIDER_CATALOG)) {
+    if (typeof request.provider !== 'string' || !Object.hasOwn(MAIL_PROVIDER_CATALOG, request.provider)) {
       throw new MultiAccountSyncError('UNSUPPORTED_PROVIDER', `Unsupported mail provider '${String(request.provider)}'`, 400);
     }
     const accountId = request.accountId.trim();
     const email = normalizeEmail(request.email);
     const isPlatformMailbox = request.provider === 'QUANT_MOX';
     const credentials: AccountCredentials = isPlatformMailbox ? { moxApiKey: `qm_mox_${randomUUID()}` } : {};
-    const encryptedCredentials = this.vault.encrypt(credentials, accountId, ownerId);
+    const oauth = isOAuthMailbox(request.provider);
+    let restored: EncryptedCredentialEnvelope | undefined;
+    const envelope = request.oauthEnvelope;
+    if (oauth && request.status !== 'DISCONNECTED' && validEnvelope(envelope, this.vault.keyId)) {
+      try {
+        const opened = this.vault.decrypt(envelope, accountId, ownerId);
+        validateProviderCredentials(request.provider, opened);
+        restored = { ...envelope };
+      } catch {
+        // Wrong key, bad tag or wrong owner: retain the row for a safe reconnect.
+      }
+    }
+    const encryptedCredentials = restored ?? this.vault.encrypt(credentials, accountId, ownerId);
     const credentialFingerprint = createHash('sha256')
       .update(`${encryptedCredentials.keyId}:${encryptedCredentials.ivHex}:${encryptedCredentials.authTagHex}`)
       .digest('hex')
       .slice(0, 16);
 
     const persistedStatus = request.status;
-    const status: AccountStatus = !isPlatformMailbox
-      ? 'NEEDS_REAUTH'
-      : persistedStatus === 'DISCONNECTED' || persistedStatus === 'SYNC_ERROR'
-        ? persistedStatus
-        : 'CONNECTED';
+    const hasCredentials = isPlatformMailbox || Boolean(restored);
+    const status: AccountStatus = (oauth || isPlatformMailbox) && persistedStatus === 'DISCONNECTED'
+      ? 'DISCONNECTED'
+      : !hasCredentials || (oauth && persistedStatus === 'NEEDS_REAUTH')
+        ? 'NEEDS_REAUTH'
+        : persistedStatus === 'SYNC_ERROR' ? 'SYNC_ERROR' : 'CONNECTED';
+    let syncCursor: SyncCursor = {
+      syncedMessageCount: 0,
+      requiresFullResync: !isPlatformMailbox,
+      syncState: 'IDLE',
+      lastError: null,
+    };
+    if (restored) {
+      const sealed = (request.syncCursor as { sealed?: unknown } | undefined)?.sealed;
+      if (validEnvelope(sealed, this.vault.keyId)) {
+        try {
+          const saved = this.vault.decrypt<VaultedCursor>(sealed, accountId, ownerId);
+          if (saved.kind === 'oauth-sync-v1' && saved.provider === request.provider && saved.email === email) {
+            syncCursor = checkedOAuthCursor(saved.cursor, request.provider);
+          }
+        } catch {
+          // Invalid/legacy checkpoints trigger a fresh listing, never a provider request to an untrusted link.
+        }
+      }
+    }
+    syncCursor.syncState = status === 'SYNC_ERROR' ? 'ERROR' : 'IDLE';
+    syncCursor.lastError = status === 'NEEDS_REAUTH' ? 'ACCOUNT_NEEDS_REAUTH'
+      : status === 'SYNC_ERROR' ? syncCursor.lastError ?? 'SYNC_FAILED' : null;
 
     const now = new Date().toISOString();
     const record: StoredAccountRecord = {
@@ -2054,13 +2233,8 @@ export class MultiAccountSyncEngine {
       status,
       encryptedCredentials,
       credentialFingerprint,
-      hasCredentials: isPlatformMailbox,
-      syncCursor: {
-        syncedMessageCount: 0,
-        requiresFullResync: !isPlatformMailbox,
-        syncState: 'IDLE',
-        lastError: isPlatformMailbox ? null : 'Credentials must be re-entered after restart',
-      },
+      hasCredentials,
+      syncCursor,
       createdAt: request.createdAt || now,
       updatedAt: request.updatedAt || now,
     };
@@ -2088,7 +2262,7 @@ export class MultiAccountSyncEngine {
     const results: RedactedMailAccount[] = [];
     for (const record of this.accounts.values()) {
       if (ownerId && record.ownerId !== ownerId) continue;
-      results.push(this.toRedactedAccount(record));
+      results.push(publicMailAccount(this.toRedactedAccount(record)));
     }
     return results;
   }
@@ -2112,8 +2286,10 @@ export class MultiAccountSyncEngine {
    * Rotates account credentials using a freshly generated 12-byte IV.
    */
   rotateAccountCredentials(accountId: string, ownerId: string, newCredentials: AccountCredentials): RedactedMailAccount {
-    const record = this.requireOwnedRecord(accountId, ownerId);
-    validateProviderCredentials(record.provider, newCredentials);
+    const previous = this.requireOwnedRecord(accountId, ownerId);
+    validateProviderCredentials(previous.provider, newCredentials);
+    // Swap records so an earlier async refresh or sync cannot mutate the new authorization.
+    const record = { ...previous, syncCursor: { ...previous.syncCursor } };
 
     const encryptedCredentials = this.vault.encrypt(newCredentials, accountId, ownerId);
     record.encryptedCredentials = encryptedCredentials;
@@ -2122,14 +2298,24 @@ export class MultiAccountSyncEngine {
       .digest('hex')
       .slice(0, 16);
     record.hasCredentials = true;
-    if (record.status === 'NEEDS_REAUTH') {
+    if (record.status === 'NEEDS_REAUTH' || isOAuthMailbox(record.provider)) {
       record.status = 'CONNECTED';
       record.syncCursor.syncState = 'IDLE';
       record.syncCursor.lastError = null;
     }
     record.updatedAt = new Date().toISOString();
-
+    this.accounts.set(accountId, record);
     return this.toRedactedAccount(record);
+  }
+
+  /** Keep page links and tokens private, authenticated and bound to the same owner/account as the vault. */
+  exportStoredCursor(accountId: string, ownerId: string): SyncCursor & { sealed?: EncryptedCredentialEnvelope } {
+    const record = this.requireOwnedRecord(accountId, ownerId);
+    const { provider, email, syncCursor: cursor } = record;
+    const safe = publicMailAccount(this.toRedactedAccount(record)).syncCursor;
+    if (!isOAuthMailbox(provider) || !record.hasCredentials) return safe;
+    const sealed = this.vault.encrypt({ kind: 'oauth-sync-v1', provider, email, cursor: checkedOAuthCursor(cursor, provider) }, accountId, ownerId);
+    return { ...safe, sealed };
   }
 
   /**
@@ -2160,6 +2346,14 @@ export class MultiAccountSyncEngine {
       cursor.uidValidity = patch.uidValidity;
     }
 
+    if (patch.hasMore !== undefined) cursor.hasMore = patch.hasMore;
+    if (patch.mailbox !== undefined) {
+      cursor.mailbox = patch.mailbox;
+      cursor.page = patch.page;
+      cursor.historyId = patch.historyId;
+      cursor.deltaToken = patch.deltaToken;
+      requiresFullResync = false;
+    }
     if (patch.historyId !== undefined) {
       cursor.historyId = patch.historyId;
       requiresFullResync = false;
@@ -2372,12 +2566,17 @@ export class MultiAccountSyncEngine {
     return this.toRedactedAccount(record);
   }
 
-  /**
-   * Marks an account disconnected. Credentials are retained in the AES-256-GCM
-   * vault so the account can be resumed by a later credential rotation.
-   */
+  /** OAuth disconnect discards both bearer material and continuation links. */
   disconnectAccount(accountId: string, ownerId: string): RedactedMailAccount {
-    const record = this.requireOwnedRecord(accountId, ownerId);
+    const previous = this.requireOwnedRecord(accountId, ownerId);
+    const record = { ...previous, syncCursor: { ...previous.syncCursor } };
+    if (isOAuthMailbox(record.provider)) {
+      record.encryptedCredentials = this.vault.encrypt({}, accountId, ownerId);
+      record.credentialFingerprint = '';
+      record.hasCredentials = false;
+      record.syncCursor = { syncedMessageCount: 0, requiresFullResync: true, syncState: 'IDLE' };
+    }
+    this.accounts.set(accountId, record);
     record.status = 'DISCONNECTED';
     record.syncCursor.syncState = 'IDLE';
     record.syncCursor.lastError = null;
@@ -2397,7 +2596,6 @@ export class MultiAccountSyncEngine {
     const queue = this.pendingIngest.get(record.accountId) ?? [];
     queue.push({ raw, folder });
     this.pendingIngest.set(record.accountId, queue);
-    this.pendingSequence.set(record.accountId, (this.pendingSequence.get(record.accountId) ?? 0) + 1);
     return queue.length;
   }
 
@@ -2421,7 +2619,7 @@ export class MultiAccountSyncEngine {
   ): Promise<LiveSyncResult> {
     const record = this.requireOwnedRecord(accountId, ownerId);
     this.assertHasCredentials(record);
-    if (record.status === 'DISCONNECTED') {
+    if (record.status === 'DISCONNECTED' && !options.resume) {
       throw new MultiAccountSyncError(
         'ACCOUNT_DISCONNECTED',
         `Account '${accountId}' is disconnected; reconnect it before syncing`,
@@ -2432,12 +2630,20 @@ export class MultiAccountSyncEngine {
     const startedAt = this.now().toISOString();
     const maxMessages = clampMaxMessages(options.maxMessages);
     const warnings: string[] = [];
+    const before = { ...record.syncCursor };
     record.syncCursor.syncState = 'SYNCING';
     record.updatedAt = startedAt;
 
     try {
       const credentials = this.vault.decrypt(record.encryptedCredentials, accountId, ownerId);
       const outcome = await this.dispatchLiveSync(record, credentials, options, warnings, maxMessages);
+      for (const message of outcome.messages) {
+        this.assertCurrent(record);
+        options.signal?.throwIfAborted();
+        await options.onMessage?.(message);
+      }
+      this.assertCurrent(record);
+      options.signal?.throwIfAborted();
       const finishedAt = this.now().toISOString();
       const patch: SyncCursorPatch = {
         ...outcome.patch,
@@ -2446,29 +2652,38 @@ export class MultiAccountSyncEngine {
         syncedAt: finishedAt,
         syncedDeltaCount: outcome.messages.length,
       };
-      this.updateSyncCursor(accountId, ownerId, patch);
-      record.status = 'CONNECTED';
+      const account = this.updateSyncCursor(accountId, ownerId, patch);
+      this.saveAccount?.(account);
+      if (record.provider === 'QUANT_MOX' && !this.moxInbox) {
+        this.pendingIngest.get(accountId)?.splice(0, outcome.messages.length);
+      }
 
       return {
         accountId,
         provider: record.provider,
         messages: outcome.messages,
         syncedCount: outcome.messages.length,
-        cursor: { ...patch },
+        hasMore: Boolean(patch.hasMore),
+        cursor: structuredClone(patch),
         requiresFullResync: outcome.requiresFullResync,
         warnings,
         startedAt,
         finishedAt,
       };
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      record.syncCursor.syncState = 'ERROR';
-      record.syncCursor.lastError = message;
-      record.status = 'SYNC_ERROR';
+      this.assertCurrent(record);
+      const systemCode = (err as NodeJS.ErrnoException | null)?.code;
+      const code = err instanceof MultiAccountSyncError ? err.code
+        : systemCode && CONNECT_ERROR_CODES.has(systemCode) ? systemCode : 'SYNC_FAILED';
+      const reauth = code.startsWith('OAUTH_REFRESH_') || code === 'OAUTH_CLIENT_ID_REQUIRED' || code === 'ACCOUNT_NEEDS_REAUTH';
+      const safeCode = reauth ? 'ACCOUNT_NEEDS_REAUTH' : code;
+      // Roll back only the checkpoint. A refresh token may already have rotated remotely.
+      record.syncCursor = { ...before, syncState: 'ERROR', lastError: safeCode };
+      record.status = reauth ? 'NEEDS_REAUTH' : 'SYNC_ERROR';
       record.updatedAt = this.now().toISOString();
-      throw err instanceof MultiAccountSyncError
-        ? err
-        : new MultiAccountSyncError('SYNC_FAILED', message, 502);
+      this.saveAccount?.(this.toRedactedAccount(record));
+      const status = err instanceof MultiAccountSyncError && err.statusCode !== 401 ? err.statusCode : 502;
+      throw new MultiAccountSyncError(safeCode, reauth ? 'Reconnect this mailbox' : `Mailbox sync failed (${safeCode})`, reauth ? 409 : status);
     }
   }
 
@@ -2691,8 +2906,8 @@ export class MultiAccountSyncEngine {
   /**
    * Returns a SYNC_ERROR / DISCONNECTED account to CONNECTED and runs one live sync pass
    * (same semantics as `syncAccountLive`). A sync failure is reported in `syncError`
-   * instead of throwing; the account then reflects the post-sync status. The caller is
-   * responsible for ingesting `sync.messages`.
+   * instead of throwing; the account then reflects the post-sync status. Supply onMessage
+   * to write each message before the cursor is committed.
    */
   async resumeAccount(
     ownerId: string,
@@ -2700,17 +2915,10 @@ export class MultiAccountSyncEngine {
     syncOptions: LiveSyncOptions = {},
   ): Promise<ResumeAccountResult> {
     const record = this.requireOwnedRecord(accountId, ownerId);
-    if (record.hasCredentials && (record.status === 'SYNC_ERROR' || record.status === 'DISCONNECTED')) {
-      record.status = 'CONNECTED';
-      record.syncCursor.syncState = 'IDLE';
-      record.syncCursor.lastError = null;
-      record.updatedAt = this.now().toISOString();
-    }
-
     let sync: LiveSyncResult | null = null;
     let syncError: string | undefined;
     try {
-      sync = await this.syncAccountLive(accountId, ownerId, syncOptions);
+      sync = await this.syncAccountLive(accountId, ownerId, { ...syncOptions, resume: true });
     } catch (err) {
       syncError = err instanceof Error ? err.message : String(err);
     }
@@ -2891,6 +3099,7 @@ export class MultiAccountSyncEngine {
         this.fetchImpl(url, {
           method: 'GET',
           headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
+          redirect: 'error',
           signal: AbortSignal.timeout(timeoutMs),
         }),
         timeoutMs,
@@ -2930,11 +3139,11 @@ export class MultiAccountSyncEngine {
   ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
     switch (record.provider) {
       case 'GMAIL_OAUTH':
-        return this.syncGmail(record, credentials, options, warnings, maxMessages);
+        return this.syncGmail(record, credentials, options, maxMessages);
       case 'OUTLOOK_GRAPH':
-        return this.syncOutlook(record, credentials, options, warnings, maxMessages);
+        return this.syncOutlook(record, credentials, options, maxMessages);
       case 'CUSTOM_IMAP':
-        return this.syncImap(record, credentials, options, warnings, maxMessages);
+        return this.syncImap(record, credentials, options, maxMessages);
       case 'QUANT_MOX':
         return this.syncMox(record, credentials, options, warnings, maxMessages);
       default:
@@ -2946,105 +3155,117 @@ export class MultiAccountSyncEngine {
     }
   }
 
+  /** Drain a saved tail first. A page token or terminal watermark applies AFTER its last item. */
+  private async collectBatch(
+    saved: ProviderPage | undefined,
+    maxMessages: number,
+    readPage: (next?: string) => Promise<ProviderPage>,
+  ): Promise<{ items: ProviderItem[]; page?: ProviderPage; end?: string }> {
+    const items: ProviderItem[] = [];
+    const seen = new Set<string>();
+    let pages = 0;
+    let page = saved ?? await readPage();
+    if (!saved) pages++;
+    for (;;) {
+      let i = 0;
+      while (i < page.pending.length && items.length < maxMessages) {
+        const item = page.pending[i++]!;
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        items.push(item);
+      }
+      if (i === page.pending.length && !page.next) return { items, end: page.end };
+      if (items.length >= maxMessages || pages >= 20) {
+        return { items, page: { ...page, pending: page.pending.slice(i) } };
+      }
+      page = await readPage(page.next);
+      pages++;
+    }
+  }
+
   // ---- Gmail REST ---------------------------------------------------------
 
   private async syncGmail(
     record: StoredAccountRecord,
     credentials: AccountCredentials,
     options: LiveSyncOptions,
-    warnings: string[],
     maxMessages: number,
   ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
     const token = await this.ensureAccessToken(record, credentials, 'GMAIL_OAUTH', options);
-    const headers = {
-      authorization: `Bearer ${token.accessToken ?? ''}`,
-      accept: 'application/json',
-    };
+    const headers = { authorization: `Bearer ${token.accessToken}`, accept: 'application/json' };
+    const base = 'https://gmail.googleapis.com/gmail/v1/users/me';
     const mailbox = options.mailbox?.trim() || 'INBOX';
-    const storedHistoryId = options.forceFullResync ? undefined : record.syncCursor.historyId;
+    const cursor = record.syncCursor;
+    let requiresFullResync = Boolean(options.forceFullResync || cursor.mailbox !== mailbox);
+    const saved = requiresFullResync ? undefined : cursor.page;
+    let baseline = requiresFullResync ? undefined : cursor.historyId;
+    let listing = !baseline || saved?.kind === 'list';
+    type Ref = { id: string; labelIds?: string[] };
+    type History = { messages?: Ref[]; messagesAdded?: Array<{ message: Ref }> };
 
-    const ids = new Set<string>();
-    let requiresFullResync = Boolean(options.forceFullResync);
-    let historyId: string | undefined;
-
-    if (storedHistoryId) {
-      const historyUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/history');
-      historyUrl.searchParams.set('startHistoryId', storedHistoryId);
-      historyUrl.searchParams.set('historyTypes', 'messageAdded');
-      historyUrl.searchParams.set('maxResults', String(maxMessages));
-      const response = await this.requestText(historyUrl.toString(), { headers }, options);
-      if (response.status === 404 || response.status === 410) {
-        requiresFullResync = true;
-      } else if (!response.ok) {
-        throw new MultiAccountSyncError(
-          'GMAIL_HISTORY_SYNC_FAILED',
-          `Gmail history.list failed with HTTP ${response.status}`,
-          502,
-        );
-      } else {
-        const payload = this.parseJson<{
-          history?: Array<{ messages?: Array<{ id?: string }>; messagesAdded?: Array<{ message?: { id?: string } }> }>;
-          historyId?: string;
-        }>(response.text, 'Gmail history.list');
-        for (const entry of payload.history ?? []) {
-          for (const message of entry.messages ?? []) {
-            if (message.id) ids.add(message.id);
-          }
-          for (const addition of entry.messagesAdded ?? []) {
-            if (addition.message?.id) ids.add(addition.message.id);
-          }
-        }
-        historyId = payload.historyId;
+    const readPage = async (next?: string): Promise<ProviderPage> => {
+      this.assertCurrent(record);
+      if (!baseline) {
+        // Capture BEFORE listing: mail delivered during pagination belongs to the next history pass.
+        const profile = await this.requestJson<{ historyId?: string }>(`${base}/profile`, { headers }, options, 'Gmail profile');
+        this.assertCurrent(record);
+        baseline = checkedHistoryId(profile.historyId);
       }
+      const url = new URL(`${base}/${listing ? 'messages' : 'history'}`);
+      url.searchParams.set('maxResults', String(maxMessages));
+      url.searchParams.set(listing ? 'labelIds' : 'labelId', mailbox);
+      if (!listing) {
+        url.searchParams.set('startHistoryId', baseline);
+        url.searchParams.set('historyTypes', 'messageAdded');
+      }
+      if (next) url.searchParams.set('pageToken', next);
+      const res = await this.requestText(url.href, { headers }, options);
+      if (!listing && (res.status === 404 || res.status === 410)) {
+        throw new MultiAccountSyncError('GMAIL_HISTORY_EXPIRED', 'History expired', 502);
+      }
+      if (!res.ok) throw new MultiAccountSyncError(listing ? 'GMAIL_LIST_FAILED' : 'GMAIL_HISTORY_SYNC_FAILED', 'Gmail listing failed', 502);
+      const data = this.parseJson<{
+        messages?: Ref[]; history?: History[]; nextPageToken?: string; historyId?: string;
+      }>(res.text, 'Gmail listing');
+      providerData(res.text.trim() && data && typeof data === 'object' && !Array.isArray(data) && !('error' in data));
+      providerData(data.messages === undefined || Array.isArray(data.messages));
+      providerData(data.history === undefined || Array.isArray(data.history));
+      const refs = listing ? data.messages ?? [] : (data.history ?? []).flatMap((entry) =>
+        entry.messagesAdded?.map((addition) => addition.message) ?? entry.messages ?? []);
+      const pending = refs.filter((ref) => {
+        providerData(ref && (ref.labelIds === undefined || Array.isArray(ref.labelIds)));
+        return !ref.labelIds || ref.labelIds.includes(mailbox);
+      }).map(({ id }) => ({ id }));
+      return checkedPage({
+        kind: listing ? 'list' : 'history', pending, next: data.nextPageToken,
+        end: data.nextPageToken === undefined ? (listing ? baseline : checkedHistoryId(data.historyId)) : undefined,
+      }, false);
+    };
+
+    let batch;
+    try {
+      batch = await this.collectBatch(saved, maxMessages, readPage);
+    } catch (error) {
+      if (!(error instanceof MultiAccountSyncError) || error.code !== 'GMAIL_HISTORY_EXPIRED') throw error;
+      baseline = undefined;
+      listing = requiresFullResync = true;
+      batch = await this.collectBatch(undefined, maxMessages, readPage);
     }
-
-    if (!storedHistoryId || requiresFullResync) {
-      const listUrl = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
-      listUrl.searchParams.set('maxResults', String(maxMessages));
-      listUrl.searchParams.set('labelIds', mailbox);
-      const response = await this.requestText(listUrl.toString(), { headers }, options);
-      if (!response.ok) {
-        throw new MultiAccountSyncError(
-          'GMAIL_LIST_FAILED',
-          `Gmail messages.list failed with HTTP ${response.status}`,
-          502,
-        );
-      }
-      const payload = this.parseJson<{ messages?: Array<{ id?: string }> }>(response.text, 'Gmail messages.list');
-      for (const message of payload.messages ?? []) {
-        if (message.id) ids.add(message.id);
-      }
-      const profile = await this.requestJson<{ historyId?: string }>(
-        'https://gmail.googleapis.com/gmail/v1/users/me/profile',
-        { headers },
-        options,
-        'Gmail profile',
-      );
-      historyId = profile.historyId ?? historyId;
-    }
-
     const messages: SyncMessageEnvelope[] = [];
-    for (const id of [...ids].slice(0, maxMessages)) {
-      const url = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=raw`;
-      const response = await this.requestText(url, { headers }, options);
-      if (!response.ok) {
-        warnings.push(`Gmail message ${id} fetch failed with HTTP ${response.status}`);
-        continue;
-      }
-      const payload = this.parseJson<{ raw?: string; historyId?: string }>(response.text, `Gmail message ${id}`);
-      if (!payload.raw) {
-        warnings.push(`Gmail message ${id} returned no raw RFC 5322 payload`);
-        continue;
-      }
-      const raw = decodeBase64Url(payload.raw);
-      const envelope = this.buildEnvelope('GMAIL_OAUTH', id, raw, mailbox, undefined, []);
-      if (envelope) messages.push(envelope);
-      else warnings.push(`Gmail message ${id} could not be parsed as RFC 5322`);
-      historyId = historyId ?? payload.historyId;
+    for (const { id } of batch.items) {
+      this.assertCurrent(record);
+      const url = `${base}/messages/${encodeURIComponent(id)}?format=raw`;
+      const res = await this.requestText(url, { headers }, options);
+      if (!res.ok) throw new MultiAccountSyncError('GMAIL_MESSAGE_FETCH_FAILED', 'Gmail message unavailable', 502);
+      const data = this.parseJson<{ raw?: string; labelIds?: string[] }>(res.text, 'Gmail message');
+      providerData(typeof data.raw === 'string' && /^[A-Za-z0-9_+/-]+={0,2}$/.test(data.raw));
+      providerData(data.labelIds === undefined || Array.isArray(data.labelIds));
+      if (data.labelIds && !data.labelIds.includes(mailbox)) continue;
+      const envelope = this.buildEnvelope('GMAIL_OAUTH', id, decodeBase64Url(data.raw), mailbox);
+      providerData(envelope?.parsed.from);
+      messages.push({ ...envelope, unread: data.labelIds?.includes('UNREAD') });
     }
-
-    const patch: SyncCursorPatch = {};
-    if (historyId) patch.historyId = historyId;
+    const patch = { mailbox, historyId: checkedHistoryId(batch.end ?? baseline), page: batch.page, hasMore: Boolean(batch.page) };
     return { messages, patch, requiresFullResync };
   }
 
@@ -3054,102 +3275,56 @@ export class MultiAccountSyncEngine {
     record: StoredAccountRecord,
     credentials: AccountCredentials,
     options: LiveSyncOptions,
-    warnings: string[],
     maxMessages: number,
   ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
     const token = await this.ensureAccessToken(record, credentials, 'OUTLOOK_GRAPH', options);
-    const headers = {
-      authorization: `Bearer ${token.accessToken ?? ''}`,
-      accept: 'application/json',
-    };
+    const headers = { authorization: `Bearer ${token.accessToken}`, accept: 'application/json' };
     const mailbox = options.mailbox?.trim() || 'inbox';
-    const baseDelta =
-      `https://graph.microsoft.com/v1.0/me/mailFolders/${encodeURIComponent(mailbox)}/messages/delta` +
-      '?$select=id,internetMessageId,subject,body,from,toRecipients,ccRecipients,replyTo,receivedDateTime';
-    const storedDelta = options.forceFullResync ? undefined : record.syncCursor.deltaToken;
-
-    const messages: SyncMessageEnvelope[] = [];
-    const seen = new Set<string>();
-    let deltaToken: string | undefined;
-    let requiresFullResync = Boolean(options.forceFullResync);
-    let startUrl: string =
-      storedDelta && /^https?:\/\//i.test(storedDelta) ? storedDelta : baseDelta;
-
-    for (let attempt = 0; attempt < 2 && messages.length < maxMessages; attempt += 1) {
-      let nextUrl: string | undefined = startUrl;
-      let pages = 0;
-      let retryFull = false;
-
-      while (nextUrl && messages.length < maxMessages && pages < 20) {
-        pages += 1;
-        const response = await this.requestText(nextUrl, { headers }, options);
-        if (response.status === 410 || response.status === 404) {
-          requiresFullResync = true;
-          retryFull = true;
-          break;
-        }
-        if (!response.ok) {
-          throw new MultiAccountSyncError(
-            'GRAPH_DELTA_SYNC_FAILED',
-            `Microsoft Graph delta failed with HTTP ${response.status}`,
-            502,
-          );
-        }
-        const payload = this.parseJson<{
-          value?: GraphMessage[];
-          '@odata.nextLink'?: string;
-          '@odata.deltaLink'?: string;
-        }>(response.text, 'Microsoft Graph delta');
-
-        for (const message of payload.value ?? []) {
-          if (messages.length >= maxMessages) break;
-          const id = message.id?.trim();
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-          const raw = await this.fetchGraphRawMessage(id, headers, options, warnings);
-          const envelope = this.buildEnvelope(
-            'OUTLOOK_GRAPH',
-            id,
-            raw ?? buildRawFromGraphMessage(message),
-            mailbox,
-            undefined,
-            [],
-          );
-          if (envelope) messages.push(envelope);
-          else warnings.push(`Graph message ${id} could not be parsed as RFC 5322`);
-        }
-
-        nextUrl = payload['@odata.nextLink'];
-        if (payload['@odata.deltaLink']) {
-          deltaToken = payload['@odata.deltaLink'];
-        }
+    const base = 'https://graph.microsoft.com/v1.0/me';
+    const initial = `${base}/mailFolders/${encodeURIComponent(mailbox)}/messages/delta?$select=id,isRead,receivedDateTime&$orderby=receivedDateTime%20desc`;
+    const cursor = record.syncCursor;
+    let requiresFullResync = Boolean(options.forceFullResync || cursor.mailbox !== mailbox);
+    const saved = requiresFullResync ? undefined : cursor.page;
+    let delta = requiresFullResync ? undefined : cursor.deltaToken;
+    const readPage = async (next?: string): Promise<ProviderPage> => {
+      this.assertCurrent(record);
+      const url = checkedGraphLink(next ?? delta ?? initial);
+      const res = await this.requestText(url, { headers: { ...headers, prefer: `odata.maxpagesize=${maxMessages}` } }, options);
+      if ((res.status === 410 || res.status === 404) && url !== initial) {
+        throw new MultiAccountSyncError('GRAPH_DELTA_EXPIRED', 'Delta expired', 502);
       }
-
-      if (!retryFull) break;
-      seen.clear();
-      messages.length = 0;
-      deltaToken = undefined;
-      startUrl = baseDelta;
+      if (!res.ok) throw new MultiAccountSyncError('GRAPH_DELTA_SYNC_FAILED', 'Graph listing failed', 502);
+      const data = this.parseJson<{
+        value?: GraphMessage[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string;
+      }>(res.text, 'Graph delta');
+      providerData(Array.isArray(data.value));
+      const pending = data.value.filter((item) => !('@removed' in item)).map((item) => ({
+        id: item.id!, unread: typeof item.isRead === 'boolean' ? !item.isRead : undefined,
+      }));
+      return checkedPage({ kind: 'graph', pending, next: data['@odata.nextLink'], end: data['@odata.deltaLink'] }, true);
+    };
+    let batch;
+    try {
+      batch = await this.collectBatch(saved, maxMessages, readPage);
+    } catch (error) {
+      if (!(error instanceof MultiAccountSyncError) || error.code !== 'GRAPH_DELTA_EXPIRED') throw error;
+      delta = undefined;
+      requiresFullResync = true;
+      batch = await this.collectBatch(undefined, maxMessages, readPage);
     }
-
-    const patch: SyncCursorPatch = {};
-    if (deltaToken) patch.deltaToken = deltaToken;
+    const messages: SyncMessageEnvelope[] = [];
+    for (const { id, unread } of batch.items) {
+      this.assertCurrent(record);
+      const url = `${base}/messages/${encodeURIComponent(id)}/$value`;
+      const res = await this.requestText(url, { headers: { ...headers, accept: 'message/rfc822' } }, options);
+      // A JSON projection can silently lose attachments and reply headers. Retry the original checkpoint instead.
+      if (!res.ok || !res.text.trim()) throw new MultiAccountSyncError('GRAPH_MESSAGE_FETCH_FAILED', 'Graph MIME unavailable', 502);
+      const envelope = this.buildEnvelope('OUTLOOK_GRAPH', id, res.text, mailbox);
+      providerData(envelope?.parsed.from);
+      messages.push({ ...envelope, unread });
+    }
+    const patch = { mailbox, deltaToken: batch.end ?? delta, page: batch.page, hasMore: Boolean(batch.page) };
     return { messages, patch, requiresFullResync };
-  }
-
-  private async fetchGraphRawMessage(
-    id: string,
-    headers: Record<string, string>,
-    options: LiveSyncOptions,
-    warnings: string[],
-  ): Promise<string | null> {
-    const url = `https://graph.microsoft.com/v1.0/me/messages/${encodeURIComponent(id)}/$value`;
-    const response = await this.requestText(url, { headers: { ...headers, accept: 'message/rfc822' } }, options);
-    if (!response.ok || !response.text.trim()) {
-      warnings.push(`Graph message ${id} raw MIME unavailable (HTTP ${response.status}); using JSON projection`);
-      return null;
-    }
-    return response.text;
   }
 
   // ---- IMAP4rev1 ----------------------------------------------------------
@@ -3158,7 +3333,6 @@ export class MultiAccountSyncEngine {
     record: StoredAccountRecord,
     credentials: AccountCredentials,
     options: LiveSyncOptions,
-    warnings: string[],
     maxMessages: number,
   ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
     if (!credentials.imapHost?.trim() || !credentials.username?.trim() || !credentials.password) {
@@ -3189,15 +3363,15 @@ export class MultiAccountSyncEngine {
         (previousUidValidity !== undefined && uidValidity > 0 && previousUidValidity !== uidValidity);
 
       const minUid = requiresFullResync ? 1 : (record.syncCursor.lastUid ?? 0) + 1;
-      const uids = (await client.searchUids(minUid)).slice(0, maxMessages);
+      const available = await client.searchUids(minUid);
+      const uids = available.slice(0, maxMessages);
       const fetched = uids.length > 0 ? await client.fetchMessages(uids) : [];
 
       const messages: SyncMessageEnvelope[] = [];
       let highestUid = requiresFullResync ? 0 : (record.syncCursor.lastUid ?? 0);
       for (const item of fetched) {
         if (!item.raw.trim()) {
-          warnings.push(`IMAP UID ${item.uid} returned an empty body`);
-          continue;
+          throw new MultiAccountSyncError('IMAP_FETCH_FAILED', 'IMAP returned an empty message', 502);
         }
         const envelope = this.buildEnvelope(
           'CUSTOM_IMAP',
@@ -3207,12 +3381,15 @@ export class MultiAccountSyncEngine {
           item.uid,
           item.flags,
         );
-        if (envelope) messages.push(envelope);
-        else warnings.push(`IMAP UID ${item.uid} could not be parsed as RFC 5322`);
+        if (!envelope) throw new MultiAccountSyncError('IMAP_FETCH_FAILED', 'IMAP message could not be parsed', 502);
+        messages.push({ ...envelope, unread: !item.flags.some((flag) => flag.toLowerCase() === '\\seen') });
         highestUid = Math.max(highestUid, item.uid);
       }
 
+      const received = new Set(fetched.map((item) => item.uid));
+      if (uids.some((uid) => !received.has(uid))) throw new MultiAccountSyncError('IMAP_FETCH_FAILED', 'Incomplete IMAP batch', 502);
       const patch: SyncCursorPatch = {
+        hasMore: available.length > maxMessages,
         uidValidity: uidValidity > 0 ? uidValidity : previousUidValidity,
         lastUid: highestUid > 0 ? highestUid : undefined,
       };
@@ -3258,20 +3435,19 @@ export class MultiAccountSyncEngine {
       for (const entry of drained) {
         const envelope = this.buildEnvelope('QUANT_MOX', `mox-${cursor + messages.length + 1}`, entry.raw, entry.folder ?? 'INBOX');
         if (envelope) messages.push(envelope);
-        else warnings.push('Mox inbox entry could not be parsed as RFC 5322');
+        else throw new MultiAccountSyncError('MOX_FETCH_FAILED', 'Invalid inbox message', 502);
       }
       const nextCursor = toPositiveInt(page.nextCursor) ?? cursor + messages.length;
       return {
         messages,
-        patch: { lastUid: nextCursor },
+        patch: { lastUid: page.messages.length > maxMessages ? cursor + messages.length : nextCursor, hasMore: page.messages.length > maxMessages },
         requiresFullResync: Boolean(options.forceFullResync),
       };
     }
 
     const queue = this.pendingIngest.get(record.accountId) ?? [];
-    drained = queue.splice(0, maxMessages);
-    this.pendingIngest.set(record.accountId, queue);
-    const sequence = this.pendingSequence.get(record.accountId) ?? 0;
+    // Remove entries only after onMessage and the checkpoint write both succeed.
+    drained = queue.slice(0, maxMessages);
 
     const messages: SyncMessageEnvelope[] = [];
     for (const entry of drained) {
@@ -3282,12 +3458,12 @@ export class MultiAccountSyncEngine {
         entry.folder ?? 'INBOX',
       );
       if (envelope) messages.push(envelope);
-      else warnings.push('Queued Mox message could not be parsed as RFC 5322');
+      else throw new MultiAccountSyncError('MOX_FETCH_FAILED', 'Invalid queued message', 502);
     }
 
     return {
       messages,
-      patch: { lastUid: sequence > 0 ? sequence : cursor },
+      patch: { lastUid: cursor + messages.length, hasMore: queue.length > maxMessages },
       requiresFullResync: Boolean(options.forceFullResync),
     };
   }
@@ -3351,11 +3527,26 @@ export class MultiAccountSyncEngine {
     if (!credentials.refreshToken?.trim()) {
       throw new MultiAccountSyncError(
         'OAUTH_REFRESH_REQUIRED',
-        `${provider} access token is expired and no refreshToken is available`,
-        401,
+        'Reconnect this mailbox',
+        409,
       );
     }
 
+    const active = this.refreshing.get(record);
+    if (active) return active;
+    const refresh = this.refreshForProvider(record, credentials, provider, options);
+    this.refreshing.set(record, refresh);
+    try {
+      return await refresh;
+    } finally {
+      this.refreshing.delete(record);
+    }
+  }
+
+  private refreshForProvider(
+    record: StoredAccountRecord, credentials: AccountCredentials,
+    provider: 'GMAIL_OAUTH' | 'OUTLOOK_GRAPH', options: LiveSyncOptions,
+  ): Promise<AccountCredentials> {
     if (provider === 'GMAIL_OAUTH') {
       return this.refreshOAuthToken(record, credentials, {
         endpoint: 'https://oauth2.googleapis.com/token',
@@ -3413,8 +3604,8 @@ export class MultiAccountSyncEngine {
     if (!response.ok) {
       throw new MultiAccountSyncError(
         'OAUTH_REFRESH_FAILED',
-        `OAuth token refresh failed with HTTP ${response.status}`,
-        401,
+        'OAuth token refresh failed',
+        409,
       );
     }
 
@@ -3425,8 +3616,8 @@ export class MultiAccountSyncEngine {
       token_type?: string;
     }>(response.text, 'OAuth token refresh');
 
-    if (!payload.access_token) {
-      throw new MultiAccountSyncError('OAUTH_REFRESH_FAILED', 'OAuth token refresh returned no access_token', 401);
+    if (typeof payload?.access_token !== 'string' || !payload.access_token.trim()) {
+      throw new MultiAccountSyncError('OAUTH_REFRESH_FAILED', 'OAuth token refresh failed', 409);
     }
 
     const expiresIn = Number.isFinite(payload.expires_in) ? Number(payload.expires_in) : 3600;
@@ -3436,7 +3627,9 @@ export class MultiAccountSyncEngine {
       refreshToken: payload.refresh_token?.trim() || credentials.refreshToken,
       tokenExpiresAt: new Date(this.now().getTime() + expiresIn * 1000).toISOString(),
     };
+    this.assertCurrent(record);
     this.persistCredentials(record, updated);
+    this.saveAccount?.(this.toRedactedAccount(record));
     return updated;
   }
 
@@ -3485,7 +3678,13 @@ export class MultiAccountSyncEngine {
     const signal = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
 
     try {
-      const response = await fetchImpl(url, { ...init, signal });
+      const response = await fetchImpl(url, { ...init, redirect: 'manual', signal });
+      if (response.redirected || (response.status >= 300 && response.status < 400)) {
+        throw new MultiAccountSyncError('PROVIDER_REDIRECT', 'Unexpected provider redirect', 502);
+      }
+      if (response.status === 401 || response.status === 403) {
+        throw new MultiAccountSyncError('ACCOUNT_NEEDS_REAUTH', 'Reconnect this mailbox', 409);
+      }
       const text = await response.text();
       return { ok: response.ok, status: response.status, text, headers: response.headers };
     } catch (err) {
@@ -3494,6 +3693,12 @@ export class MultiAccountSyncEngine {
         throw new MultiAccountSyncError('PROVIDER_TIMEOUT', 'Mail provider request timed out', 504);
       }
       throw new MultiAccountSyncError('PROVIDER_NETWORK_ERROR', 'Mail provider request failed', 502);
+    }
+  }
+
+  private assertCurrent(record: StoredAccountRecord): void {
+    if (this.accounts.get(record.accountId) !== record) {
+      throw new MultiAccountSyncError('ACCOUNT_CHANGED', 'Mailbox authorization changed', 409);
     }
   }
 
@@ -3538,7 +3743,7 @@ export class MultiAccountSyncEngine {
         encryptedAt: record.encryptedCredentials.encryptedAt,
         fingerprint: record.credentialFingerprint,
       },
-      syncCursor: { ...record.syncCursor },
+      syncCursor: structuredClone(record.syncCursor),
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
     };
