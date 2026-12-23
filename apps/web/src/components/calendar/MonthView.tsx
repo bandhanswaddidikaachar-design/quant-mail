@@ -47,6 +47,14 @@ export function MonthView({ days, anchor, occurrences, prefs, now, selectedId, o
     return () => ro.disconnect();
   }, []);
 
+  // The grid element survives Next/Previous, so without this a month opens at the old scroll offset,
+  // which looks like a grid that is stuck scrolled down. Each new range starts at its first week.
+  const firstKey = days[0] ? dayKey(days[0]) : '';
+  useEffect(() => {
+    const el = gridRef.current;
+    if (el) el.scrollTop = 0;
+  }, [firstKey]);
+
   const byDay = useMemo(() => {
     const map = new Map<string, { occ: EventOccurrence; allDay: boolean; start: Date }[]>();
     for (const occ of occurrences) {

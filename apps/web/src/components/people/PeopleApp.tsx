@@ -40,7 +40,7 @@ import ContactDetail, { categoryClass } from './ContactDetail';
 import ContactEditor from './ContactEditor';
 import Dialog from './Dialog';
 import OverflowMenu from './OverflowMenu';
-import { contactSubtitle, groupContacts, indexLetters, peopleChromeLocked } from './people-layout';
+import { contactSubtitle, groupContacts, indexLetters, listBody, peopleChromeLocked, suggestionsPlacement } from './people-layout';
 import { usePhone } from './use-phone';
 
 const PAGE_SIZE = 50;
@@ -369,7 +369,37 @@ export default function PeopleApp(props: SuiteAppProps) {
   }
 
   const filtering = debounced.trim() !== '' || filter.kind !== 'all';
-  const showSuggestions = suggestions.length > 0 && !filtering && !error;
+  const body = listBody({ loading, hasError: Boolean(error), contactCount: contacts.length });
+  const placement = suggestionsPlacement({ body, filtering, suggestionCount: suggestions.length });
+  // Center the empty or error message in the visible list area. Not when suggestions follow it:
+  // then the message stays at the top and the suggestions come right after.
+  const centerState = (body === 'empty' || body === 'error') && placement !== 'below';
+  const suggestionsBlock =
+    placement === 'hidden' ? null : (
+      <section className="qp-suggest" aria-label="Frequently contacted">
+        <h3>Frequently contacted</h3>
+        {suggestions.slice(0, phone ? 3 : suggestions.length).map((suggestion) => (
+          <div className="qp-suggest-row" key={suggestion.email}>
+            <ContactAvatar
+              size="sm"
+              contact={{
+                id: suggestion.email,
+                hasPhoto: false,
+                updatedAt: '',
+                displayName: suggestion.name || suggestion.email,
+              }}
+            />
+            <div className="qp-row-text">
+              <span className="qp-row-name">{suggestion.name || suggestion.email}</span>
+              {suggestion.name ? <span className="qp-row-sub">{suggestion.email}</span> : null}
+            </div>
+            <button type="button" className="qp-btn qp-sm" onClick={() => void addSuggestion(suggestion)}>
+              <Plus size={13} /> Add
+            </button>
+          </div>
+        ))}
+      </section>
+    );
 
   return (
     <section className={`qm-people${mobileDetail ? ' qp-show-detail' : ''}`} aria-label="People">
@@ -502,32 +532,12 @@ export default function PeopleApp(props: SuiteAppProps) {
           </div>
 
           <div className="qp-scroll-wrap">
-          <div className="qp-scroll" ref={listScrollRef} onScroll={handlePeopleScroll}>
-            {showSuggestions ? (
-              <section className="qp-suggest" aria-label="Frequently contacted">
-                <h3>Frequently contacted</h3>
-                {suggestions.slice(0, phone ? 3 : suggestions.length).map((suggestion) => (
-                  <div className="qp-suggest-row" key={suggestion.email}>
-                    <ContactAvatar
-                      size="sm"
-                      contact={{
-                        id: suggestion.email,
-                        hasPhoto: false,
-                        updatedAt: '',
-                        displayName: suggestion.name || suggestion.email,
-                      }}
-                    />
-                    <div className="qp-row-text">
-                      <span className="qp-row-name">{suggestion.name || suggestion.email}</span>
-                      {suggestion.name ? <span className="qp-row-sub">{suggestion.email}</span> : null}
-                    </div>
-                    <button type="button" className="qp-btn qp-sm" onClick={() => void addSuggestion(suggestion)}>
-                      <Plus size={13} /> Add
-                    </button>
-                  </div>
-                ))}
-              </section>
-            ) : null}
+          <div
+            className={`qp-scroll${centerState ? ' qp-scroll-center' : ''}`}
+            ref={listScrollRef}
+            onScroll={handlePeopleScroll}
+          >
+            {placement === 'above' ? suggestionsBlock : null}
 
             {loading ? (
               <ul className="qp-skeleton" aria-busy="true" aria-label="Loading contacts">
@@ -550,6 +560,7 @@ export default function PeopleApp(props: SuiteAppProps) {
                 </button>
               </div>
             ) : contacts.length === 0 ? (
+              <>
               <div className="qp-state">
                 <Users size={28} aria-hidden="true" />
                 <p className="qp-state-title">{filtering ? 'No contacts found' : 'No contacts yet'}</p>
@@ -568,6 +579,8 @@ export default function PeopleApp(props: SuiteAppProps) {
                   </button>
                 ) : null}
               </div>
+              {placement === 'below' ? suggestionsBlock : null}
+              </>
             ) : (
               <>
                 {sections.map((section) => (

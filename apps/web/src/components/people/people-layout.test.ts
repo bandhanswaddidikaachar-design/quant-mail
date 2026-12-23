@@ -1,8 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
-  contactSubtitle, firstDialable, groupContacts, indexLetters, nextMenuIndex, peopleChromeLocked,
-  phoneHref, sectionKey, type PeopleChromeInput,
+  contactSubtitle, firstDialable, groupContacts, indexLetters, listBody, nextMenuIndex, peopleChromeLocked,
+  phoneHref, sectionKey, suggestionsPlacement, type PeopleChromeInput,
 } from './people-layout';
 
 const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
@@ -235,5 +235,63 @@ describe('People components (source text)', () => {
     expect(detail).toContain('firstDialable(contact.phones)');
     expect(detail).toContain('phoneHref(entry.number)');
     expect(detail).not.toContain("replace(/[^+\\d]/g, '')");
+  });
+});
+
+describe('listBody', () => {
+  it('picks one body for the list pane, in a fixed priority', () => {
+    expect(listBody({ loading: true, hasError: true, contactCount: 5 })).toBe('loading');
+    expect(listBody({ loading: false, hasError: true, contactCount: 5 })).toBe('error');
+    expect(listBody({ loading: false, hasError: false, contactCount: 0 })).toBe('empty');
+    expect(listBody({ loading: false, hasError: false, contactCount: 1 })).toBe('list');
+  });
+});
+
+describe('suggestionsPlacement', () => {
+  const base = { body: 'list' as const, filtering: false, suggestionCount: 3 };
+
+  it('shows suggestions above a loaded list', () => {
+    expect(suggestionsPlacement(base)).toBe('above');
+    expect(suggestionsPlacement({ ...base, body: 'loading' })).toBe('above');
+  });
+
+  it('puts them BELOW the empty message so the heading is not pushed to the tab bar', () => {
+    expect(suggestionsPlacement({ ...base, body: 'empty' })).toBe('below');
+  });
+
+  it('hides them with none, while searching or filtering, and on an error', () => {
+    expect(suggestionsPlacement({ ...base, suggestionCount: 0 })).toBe('hidden');
+    expect(suggestionsPlacement({ ...base, filtering: true })).toBe('hidden');
+    expect(suggestionsPlacement({ ...base, body: 'error' })).toBe('hidden');
+    expect(suggestionsPlacement({ ...base, body: 'empty', filtering: true })).toBe('hidden');
+  });
+});
+
+describe('People empty state placement (source + stylesheet text)', () => {
+  const centerRule = css.match(/\.qp-scroll-center > \.qp-state\s*\{[^}]*\}/)?.[0] ?? '';
+
+  it('centers the message in the visible area without ever cutting its top off', () => {
+    expect(css).toMatch(/\.qp-scroll-center\s*\{\s*display:\s*flex;\s*flex-direction:\s*column;\s*\}/);
+    expect(centerRule).toContain('flex: 1 0 auto');
+    expect(centerRule).toContain('justify-content: center');
+    // `flex-shrink: 0` is what keeps a short area scrolling from the top; a shrinking child would not.
+    expect(centerRule).not.toMatch(/flex:\s*1\s+1/);
+    expect(centerRule).not.toContain('height: 100%');
+  });
+
+  it('uses the center class only for empty and error, and only when suggestions are not below', () => {
+    expect(peopleApp).toContain("const centerState = (body === 'empty' || body === 'error') && placement !== 'below';");
+    expect(peopleApp).toContain("qp-scroll${centerState ? ' qp-scroll-center' : ''}");
+  });
+
+  it('renders suggestions once, above or below, from one block', () => {
+    expect(peopleApp).toContain("{placement === 'above' ? suggestionsBlock : null}");
+    expect(peopleApp).toContain("{placement === 'below' ? suggestionsBlock : null}");
+    expect(peopleApp.match(/aria-label="Frequently contacted"/g)).toHaveLength(1);
+  });
+
+  it('keeps the phone bottom clearance from Wave 64', () => {
+    expect(css).toMatch(/\.qp-state \{ padding-bottom: calc\(40px \+ env\(safe-area-inset-bottom/);
+    expect(css).toMatch(/\.qp-scroll \{ padding-right: 0; padding-bottom: calc\(16px \+ env\(safe-area-inset-bottom/);
   });
 });

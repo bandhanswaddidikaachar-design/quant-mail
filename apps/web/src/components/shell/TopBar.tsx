@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObjec
 import { Clapperboard, GitBranch, Mail, MessageSquare, Search, ShieldCheck, Sparkles } from 'lucide-react';
 import { QUANTRINITY_APPS, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
 import { MODULE_LABEL, ModuleIcon, QuantMailLogo, QuantyMark } from './icons';
+import { navToggleShownOnPhone } from './nav-toggle-scope';
 import SuiteSearch from './SuiteSearch';
 import { hasActiveSearch, mobileSearchEntry, mobileSearchLabel } from '@/lib/search-entry';
 
@@ -163,7 +164,7 @@ export default function TopBar({
     <header className="qm-topbar" role="banner">
       <div className="qm-topbar-start">
         {onToggleNav ? (
-          <button type="button" className="qm-topbar-btn qm-topbar-menu" onClick={onToggleNav} aria-label="Toggle navigation" title="Navigation">
+          <button type="button" className="qm-topbar-btn qm-topbar-menu" data-phone-hidden={navToggleShownOnPhone(module) ? undefined : 'true'} onClick={onToggleNav} aria-label="Toggle navigation" title="Navigation">
             <MenuIcon />
           </button>
         ) : null}

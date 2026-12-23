@@ -377,6 +377,11 @@
 .qp-state p { margin: 0; }
 .qp-state-title { color: var(--text); font-weight: 600; font-size: 15px; }
 .qp-empty-detail { height: 100%; justify-content: center; }
+/* Empty and error messages fill the visible list area and center in it (flex: 1 0 auto grows to fill
+   but never shrinks below its content, so a short area scrolls from the top and the heading is never
+   cut off above the scroll start). */
+.qp-scroll-center { display: flex; flex-direction: column; }
+.qp-scroll-center > .qp-state { flex: 1 0 auto; justify-content: center; }
 
 .qp-skeleton { list-style: none; margin: 0; padding: 8px 16px; display: flex; flex-direction: column; gap: 14px; }
 .qp-skeleton li { display: flex; align-items: center; gap: 10px; }

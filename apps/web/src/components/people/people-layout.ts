@@ -130,6 +130,29 @@ export function peopleChromeLocked(input: PeopleChromeInput): boolean {
   );
 }
 
+export type ListBody = 'loading' | 'error' | 'empty' | 'list';
+
+/** What the list pane shows below the search, sort and filter controls. */
+export function listBody(input: { loading: boolean; hasError: boolean; contactCount: number }): ListBody {
+  if (input.loading) return 'loading';
+  if (input.hasError) return 'error';
+  return input.contactCount === 0 ? 'empty' : 'list';
+}
+
+/**
+ * Where the "Frequently contacted" block goes. It is hidden while searching or filtering, on an
+ * error, and when there are none. With no contacts it goes BELOW the empty message: above it, up
+ * to three 52px rows pushed "No contacts yet" down to the tab bar on a short phone screen.
+ */
+export function suggestionsPlacement(input: {
+  body: ListBody;
+  filtering: boolean;
+  suggestionCount: number;
+}): 'hidden' | 'above' | 'below' {
+  if (input.suggestionCount <= 0 || input.filtering || input.body === 'error') return 'hidden';
+  return input.body === 'empty' ? 'below' : 'above';
+}
+
 /**
  * Roving focus for a menu. `current` is the focused item index, or -1 when focus is on the
  * trigger. Returns the next index, or null when the key is not a menu navigation key.

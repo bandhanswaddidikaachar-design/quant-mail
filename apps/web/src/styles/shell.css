@@ -1150,6 +1150,10 @@
     transition-property: margin-top, opacity;
     will-change: margin-top, opacity;
   }
+  /* No folder drawer outside Mail on phones; the tab bar switches modules (nav-toggle-scope.ts). */
+  .qm-topbar-menu[data-phone-hidden='true'] {
+    display: none;
+  }
   .qm-topbar-search {
     display: none;
   }

@@ -536,6 +536,19 @@
     pointer-events: none;
   }
 
+  /* The Compose FAB (shell.css, fixed, 52px tall, 16px above the tab bar) floats over the list's
+     bottom edge. Leave room under the last row (16 + 52 + 12 = 80px) so it is readable when scrolled
+     to the end, keep j/k scrollIntoView clear of it, and keep the pager left of the FAB
+     (16px right + 160px widest FAB + 8px = 184px). Values are checked by fab-clearance.test.ts. */
+  .qm-suite[data-module='mail'] .list-scroll {
+    padding-bottom: 80px;
+    scroll-padding-bottom: 80px;
+  }
+
+  .qm-suite[data-module='mail'] .list-foot {
+    padding-right: 184px;
+  }
+
   /* Keep the scrollport and its overflow constant across chrome transitions. */
   .qm-suite[data-module='mail'] .qm-tabbar,
   .qm-suite[data-module='mail'] .qm-fab {
