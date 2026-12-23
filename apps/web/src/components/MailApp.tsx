@@ -119,7 +119,16 @@ import {
   syncFailure,
   syncNotice,
 } from '@/lib/mail-refresh';
-import { isChromeStale, nextChromeEpoch } from '@/lib/scroll-chrome';
+import {
+  chromeAttribute,
+  chromeSuppressed,
+  createChromeVisibilityState,
+  forceChromeShown,
+  isChromeStale,
+  reportChromeHidden,
+  syncChromeSuppression,
+  type ChromeVisibilityState,
+} from '@/lib/scroll-chrome';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 import { useDrawerModal } from '@/lib/use-drawer-modal';
 import { pickActionMessage, type MessageAction } from '@/lib/thread-reader';
@@ -399,10 +408,27 @@ export default function MailApp() {
   const [appsOpen, setAppsOpen] = useState(false);
   const dockable = useDockLayout();
   const docked = quantyOpen && dockable;
-  const [chromeHidden, setChromeHidden] = useState(false);
-  const [chromeEpoch, setChromeEpoch] = useState(0);
-  const chromeHiddenRef = useRef(false);
-  chromeHiddenRef.current = chromeHidden;
+  const suppressed = chromeSuppressed({
+    navDrawerOpen,
+    accountMenuOpen,
+    switcherOpen,
+    composeOpen,
+    settingsOpen,
+    quantyOverlayOpen: quantyOpen && !docked,
+    appsOpen,
+    paletteOpen,
+    connectOpen,
+    dialogOpen: Boolean(dialog),
+  });
+  // One atomic record for the reported hide, the forced-reveal epoch and the open-suppressor flag.
+  // Transitions are pure helpers in scroll-chrome.ts, so opening and closing a sheet can never leave a
+  // stale hide or bump the epoch twice for one close.
+  const [chrome, setChrome] = useState<ChromeVisibilityState>(() => createChromeVisibilityState(suppressed));
+  if (chrome.suppressed !== suppressed) {
+    setChrome(syncChromeSuppression(chrome, suppressed));
+  }
+  const chromeEpoch = chrome.epoch;
+  const chromeAttr = chromeAttribute(chrome.hidden, suppressed);
   // Safety net: hidden chrome must always have a scroller that can bring it back. Opening a detail
   // pane that does not overflow, or any scroller that unmounts, would otherwise strand it hidden.
   const lastScrollerRef = useRef<HTMLElement | null>(null);
@@ -415,16 +441,16 @@ export default function MailApp() {
     document.addEventListener('scroll', remember, true);
     return () => document.removeEventListener('scroll', remember, true);
   }, []);
+  const forceShowChrome = useCallback(() => {
+    setChrome(forceChromeShown);
+  }, []);
   useEffect(() => {
-    if (!chromeHidden) return;
+    if (!chrome.hidden) return;
     const timer = window.setInterval(() => {
-      if (isChromeStale(lastScrollerRef.current, true)) {
-        setChromeEpoch((epoch) => nextChromeEpoch(epoch, true));
-        setChromeHidden(false);
-      }
+      if (isChromeStale(lastScrollerRef.current, true)) setChrome(forceChromeShown);
     }, 400);
     return () => window.clearInterval(timer);
-  }, [chromeHidden]);
+  }, [chrome.hidden]);
 
   const openSettings = useCallback((initial?: SettingsPage) => {
     setSettingsInitialPage(initial);
@@ -432,28 +458,31 @@ export default function MailApp() {
   }, []);
 
   useEffect(() => {
-    // A forced reveal: count it only if the chrome was hidden, so a plain re-render never resets a controller.
-    setChromeEpoch((epoch) => nextChromeEpoch(epoch, chromeHiddenRef.current));
-    setChromeHidden(false);
-  }, [view, folderKey, readerOpen, selectedId, navDrawerOpen, accountMenuOpen, switcherOpen, composeOpen, settingsOpen, quantyOpen, paletteOpen, connectOpen, dialog]);
+    // Any force-show path uses the same idempotent transition: report, plain re-render and repeated
+    // force-show are identity no-ops, so a controller is never reset mid-scroll.
+    forceShowChrome();
+  }, [view, folderKey, readerOpen, selectedId, forceShowChrome]);
 
+  const reportChrome = useCallback((hidden: boolean) => {
+    setChrome((current) => reportChromeHidden(current, hidden));
+  }, []);
   const handleSuiteChromeHidden = useCallback(
     (hidden: boolean) => {
-      if (view !== 'mail') setChromeHidden(hidden);
+      if (view !== 'mail') reportChrome(hidden);
     },
-    [view],
+    [reportChrome, view],
   );
   const handleListChromeHidden = useCallback(
     (hidden: boolean) => {
-      if (view === 'mail' && !readerOpen) setChromeHidden(hidden);
+      if (view === 'mail' && !readerOpen) reportChrome(hidden);
     },
-    [readerOpen, view],
+    [readerOpen, reportChrome, view],
   );
   const handleReaderChromeHidden = useCallback(
     (hidden: boolean) => {
-      if (view === 'mail' && readerOpen) setChromeHidden(hidden);
+      if (view === 'mail' && readerOpen) reportChrome(hidden);
     },
-    [readerOpen, view],
+    [readerOpen, reportChrome, view],
   );
 
   // Browser Back / a #module link changes the app behind the modal; close Settings so it doesn't linger over it.
@@ -1857,8 +1886,8 @@ export default function MailApp() {
     };
 
     const onKeyDown = (event: KeyboardEvent) => {
-      // Settings is modal and handles its own keys; inbox shortcuts must not act behind it.
-      if (settingsOpen) return;
+      // Settings and Apps are modal dialogs that own their keys; inbox shortcuts must not act behind them.
+      if (settingsOpen || appsOpen) return;
 
       const mod = event.metaKey || event.ctrlKey;
 
@@ -1928,6 +1957,7 @@ export default function MailApp() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     accountMenuOpen,
+    appsOpen,
     archiveCurrent,
     closeReader,
     composeOpen,
@@ -2276,20 +2306,7 @@ export default function MailApp() {
       className={`qm-suite${view === 'mail' ? ' is-mail' : ''}`}
       data-module={view}
       data-reader-open={readerOpen ? 'true' : undefined}
-      data-chrome-hidden={
-        chromeHidden &&
-        !navDrawerOpen &&
-        !accountMenuOpen &&
-        !switcherOpen &&
-        !composeOpen &&
-        !settingsOpen &&
-        (!quantyOpen || docked) &&
-        !paletteOpen &&
-        !connectOpen &&
-        !dialog
-          ? 'true'
-          : undefined
-      }
+      data-chrome-hidden={chromeAttr}
     >
       <TopBar
         module={view}
@@ -2721,6 +2738,7 @@ export default function MailApp() {
               !connectOpen &&
               !paletteOpen &&
               !settingsOpen &&
+              !appsOpen &&
               (!quantyOpen || docked) &&
               !dialog
             }
@@ -2743,7 +2761,7 @@ export default function MailApp() {
                 ? () => setEmptyTarget(folderKey)
                 : undefined
             }
-            chromeHidden={chromeHidden}
+            chromeHidden={chromeAttr === 'true'}
             chromeEpoch={chromeEpoch}
             onChromeHiddenChange={handleListChromeHidden}
             phoneHeader={{

@@ -53,7 +53,7 @@ describe('phone chrome gives its space back when hidden', () => {
 
   it('wires the stale-scroller safety net into the shell', () => {
     const app = read('../MailApp.tsx');
-    expect(app).toContain("import { isChromeStale, nextChromeEpoch } from '@/lib/scroll-chrome';");
+    expect(app).toContain("import {\n  chromeAttribute,\n  chromeSuppressed,\n  createChromeVisibilityState,\n  forceChromeShown,\n  isChromeStale,\n  reportChromeHidden,\n  syncChromeSuppression,\n  type ChromeVisibilityState,\n} from '@/lib/scroll-chrome';");
     expect(app).toContain('isChromeStale(lastScrollerRef.current, true)');
     expect(app).toContain("document.addEventListener('scroll', remember, true)");
   });

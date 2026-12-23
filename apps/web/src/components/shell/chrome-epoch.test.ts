@@ -11,19 +11,37 @@ describe('shell chrome epoch wiring', () => {
     expect(app).toContain('    chromeEpoch,\n  };');
   });
 
-  it('counts a forced reveal only when the chrome was hidden', () => {
-    expect(app).toContain('setChromeEpoch((epoch) => nextChromeEpoch(epoch, chromeHiddenRef.current));');
-    expect(app).toContain('chromeHiddenRef.current = chromeHidden;');
+  it('routes forced reveals and reports through the one atomic state transition', () => {
+    expect(app).toContain('const [chrome, setChrome] = useState<ChromeVisibilityState>(() => createChromeVisibilityState(suppressed));');
+    expect(app).toContain('setChrome(forceChromeShown)');
+    expect(app).toContain('setChrome((current) => reportChromeHidden(current, hidden))');
+    expect(app).toContain('setChrome(syncChromeSuppression(chrome, suppressed))');
+    expect(app).not.toContain('chromeHiddenRef');
+    expect(app).not.toContain('setChromeEpoch');
   });
 
-  it('counts the stale-scroller safety net too, because it also shows the chrome by force', () => {
-    expect(app).toContain('setChromeEpoch((epoch) => nextChromeEpoch(epoch, true));');
+  it('counts the stale-scroller safety net through the same forced-reveal transition', () => {
+    const safety = app.slice(app.indexOf('if (!chrome.hidden) return;'), app.indexOf('const openSettings'));
+    expect(safety).toContain('isChromeStale(lastScrollerRef.current, true)');
+    expect(safety).toContain('setChrome(forceChromeShown)');
   });
 
   it('does not bump the epoch for the module reports themselves', () => {
     const start = app.indexOf('const handleSuiteChromeHidden = useCallback(');
     const body = app.slice(start, app.indexOf('// Browser Back', start));
     expect(body).not.toContain('setChromeEpoch');
+    expect(body).not.toContain('forceChromeShown');
+  });
+
+  it('uses one suppression-derived attribute for both the suite and the list', () => {
+    expect(app).toContain('const chromeAttr = chromeAttribute(chrome.hidden, suppressed);');
+    expect(app).toContain('data-chrome-hidden={chromeAttr}');
+    expect(app).toContain("chromeHidden={chromeAttr === 'true'}");
+  });
+
+  it('does not mount separate passive effects that double-force a single close', () => {
+    expect(app).not.toContain('suppressionCleared');
+    expect(app.match(/forceShowChrome\(\)/g)).toHaveLength(1);
   });
 });
 
@@ -52,7 +70,7 @@ describe('phone sheets at rest (coordinator #553)', () => {
     expect(scrim).toContain('position: fixed;');
     expect(scrim).toContain('inset: 0;');
     expect(scrim).toContain('align-items: flex-end;');
-    expect(sheet).toContain('max-height: min(70dvh, 520px);');
+    expect(sheet).toContain('max-height: min(calc(100dvh - 24px), 520px);');
     expect(sheet).toContain('animation: qmAppsSheetUp 200ms');
     expect(sheet).toContain('padding-bottom: env(safe-area-inset-bottom, 0px);');
     // A 200ms animation never runs under reduced motion, so a measurement there is the settled box.

@@ -27,6 +27,70 @@ export function nextChromeEpoch(epoch: number, wasHidden: boolean): number {
   return wasHidden ? epoch + 1 : epoch;
 }
 
+/** Everything in the shell that suppresses the hidden chrome while it is open or in focus. */
+export interface ChromeSuppressors {
+  navDrawerOpen: boolean;
+  accountMenuOpen: boolean;
+  switcherOpen: boolean;
+  composeOpen: boolean;
+  settingsOpen: boolean;
+  /** Quanty as an overlay or sheet. A docked Quanty (a rail beside the list) does not suppress. */
+  quantyOverlayOpen: boolean;
+  appsOpen: boolean;
+  paletteOpen: boolean;
+  connectOpen: boolean;
+  dialogOpen: boolean;
+}
+
+/** True while any suppressor is on, so a hide reported by a module controller must not be applied yet. */
+export function chromeSuppressed(s: ChromeSuppressors): boolean {
+  return (
+    s.navDrawerOpen || s.accountMenuOpen || s.switcherOpen || s.composeOpen || s.settingsOpen ||
+    s.quantyOverlayOpen || s.appsOpen || s.paletteOpen || s.connectOpen || s.dialogOpen
+  );
+}
+
+/**
+ * The attribute the shell puts on `.qm-suite`. A hide reported while something suppresses it is held back,
+ * so the bars never change under an open sheet.
+ */
+export function chromeAttribute(reportedHidden: boolean, suppressed: boolean): 'true' | undefined {
+  return reportedHidden && !suppressed ? 'true' : undefined;
+}
+
+export interface ChromeVisibilityState {
+  hidden: boolean;
+  epoch: number;
+  suppressed: boolean;
+}
+
+export function createChromeVisibilityState(suppressed = false): ChromeVisibilityState {
+  return { hidden: false, epoch: 0, suppressed };
+}
+
+/** A forced reveal is idempotent: it advances the epoch only when the chrome was actually hidden. */
+export function forceChromeShown(state: ChromeVisibilityState): ChromeVisibilityState {
+  if (!state.hidden) return state;
+  return { ...state, hidden: false, epoch: nextChromeEpoch(state.epoch, true) };
+}
+
+/**
+ * A module can report `hidden` while a suppressor is still on (a sheet was open when the list scrolled,
+ * or a close animation had not finished). The attribute holds that hide back. Opening and final closing
+ * both consume any pending hide once through this transition, so it can never apply later with no
+ * gesture. Switching between nested suppressors keeps `suppressed` true and does not reset anything.
+ */
+export function syncChromeSuppression(state: ChromeVisibilityState, suppressed: boolean): ChromeVisibilityState {
+  if (state.suppressed === suppressed) return state;
+  return { ...forceChromeShown(state), suppressed };
+}
+
+/** Module scroll reports replace only the reported hide; an unchanged report returns the same state. */
+export function reportChromeHidden(state: ChromeVisibilityState, hidden: boolean): ChromeVisibilityState {
+  if (state.hidden === hidden) return state;
+  return { ...state, hidden };
+}
+
 /** True when a controller must rebase because the shell forced the chrome back. Undefined means no shell. */
 export function chromeEpochChanged(seen: number | undefined, current: number | undefined): boolean {
   return current !== undefined && seen !== undefined && current !== seen;

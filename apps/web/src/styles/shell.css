@@ -1319,7 +1319,8 @@
   }
   .qm-apps-sheet {
     width: 100%;
-    max-height: min(70dvh, 520px);
+    /* 7 rows of 52px, the header and the list padding fit in 100dvh minus a 24px scrim gap, so Settings is not clipped. */
+    max-height: min(calc(100dvh - 24px), 520px);
     display: flex;
     flex-direction: column;
     border-radius: 16px 16px 0 0;
@@ -1358,6 +1359,7 @@
     margin: 0;
     padding: 0 8px 8px;
     overflow-y: auto;
+    min-height: 0;
   }
   .qm-apps-row {
     display: flex;

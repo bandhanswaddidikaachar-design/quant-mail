@@ -423,7 +423,7 @@ export function useMailScrollChrome(
   }, [interrupt, locked, pane, scope, scroller]);
 
   const lastEpoch = useRef(chromeEpoch);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (shouldResyncOnEpoch(lastEpoch.current, chromeEpoch)) shellShownRef.current?.();
     lastEpoch.current = chromeEpoch;
   }, [chromeEpoch]);
