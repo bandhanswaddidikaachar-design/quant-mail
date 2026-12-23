@@ -18,7 +18,7 @@ import { HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '
 import { ModuleSearchBar } from '../components/ModuleSearchBar';
 import { useModuleQuanty } from '../components/ModuleQuanty';
 import { UnifiedResults } from '../components/UnifiedResults';
-import { calendarSearchArg, MODULE_SEARCH, NO_MAIL_FILTERS, type UnifiedTarget } from '../lib/unified-search';
+import { calendarRequestQuery, calendarSearchArg, MODULE_SEARCH, NO_MAIL_FILTERS, type UnifiedTarget } from '../lib/unified-search';
 import {
   IconBack,
   IconCalendar,
@@ -99,6 +99,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
   const requestId = useRef(0);
   const inFlight = useRef(false);
   const loadedRange = useRef('');
+  const failedRange = useRef('');
   // Event search from the bottom pill. A blank pill leaves `q` undefined, so the request is unchanged.
   const [query, setQuery] = useState('');
   const [debounced, setDebounced] = useState('');
@@ -113,7 +114,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     const t = setTimeout(() => setDebounced(query), 250);
     return () => clearTimeout(t);
   }, [query]);
-  const eventQ = calendarSearchArg(debounced);
+  const eventQ = calendarRequestQuery(query, debounced);
   const openUnified = (target: UnifiedTarget) => {
     setSearchCommit((n) => n + 1);
     navigation?.navigate(target.screen, target.params);
@@ -132,6 +133,10 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
   const windowEnd = monthEnd.getTime() > agendaEnd.getTime() ? monthEnd : agendaEnd;
   const startIso = windowStart.toISOString();
   const endIso = windowEnd.toISOString();
+  const rangeKey = `${startIso}/${endIso}/${eventQ ?? ''}`;
+  const hasSnapshot = loadedRange.current === rangeKey;
+  const failureCurrent = error !== null && failedRange.current === rangeKey;
+  const querySettled = (calendarSearchArg(query) ?? '') === (eventQ ?? '');
 
   const load = useCallback(
     async (mode: 'initial' | 'refresh' | 'silent') => {
@@ -141,7 +146,11 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
       }
       inFlight.current = true;
       const id = (requestId.current += 1);
-      if (mode === 'initial') setLoading(true);
+      if (mode === 'initial') {
+        setLoading(true);
+        setError(null);
+        failedRange.current = '';
+      }
       try {
         const [list, calendars] = await Promise.all([
           eventQ === undefined ? listEvents(startIso, endIso) : listEvents(startIso, endIso, eventQ),
@@ -149,11 +158,13 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         ]);
         if (id !== requestId.current) return;
         setHiddenCalendars(calendars.filter((cal) => cal.visible === false).map((cal) => cal.id));
-        loadedRange.current = `${startIso}/${endIso}/${eventQ ?? ''}`;
+        loadedRange.current = rangeKey;
+        failedRange.current = '';
         setEvents(list);
         setError(null);
       } catch (e) {
         if (id !== requestId.current) return;
+        failedRange.current = rangeKey;
         setError(errorText(e));
       } finally {
         if (id === requestId.current) {
@@ -163,7 +174,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         }
       }
     },
-    [startIso, endIso, eventQ]
+    [startIso, endIso, eventQ, rangeKey]
   );
 
   useEffect(() => {
@@ -179,6 +190,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
 
   const dots = useMemo<DotsByDay>(() => {
     const result: DotsByDay = {};
+    if (!hasSnapshot || !querySettled) return result;
     for (const event of visibleEvents) {
       const range = eventRange(event);
       const color = calendarColorHex(event.color);
@@ -193,7 +205,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
       }
     }
     return result;
-  }, [visibleEvents]);
+  }, [visibleEvents, hasSnapshot, querySettled]);
 
   const openEvent = useCallback(
     (event: EventOccurrence) => {
@@ -258,16 +270,41 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
       onOpen={openUnified}
       commitToken={searchCommit}
       showMailFilters={false}
-      resultsTitle="Events"
+      ownGroup="events"
     />
   );
 
-  const hasSnapshot = loadedRange.current === `${startIso}/${endIso}/${eventQ ?? ''}`;
-  const blocking = loading && !hasSnapshot ? <StateView loading /> : null;
-  const failure = error && !hasSnapshot ? <StateView error={error} onRetry={() => void load('initial')} /> : null;
+  const blocking = !hasSnapshot && !failureCurrent ? <StateView loading /> : null;
+  const failure = error && !hasSnapshot && failureCurrent ? <StateView error={error} onRetry={() => void load('initial')} /> : null;
+
+  const searchActive = searchFocused || !!query.trim();
+  const localFailure = searchActive && querySettled && !hasSnapshot && failureCurrent ? error : null;
+  const localLoading = searchActive && !localFailure && (!querySettled || loading || !hasSnapshot);
+  const localEvents = searchActive && querySettled && hasSnapshot ? visibleEvents : [];
 
   let content: React.ReactElement;
-  if (blocking || failure) {
+  if (searchActive) {
+    content = (
+      <ScrollView
+        style={styles.body}
+        refreshControl={refreshControl}
+        keyboardShouldPersistTaps="handled"
+        {...scrollHandlers}
+      >
+        {unified}
+        {localLoading ? <StateView loading /> : null}
+        {localFailure ? <StateView error={localFailure} onRetry={() => void load('initial')} /> : null}
+        {!localLoading && !localFailure && querySettled && hasSnapshot
+          ? view === 'threeDay'
+            ? <AgendaView events={localEvents} from={selected} days={3} onPress={openEvent} />
+            : view === 'agenda'
+              ? <AgendaView events={localEvents} from={selected} days={AGENDA_DAYS} onPress={openEvent} />
+              : <DayList events={localEvents} day={selected} onPress={openEvent} />
+          : null}
+        <View style={{ height: 96 }} />
+      </ScrollView>
+    );
+  } else if (blocking || failure) {
     content = (
       <View style={styles.body}>
         {topPicker}
@@ -294,7 +331,6 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     content = (
       <ScrollView style={styles.body} refreshControl={refreshControl} keyboardShouldPersistTaps="handled" {...scrollHandlers}>
         {topPicker}
-        {unified}
         <DayList events={visibleEvents} day={selected} onPress={openEvent} />
         <View style={{ height: 96 }} />
       </ScrollView>
@@ -304,7 +340,6 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
       <View style={styles.body}>
         {topPicker}
         <ScrollView style={styles.body} refreshControl={refreshControl} keyboardShouldPersistTaps="handled" {...scrollHandlers}>
-          {unified}
           <AgendaView events={visibleEvents} from={selected} days={AGENDA_DAYS} onPress={openEvent} />
           <View style={{ height: 96 }} />
         </ScrollView>
@@ -348,7 +383,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         </HeaderIconButton>
       </HeaderBar>
 
-      {error && hasSnapshot ? (
+      {querySettled && failureCurrent && hasSnapshot ? (
         <TouchableOpacity onPress={() => void load('refresh')} accessibilityRole="button">
           <Text style={{ padding: 12, color: colors.danger }}>Calendar could not refresh. Tap to retry.</Text>
         </TouchableOpacity>

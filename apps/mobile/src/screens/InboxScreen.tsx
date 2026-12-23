@@ -1697,7 +1697,8 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const toggleSearchFilter = (key: MailSearchFilter) => setSearchFilters((current) => toggleMailFilter(current, key));
   const openUnifiedTarget = (target: UnifiedTarget) => {
     setSearchCommit((n) => n + 1);
-    if (target.screen === 'EventDetail') navigation.navigate('EventDetail', target.params);
+    if (target.screen === 'ThreadDetail') navigation.navigate('ThreadDetail', target.params);
+    else if (target.screen === 'EventDetail') navigation.navigate('EventDetail', target.params);
     else if (target.screen === 'ContactDetail') navigation.navigate('ContactDetail', target.params);
     else navigation.navigate('FileViewer', target.params);
   };

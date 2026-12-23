@@ -13,6 +13,14 @@ export const UNIFIED_GROUP_LIMIT = 5;
 export const UNIFIED_MAX_QUERY = 200;
 export const UNIFIED_DEBOUNCE_MS = 260;
 
+export interface UnifiedMail {
+  threadId: string;
+  subject: string;
+  primarySender: string;
+  lastMessageAt: string;
+  snippet?: string;
+}
+
 export interface UnifiedEvent {
   id: string;
   calendarId: string;
@@ -38,12 +46,37 @@ export interface UnifiedFile {
 
 export interface UnifiedResults {
   query: string;
+  mail: UnifiedMail[];
   events: UnifiedEvent[];
   people: UnifiedPerson[];
   files: UnifiedFile[];
 }
 
-export const EMPTY_UNIFIED: Readonly<UnifiedResults> = Object.freeze({ query: '', events: [], people: [], files: [] });
+export const EMPTY_UNIFIED: Readonly<UnifiedResults> = Object.freeze({ query: '', mail: [], events: [], people: [], files: [] });
+
+export interface UnifiedSnapshot {
+  q: string;
+  results: UnifiedResults;
+}
+
+export interface UnifiedDisplay {
+  results: UnifiedResults;
+  loading: boolean;
+  failed: boolean;
+}
+
+/**
+ * Only hits (or a failure) stored for the exact current query are shown. While a new query
+ * debounces or loads, results from the previous query are hidden immediately.
+ */
+export function unifiedDisplay(q: string | null, snapshot: UnifiedSnapshot, failedFor: string | null): UnifiedDisplay {
+  const current = q !== null && snapshot.q === q;
+  return {
+    results: current ? snapshot.results : (EMPTY_UNIFIED as UnifiedResults),
+    loading: q !== null && failedFor !== q && !current,
+    failed: q !== null && failedFor === q,
+  };
+}
 
 /** Trimmed query that may be sent, or null when it is too short to search. */
 export function unifiedQuery(raw: string): string | null {
@@ -68,12 +101,33 @@ function record(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Normalises the /v1/search body. Mail is left out on purpose: the inbox list below the
- * groups already shows matching threads (live filter), so mail would appear twice.
+ * Normalises the /v1/search body. Mail threads are included so Mail results appear in
+ * Calendar, People and Files (and are filtered out on Mail itself to avoid duplication).
  * Entries without an id are dropped because they cannot be opened.
  */
 export function normalizeUnified(body: unknown, query: string): UnifiedResults {
   const data = record(body) ?? {};
+  const mail: UnifiedMail[] = [];
+  const seenThreads = new Set<string>();
+  for (const raw of list(data.mail)) {
+    const m = record(raw);
+    if (!m) continue;
+    const threadId = str(m.threadId).trim();
+    if (!threadId || seenThreads.has(threadId)) continue;
+    seenThreads.add(threadId);
+    const subject = str(m.subject).trim() || '(No subject)';
+    const primarySender = str(m.primarySender).trim();
+    const lastMessageAt = str(m.lastMessageAt);
+    const snippet = str(m.snippet).trim();
+    mail.push({
+      threadId,
+      subject,
+      primarySender,
+      lastMessageAt,
+      ...(snippet ? { snippet } : {}),
+    });
+    if (mail.length >= UNIFIED_GROUP_LIMIT) break;
+  }
   const events: UnifiedEvent[] = [];
   for (const raw of list(data.events)) {
     const e = record(raw);
@@ -105,30 +159,38 @@ export function normalizeUnified(body: unknown, query: string): UnifiedResults {
   }
   return {
     query: typeof data.query === 'string' ? data.query : query,
+    mail,
     events: events.slice(0, UNIFIED_GROUP_LIMIT),
     people: people.slice(0, UNIFIED_GROUP_LIMIT),
     files: files.slice(0, UNIFIED_GROUP_LIMIT),
   };
 }
 
-export type UnifiedGroupKey = 'events' | 'people' | 'files';
+export type UnifiedGroupKey = 'mail' | 'people' | 'events' | 'files';
 
 export const UNIFIED_GROUPS: ReadonlyArray<{ key: UnifiedGroupKey; title: string }> = [
+  { key: 'mail', title: 'Mail' },
   { key: 'people', title: 'People' },
   { key: 'events', title: 'Events' },
   { key: 'files', title: 'Files' },
 ];
 
 /** Groups with at least one hit, in display order. Empty groups are not shown at all. */
-export function visibleGroups(results: UnifiedResults): UnifiedGroupKey[] {
-  return UNIFIED_GROUPS.filter((group) => results[group.key].length > 0).map((group) => group.key);
+export function visibleGroups(results: UnifiedResults, ownGroup: UnifiedGroupKey = 'mail'): UnifiedGroupKey[] {
+  return UNIFIED_GROUPS.filter((group) => group.key !== ownGroup && results[group.key].length > 0).map((group) => group.key);
 }
 
 /** Navigation target for a row; null means the row must not be tappable. */
 export type UnifiedTarget =
+  | { screen: 'ThreadDetail'; params: { threadId: string; subject: string } }
   | { screen: 'EventDetail'; params: { eventId: string; occurrenceStart?: string } }
   | { screen: 'ContactDetail'; params: { contactId: string } }
   | { screen: 'FileViewer'; params: { fileId: string; filename?: string; contentType?: string } };
+
+export function mailTarget(mail: UnifiedMail): UnifiedTarget | null {
+  if (!mail.threadId) return null;
+  return { screen: 'ThreadDetail', params: { threadId: mail.threadId, subject: mail.subject } };
+}
 
 export function eventTarget(event: UnifiedEvent): UnifiedTarget | null {
   if (!event.id) return null;
@@ -210,16 +272,20 @@ export function sizeText(bytes: number): string {
   return `${value >= 10 ? Math.round(value) : Math.round(value * 10) / 10} ${units[unit]}`;
 }
 
-/** Spoken summary of the cross-app groups (mail is announced by the list itself). */
-export function unifiedSummary(results: UnifiedResults): string {
+/** Spoken summary of the cross-app groups that are actually shown (the screen's own list is announced separately). */
+export function unifiedSummary(results: UnifiedResults, ownGroup: UnifiedGroupKey = 'mail'): string {
   const parts: string[] = [];
   const add = (count: number, one: string, many: string) => {
     if (count > 0) parts.push(`${count} ${count === 1 ? one : many}`);
   };
-  add(results.people.length, 'person', 'people');
-  add(results.events.length, 'event', 'events');
-  add(results.files.length, 'file', 'files');
-  return parts.length > 0 ? `Also found ${parts.join(', ')}` : '';
+  const keys = visibleGroups(results, ownGroup);
+  for (const key of keys) {
+    if (key === 'mail') add(results.mail.length, 'email', 'emails');
+    else if (key === 'people') add(results.people.length, 'person', 'people');
+    else if (key === 'events') add(results.events.length, 'event', 'events');
+    else add(results.files.length, 'file', 'files');
+  }
+  return parts.length > 0 ? `Found ${parts.join(', ')} in other apps` : '';
 }
 
 /** Screens outside Mail that host the bottom search row. */
@@ -248,4 +314,12 @@ export const MODULE_SEARCH: Readonly<Record<SearchModule, ModuleSearchConfig>> =
 export function calendarSearchArg(raw: string): string | undefined {
   const q = raw.trim().slice(0, UNIFIED_MAX_QUERY);
   return q ? q : undefined;
+}
+
+/**
+ * Query for listEvents while the debounce catches up. A blank or cleared current pill resolves
+ * immediately to undefined so a stale debounced term is never used after clearing.
+ */
+export function calendarRequestQuery(current: string, debounced: string): string | undefined {
+  return calendarSearchArg(current) === undefined ? undefined : calendarSearchArg(debounced);
 }

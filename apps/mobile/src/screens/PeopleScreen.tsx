@@ -336,7 +336,7 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
             onOpen={openUnified}
             commitToken={searchCommit}
             showMailFilters={false}
-            resultsTitle="People"
+            ownGroup="people"
           />
         }
         keyboardShouldPersistTaps="handled"

@@ -260,7 +260,7 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
               onOpen={openUnified}
               commitToken={searchCommit}
               showMailFilters={false}
-              resultsTitle="Files"
+              ownGroup="files"
             />
             {files.length ? <Text style={styles.count}>{total === 1 ? '1 file' : `${total} files`}</Text> : null}
           </View>

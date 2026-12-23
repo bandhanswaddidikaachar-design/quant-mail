@@ -1,13 +1,14 @@
 /**
- * QuantMail Mobile - cross-app results under the search pill (Wave 66).
+ * QuantMail Mobile - cross-app results under the search pill (Wave 68).
  * - Pill focused and empty: the Wave 63 recent searches (same storage key as SearchScreen).
- * - Query of 2+ characters: extra mail filters (Mentions me, Pinned, Attachments), then People,
- *   Events and Files from GET /v1/search. The inbox list below keeps filtering mail live.
+ * - Query of 2+ characters: extra mail filters on Inbox, then grouped hits for Mail, People,
+ *   Events and Files from GET /v1/search. The current screen's own group is omitted above its
+ *   own list (which keeps filtering live), and its title is shown last.
  * Every row opens its real target; a row without one is not rendered as a button.
  */
 import React, { useEffect, useRef, useState } from 'react';
 import { AccessibilityInfo, ActivityIndicator, ScrollView, Text, TouchableOpacity, View } from 'react-native';
-import { Calendar, Clock, FileText, Paperclip, Users, X } from 'lucide-react-native';
+import { Calendar, Clock, FileText, Mail, Paperclip, Users, X } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { apiClient } from '../lib/api-client';
@@ -19,10 +20,13 @@ import {
   eventTarget,
   fileTarget,
   MAIL_SEARCH_FILTERS,
+  mailTarget,
   normalizeUnified,
   personTarget,
   sizeText,
   UNIFIED_DEBOUNCE_MS,
+  UNIFIED_GROUPS,
+  unifiedDisplay,
   unifiedPanel,
   unifiedParams,
   unifiedQuery,
@@ -30,6 +34,7 @@ import {
   visibleGroups,
   type MailSearchFilter,
   type MailSearchFilters,
+  type UnifiedGroupKey,
   type UnifiedResults as Results,
   type UnifiedTarget,
 } from '../lib/unified-search';
@@ -50,8 +55,8 @@ export interface UnifiedResultsProps {
   commitToken?: number;
   /** Mail-only filter chips (Mentions me, Pinned, Attachments). Off on Calendar, People and Files. */
   showMailFilters?: boolean;
-  /** Title over the screen's own list below the groups ("Mail", "Events", "People", "Files"). */
-  resultsTitle?: string;
+  /** Which screen's own list is below the groups; its group is omitted above that list. */
+  ownGroup?: UnifiedGroupKey;
 }
 
 function announce(message: string): void {
@@ -59,6 +64,8 @@ function announce(message: string): void {
   const info = AccessibilityInfo as { announceForAccessibility?: (text: string) => void };
   info.announceForAccessibility?.(message);
 }
+
+const groupTitle = (key: UnifiedGroupKey): string => UNIFIED_GROUPS.find((group) => group.key === key)?.title ?? key;
 
 export function UnifiedResults({
   query,
@@ -69,16 +76,16 @@ export function UnifiedResults({
   onOpen,
   commitToken = 0,
   showMailFilters = true,
-  resultsTitle = 'Mail',
+  ownGroup = 'mail',
 }: UnifiedResultsProps): React.ReactNode {
   const { colors } = useTheme();
   const styles = useStyles();
   const [recents, setRecents] = useState<string[]>([]);
-  const [results, setResults] = useState<Results>(EMPTY_UNIFIED);
-  const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [snapshot, setSnapshot] = useState<{ q: string; results: Results }>({ q: '', results: EMPTY_UNIFIED as Results });
+  const [failedFor, setFailedFor] = useState<string | null>(null);
   const seq = useRef(0);
   const q = unifiedQuery(query);
+  const { results, loading, failed } = unifiedDisplay(q, snapshot, failedFor);
 
   useEffect(() => {
     let active = true;
@@ -110,37 +117,36 @@ export function UnifiedResults({
 
   useEffect(() => {
     const id = ++seq.current;
+    let cancelled = false;
     if (!q) {
-      setResults(EMPTY_UNIFIED);
-      setLoading(false);
-      setFailed(false);
+      setSnapshot({ q: '', results: EMPTY_UNIFIED as Results });
+      setFailedFor(null);
       return;
     }
-    setLoading(true);
-    setFailed(false);
     const controller = typeof AbortController === 'undefined' ? null : new AbortController();
     const timer = setTimeout(() => {
       apiClient
         .call<unknown>('/v1/search', { params: unifiedParams(q), signal: controller?.signal })
         .then((body) => {
-          if (id !== seq.current) return;
+          if (cancelled || id !== seq.current) return;
           const next = normalizeUnified(body, q);
-          setResults(next);
-          setLoading(false);
-          announce(unifiedSummary(next));
+          setSnapshot({ q, results: next });
+          setFailedFor(null);
+          announce(unifiedSummary(next, ownGroup));
         })
         .catch(() => {
-          if (id !== seq.current) return;
-          setResults(EMPTY_UNIFIED);
-          setLoading(false);
-          setFailed(true);
+          if (cancelled || id !== seq.current) return;
+          setSnapshot({ q, results: EMPTY_UNIFIED as Results });
+          setFailedFor(q);
         });
     }, UNIFIED_DEBOUNCE_MS);
     return () => {
+      cancelled = true;
+      if (seq.current === id) seq.current += 1;
       clearTimeout(timer);
       controller?.abort();
     };
-  }, [q]);
+  }, [q, ownGroup]);
 
   const panel = unifiedPanel({ focused, query, recentCount: recents.length });
   if (panel === 'none') return null;
@@ -192,9 +198,8 @@ export function UnifiedResults({
     onOpen(target);
   };
 
-  // A screen's own list already shows its kind of item, so its group is not repeated above it.
-  const own = resultsTitle === 'People' ? 'people' : resultsTitle === 'Events' ? 'events' : resultsTitle === 'Files' ? 'files' : null;
-  const groups = visibleGroups(results).filter((key) => key !== own);
+  const groups = visibleGroups(results, ownGroup);
+  const resultsTitle = groupTitle(ownGroup);
   return (
     <View style={styles.panel}>
       {showMailFilters ? (
@@ -231,13 +236,49 @@ export function UnifiedResults({
       ) : null}
       {failed ? (
         <Text style={styles.note} accessibilityLiveRegion="polite">
-          Couldn’t search events, people and files. Mail results are below.
+          Couldn’t search other apps.
         </Text>
       ) : null}
 
       {groups.map((key) => (
         <View key={key}>
-          <SearchSectionTitle title={key === 'people' ? 'People' : key === 'events' ? 'Events' : 'Files'} />
+          <SearchSectionTitle title={groupTitle(key)} />
+          {key === 'mail'
+            ? results.mail.map((mail) => {
+                const target = mailTarget(mail);
+                const when = mail.lastMessageAt ? formatMailDate(mail.lastMessageAt) : '';
+                const meta = [mail.primarySender, when].filter(Boolean).join(' · ');
+                return (
+                  <TouchableOpacity
+                    key={`m-${mail.threadId}`}
+                    style={styles.row}
+                    disabled={!target}
+                    onPress={() => open(target)}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Email ${mail.subject}${mail.primarySender ? `, ${mail.primarySender}` : ''}${when ? `, ${when}` : ''}`}
+                  >
+                    <View style={[styles.avatar, styles.iconTile]}>
+                      <Mail size={15} color={colors.accent} />
+                    </View>
+                    <View style={styles.rowBody}>
+                      <Text style={styles.rowTitle} numberOfLines={1}>
+                        {mail.subject}
+                      </Text>
+                      {meta ? (
+                        <Text style={styles.rowMeta} numberOfLines={1}>
+                          {meta}
+                        </Text>
+                      ) : null}
+                      {mail.snippet ? (
+                        <Text style={styles.rowMeta} numberOfLines={1}>
+                          {mail.snippet}
+                        </Text>
+                      ) : null}
+                    </View>
+                  </TouchableOpacity>
+                );
+              })
+            : null}
           {key === 'people'
             ? results.people.map((person) => {
                 const target = personTarget(person);
