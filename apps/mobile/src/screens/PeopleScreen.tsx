@@ -4,7 +4,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FlatList, RefreshControl, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { FlatList, RefreshControl, Text, TouchableOpacity, View } from 'react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import {
   Contact,
@@ -18,14 +18,17 @@ import {
 import { Avatar } from '../components/people/Avatar';
 import { useTabScrollChrome } from '../lib/scroll-chrome';
 import {
-  Fab,
   HeaderBar,
   HeaderIconButton,
   OptionSheet,
   StateView,
   errorText,
 } from '../components/calendar/common';
-import { IconFilter, IconSearch, IconStar, IconUserPlus, IconUsers, IconX } from '../components/calendar/icons';
+import { IconFilter, IconStar, IconUsers, IconX } from '../components/calendar/icons';
+import { ModuleSearchBar } from '../components/ModuleSearchBar';
+import { useModuleQuanty } from '../components/ModuleQuanty';
+import { UnifiedResults } from '../components/UnifiedResults';
+import { MODULE_SEARCH, NO_MAIL_FILTERS, type UnifiedTarget } from '../lib/unified-search';
 
 type Filter = { kind: 'all' } | { kind: 'favorites' } | { kind: 'category'; name: string };
 
@@ -126,7 +129,13 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
   const inFlight = useRef(false);
   const filterValue = filter.kind === 'all' ? 'all' : filter.kind === 'favorites' ? 'favorites' : `cat:${filter.name}`;
   const [searchFocused, setSearchFocused] = useState(false);
-  const scrollHandlers = useTabScrollChrome(showFilter || searchFocused || !!query, filterValue);
+  const [searchCommit, setSearchCommit] = useState(0);
+  const quanty = useModuleQuanty(navigation);
+  const scrollHandlers = useTabScrollChrome(showFilter || searchFocused || !!query || quanty.open, filterValue);
+  const openUnified = (target: UnifiedTarget) => {
+    setSearchCommit((n) => n + 1);
+    navigation?.navigate(target.screen, target.params);
+  };
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 250);
@@ -284,31 +293,7 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
         <HeaderIconButton label="Filter contacts" onPress={() => setShowFilter(true)}>
           <IconFilter size={22} color={filter.kind === 'all' ? colors.text : colors.accent} />
         </HeaderIconButton>
-        <HeaderIconButton label="New contact" onPress={() => navigation?.navigate('ContactEditor')}>
-          <IconUserPlus size={22} color={colors.text} />
-        </HeaderIconButton>
       </HeaderBar>
-
-      <View style={styles.searchBox}>
-        <IconSearch size={18} color={colors.muted} />
-        <TextInput
-          style={styles.searchInput}
-          value={query}
-          onChangeText={setQuery}
-          onFocus={() => setSearchFocused(true)}
-          onBlur={() => setSearchFocused(false)}
-          placeholder="Search people"
-          placeholderTextColor={colors.muted}
-          autoCapitalize="none"
-          autoCorrect={false}
-          accessibilityLabel="Search people"
-        />
-        {query ? (
-          <TouchableOpacity onPress={() => setQuery('')} accessibilityLabel="Clear search">
-            <IconX size={18} color={colors.muted} />
-          </TouchableOpacity>
-        ) : null}
-      </View>
 
       {filterLabel ? (
         <View style={styles.filterBar}>
@@ -341,6 +326,19 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
         }
         keyExtractor={(row: Row) => row.key}
         renderItem={renderItem}
+        ListHeaderComponent={
+          <UnifiedResults
+            query={query}
+            focused={searchFocused}
+            filters={NO_MAIL_FILTERS}
+            onToggleFilter={() => undefined}
+            onPickRecent={setQuery}
+            onOpen={openUnified}
+            commitToken={searchCommit}
+            showMailFilters={false}
+            resultsTitle="People"
+          />
+        }
         keyboardShouldPersistTaps="handled"
         {...scrollHandlers}
         refreshControl={
@@ -348,7 +346,6 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
         }
       />
 
-      <Fab label="New contact" onPress={() => navigation?.navigate('ContactEditor')} />
 
       <OptionSheet<string>
         visible={showFilter}
@@ -370,6 +367,18 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
         }}
         onClose={() => setShowFilter(false)}
       />
+
+      <ModuleSearchBar
+        value={query}
+        onChangeText={setQuery}
+        placeholder={MODULE_SEARCH.people.placeholder}
+        onFocusChange={setSearchFocused}
+        onSubmit={() => setSearchCommit((n) => n + 1)}
+        trailing={quanty.button}
+        action={{ label: 'New contact', onPress: () => navigation?.navigate('ContactEditor') }}
+        locked={searchFocused || !!query}
+      />
+      {quanty.sheet}
     </View>
   );
 }

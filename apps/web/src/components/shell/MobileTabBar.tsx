@@ -1,15 +1,19 @@
 'use client';
 
 import { SUITE_MODULES, type SuiteModule } from '@/lib/app-shell';
+import { LayoutGrid } from 'lucide-react';
 import { MODULE_LABEL, ModuleIcon } from './icons';
 
 interface MobileTabBarProps {
   active: SuiteModule;
   onSelect: (module: SuiteModule) => void;
   badges?: Partial<Record<SuiteModule, number>>;
+  /** Opens the Apps sheet. The fifth tab is a button, not a module link. */
+  onOpenApps?: () => void;
+  appsOpen?: boolean;
 }
 
-export default function MobileTabBar({ active, onSelect, badges }: MobileTabBarProps) {
+export default function MobileTabBar({ active, onSelect, badges, onOpenApps, appsOpen = false }: MobileTabBarProps) {
   return (
     <nav className="qm-tabbar" aria-label="Apps">
       {SUITE_MODULES.map((module) => {
@@ -38,6 +42,20 @@ export default function MobileTabBar({ active, onSelect, badges }: MobileTabBarP
           </a>
         );
       })}
+      {onOpenApps ? (
+        <button
+          type="button"
+          className={`qm-tab qm-tab-apps${appsOpen ? ' active' : ''}`}
+          onClick={onOpenApps}
+          aria-haspopup="dialog"
+          aria-expanded={appsOpen}
+        >
+          <span className="qm-tab-icon">
+            <LayoutGrid size={22} aria-hidden />
+          </span>
+          <span className="qm-tab-label">Apps</span>
+        </button>
+      ) : null}
     </nav>
   );
 }

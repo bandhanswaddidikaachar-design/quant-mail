@@ -14,17 +14,17 @@ function ruleBody(selector: string): string {
 const px = (body: string) => Number(/padding-bottom:\s*(\d+)px/.exec(body)?.[1] ?? 0);
 
 describe('calendar month and agenda bottom clearance on phones', () => {
-  it('the New event button is 56px tall at bottom 16px, so it occupies 72px from the bottom', () => {
+  it('the New event button is 52px tall at bottom 16px, so it occupies 68px from the bottom', () => {
     const fab = ruleBody('.qm-cal-fab');
     expect(fab).toMatch(/position:\s*absolute/);
     expect(fab).toMatch(/bottom:\s*16px/);
-    expect(fab).toMatch(/height:\s*56px/);
+    expect(fab).toMatch(/height:\s*52px/);
   });
 
   it('the phone month grid keeps its last row scrollable above the button', () => {
     const month = ruleBody('.qm-cal.mobile .qm-cal-month-grid');
     expect(month).toMatch(/grid-template-rows:\s*repeat\(6,\s*minmax\(56px,\s*1fr\)\)/);
-    expect(px(month)).toBeGreaterThanOrEqual(16 + 56);
+    expect(px(month)).toBeGreaterThanOrEqual(16 + 52);
   });
 
   it('uses the same clearance as the Agenda list', () => {

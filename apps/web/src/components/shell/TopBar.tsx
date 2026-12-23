@@ -1,12 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Clapperboard, GitBranch, Mail, MessageSquare, Search, ShieldCheck, Sparkles } from 'lucide-react';
+import { Clapperboard, GitBranch, Mail, MessageSquare, ShieldCheck, Sparkles } from 'lucide-react';
 import { QUANTRINITY_APPS, SUITE_MODULES, type EcosystemApp, type SuiteModule, type SuiteTarget } from '@/lib/app-shell';
 import { MODULE_LABEL, ModuleIcon, QuantMailLogo, QuantyMark } from './icons';
 import { navToggleShownOnPhone } from './nav-toggle-scope';
 import SuiteSearch from './SuiteSearch';
-import { hasActiveSearch, mobileSearchEntry, mobileSearchLabel } from '@/lib/search-entry';
 
 const ECOSYSTEM_ICON: Record<EcosystemApp['id'], typeof Sparkles> = {
   quantmail: Mail,
@@ -132,32 +131,12 @@ export default function TopBar({
 }: TopBarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [launcherOpen, setLauncherOpen] = useState(false);
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const launcherRef = useRef<HTMLDivElement | null>(null);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const closeLauncher = useCallback(() => setLauncherOpen(false), []);
   useDismiss(menuOpen, menuRef, closeMenu);
   useDismiss(launcherOpen, launcherRef, closeLauncher);
-
-  useEffect(() => {
-    if (!mobileSearchOpen) return;
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setMobileSearchOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [mobileSearchOpen]);
-
-  useEffect(() => {
-    setMobileSearchOpen(false);
-  }, [module]);
-
-  useEffect(() => {
-    const onOpen = () => setMobileSearchOpen(true);
-    window.addEventListener('qm:open-mobile-search', onOpen);
-    return () => window.removeEventListener('qm:open-mobile-search', onOpen);
-  }, []);
 
   return (
     <>
@@ -261,19 +240,6 @@ export default function TopBar({
       />
 
       <div className="qm-topbar-end">
-        {mobileSearchEntry(module) === 'sheet' ? (
-          <button
-            type="button"
-            className={`qm-topbar-btn qm-topbar-mobile-search${hasActiveSearch(searchValue) ? ' has-query' : ''}`}
-            onClick={() => setMobileSearchOpen(true)}
-            aria-label={mobileSearchLabel(searchValue)}
-            title={mobileSearchLabel(searchValue)}
-            aria-haspopup="dialog"
-            aria-expanded={mobileSearchOpen}
-          >
-            <Search size={18} aria-hidden />
-          </button>
-        ) : null}
         {onOpenQuanty ? (
           <button
             type="button"
@@ -361,36 +327,6 @@ export default function TopBar({
         )}
       </div>
     </header>
-    {mobileSearchOpen && mobileSearchEntry(module) === 'sheet' ? (
-      <div
-        className="qm-mobile-search-overlay"
-        role="presentation"
-        onMouseDown={(event) => {
-          if (event.target === event.currentTarget) setMobileSearchOpen(false);
-        }}
-      >
-        <div className="qm-mobile-search-sheet" role="dialog" aria-modal="true" aria-label="Search workspace">
-          <SuiteSearch
-            autoFocus
-            module={module}
-            value={searchValue}
-            onChange={onSearchChange}
-            onSubmit={(value) => {
-              setMobileSearchOpen(false);
-              onSearchSubmit(value);
-            }}
-            onPick={(target) => {
-              setMobileSearchOpen(false);
-              onSearchPick?.(target);
-            }}
-            onEscape={() => setMobileSearchOpen(false)}
-            inputId="qm-mobile-search"
-            saveHistory={saveSearchHistory}
-            includeDeleted={searchIncludeDeleted}
-          />
-        </div>
-      </div>
-    ) : null}
     </>
   );
 }

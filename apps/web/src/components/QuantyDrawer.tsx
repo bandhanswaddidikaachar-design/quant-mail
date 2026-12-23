@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ArrowUp,
   Calendar,
@@ -50,6 +50,24 @@ import {
   type QuantyChatTurn,
 } from './quanty/session';
 import { draftIdOf, SETTINGS, SHORTCUTS, sourceDestination } from './quanty/workspace';
+import {
+  deriveMcpStatus,
+  dragHeight,
+  effectiveSnap,
+  handleKeyTarget,
+  handleLabel,
+  handleValueText,
+  releaseVelocity,
+  resolveRelease,
+  sheetFrame,
+  sheetHeight,
+  snapAfterTurns,
+  TAP_SLOP_PX,
+  withRelease,
+  type DragSample,
+  type OpenSnap,
+} from './quanty/sheet';
+import { useMcpProbe, useSheetMode, useSheetViewport } from './quanty/use-sheet';
 import { QuantyMark } from './shell/icons';
 import type { NotifyKind } from './ThreadView';
 
@@ -231,6 +249,67 @@ function QuantyConversation({
   );
   const [input, setInput] = useState('');
   const [announcement, setAnnouncement] = useState('');
+
+  // Phone bottom sheet (Wave 66): only the overlay placement at <=767px. The dock and the desktop overlay
+  // never take this path, and panelMode() is unchanged: the sheet is a modal dialog like the overlay.
+  const phoneWidth = useSheetMode();
+  const sheetMode = !docked && phoneWidth;
+  const viewport = useSheetViewport(sheetMode);
+  const mcpProbe = useMcpProbe(sheetMode);
+  const mcpStatus = deriveMcpStatus(mcpProbe);
+  const [snap, setSnap] = useState<OpenSnap>(() => (turns.length > 0 ? 'full' : 'half'));
+  const [dragPx, setDragPx] = useState<number | null>(null);
+  const dragRef = useRef<{ id: number; startY: number; samples: DragSample[]; moved: boolean } | null>(null);
+  const shownSnap = effectiveSnap(snap, viewport.keyboardOpen);
+  const previousTurnCount = useRef(turns.length);
+  useEffect(() => {
+    // A real answer grows the sheet from half to full, as in Gmail's Gemini sheet. Errors and Stop notes do not.
+    // The previous count is read and replaced here, outside the state updater, because React may run the
+    // updater later (or twice in Strict Mode), after this effect has already stored the new count.
+    const last = turns[turns.length - 1];
+    const before = previousTurnCount.current;
+    previousTurnCount.current = turns.length;
+    setSnap((cur) => snapAfterTurns(cur, before, turns.length, last));
+  }, [turns]);
+  const changeSnap = useCallback((next: OpenSnap) => {
+    setSnap(next);
+    setAnnouncement(handleValueText(next));
+  }, []);
+  const onGrabPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    dragRef.current = { id: event.pointerId, startY: event.clientY, samples: [{ y: event.clientY, t: event.timeStamp }], moved: false };
+  };
+  const onGrabPointerMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.id !== event.pointerId) return;
+    const delta = event.clientY - drag.startY;
+    drag.samples.push({ y: event.clientY, t: event.timeStamp });
+    if (drag.samples.length > 12) drag.samples.shift();
+    if (!drag.moved && Math.abs(delta) < TAP_SLOP_PX) return;
+    drag.moved = true;
+    setDragPx(delta);
+  };
+  const finishGrab = (event: ReactPointerEvent<HTMLButtonElement>, cancelled: boolean) => {
+    const drag = dragRef.current;
+    if (!drag || drag.id !== event.pointerId) return;
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    const delta = event.clientY - drag.startY;
+    setDragPx(null);
+    if (!drag.moved || cancelled) {
+      // A tap is handled by the click event below; keep a flag so that click does not also toggle after a drag.
+      if (cancelled) dragRef.current = null;
+      return;
+    }
+    const result = resolveRelease({
+      from: snap,
+      dragPx: delta,
+      velocity: releaseVelocity(withRelease(drag.samples, event.clientY, event.timeStamp)),
+      viewportH: viewport.height,
+    });
+    if (result === 'closed') onClose();
+    else changeSnap(result);
+  };
   const actions = useQuantyActions();
   // Read once per render; only used to stop offering expired cleanup approvals.
   const now = Date.now();
@@ -429,7 +508,10 @@ function QuantyConversation({
         ref={panelRef}
         id="qm-quanty-drawer"
         tabIndex={-1}
-        className="qm-quanty-drawer"
+        className={`qm-quanty-drawer${sheetMode ? ' is-sheet' : ''}${dragPx !== null ? ' is-dragging' : ''}`}
+        style={sheetMode && viewport.height > 0
+          ? { height: dragPx !== null ? dragHeight(snap, dragPx, viewport.height) : sheetHeight(shownSnap, viewport.height) }
+          : undefined}
         {...(mode.modal
           ? { role: mode.role, 'aria-modal': true }
           : { role: mode.role })}
@@ -443,8 +525,54 @@ function QuantyConversation({
           }
         } : undefined}
       >
-        <span className="qm-quanty-handle" aria-hidden />
+        {sheetMode ? (
+          <button
+            type="button"
+            className="qm-sheet-grab"
+            aria-label={handleLabel(snap)}
+            aria-expanded={snap === 'full'}
+            aria-controls="qm-quanty-drawer"
+            onPointerDown={onGrabPointerDown}
+            onPointerMove={onGrabPointerMove}
+            onPointerUp={(event) => finishGrab(event, false)}
+            onPointerCancel={(event) => finishGrab(event, true)}
+            onClick={() => {
+              // A drag already resolved on pointer up; only a tap or the keyboard toggles here.
+              const moved = dragRef.current?.moved === true;
+              dragRef.current = null;
+              if (!moved) changeSnap(handleKeyTarget('Enter', snap) ?? snap);
+            }}
+            onKeyDown={(event) => {
+              const next = handleKeyTarget(event.key, snap);
+              if (next && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+                event.preventDefault();
+                changeSnap(next);
+              }
+            }}
+          >
+            <span className="qm-quanty-handle" aria-hidden />
+          </button>
+        ) : (
+          <span className="qm-quanty-handle" aria-hidden />
+        )}
         <div className="sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</div>
+
+        {sheetMode ? (
+          <div className={`qm-quanty-mcp-status is-${mcpStatus.kind}`} role="status">
+            <span className="qm-mcp-dot" aria-hidden />
+            <span>{mcpStatus.label}</span>
+            <button
+              type="button"
+              className="qm-mcp-link"
+              onClick={() => {
+                onClose();
+                onOpenMcpSettings();
+              }}
+            >
+              Quanty &amp; MCP settings
+            </button>
+          </div>
+        ) : null}
 
         <header className="qm-quanty-head">
           <button
@@ -869,16 +997,20 @@ function QuantyConversation({
             )}
           </div>
           <div className="qm-quanty-disclaimer">
-            Quanty uses live QuantMail MCP ·{' '}
-            <button
-              type="button"
-              onClick={() => {
-                onClose();
-                onOpenMcpSettings();
-              }}
-            >
-              MCP settings
-            </button>
+            {sheetMode ? 'Quanty can make mistakes. Check important details.' : (
+              <>
+                Quanty uses live QuantMail MCP ·{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenMcpSettings();
+                  }}
+                >
+                  MCP settings
+                </button>
+              </>
+            )}
           </div>
         </form>
       </div>
@@ -887,7 +1019,8 @@ function QuantyConversation({
   if (docked) return <div className="qm-quanty-dockwrap">{panel}</div>;
   return (
     <div
-      className="qm-quanty-overlay"
+      className={`qm-quanty-overlay${sheetMode ? ' is-sheet-overlay' : ''}`}
+      style={sheetMode && viewport.height > 0 ? { ...sheetFrame(viewport), bottom: 'auto' } : undefined}
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();

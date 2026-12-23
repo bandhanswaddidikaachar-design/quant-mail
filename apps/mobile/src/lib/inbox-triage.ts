@@ -318,3 +318,47 @@ export function selectionAnnouncement(count: number, total: number): string {
   const noun = count === 1 ? 'conversation' : 'conversations';
   return count === total && total > 1 ? `All ${count} ${noun} selected` : `${count} ${noun} selected`;
 }
+
+// ----------------------------------------------------------------------------
+// Header title (follows the active chip, label, view or folder)
+// ----------------------------------------------------------------------------
+
+export type FolderKey = 'INBOX' | 'SENT' | 'DRAFTS' | 'SNOOZED' | 'SCHEDULED' | 'ARCHIVE' | 'SPAM' | 'TRASH';
+
+export const FOLDER_TITLES: Record<FolderKey, string> = {
+  INBOX: 'Inbox',
+  SENT: 'Sent',
+  DRAFTS: 'Drafts',
+  SNOOZED: 'Snoozed',
+  SCHEDULED: 'Scheduled',
+  ARCHIVE: 'Archive',
+  SPAM: 'Spam',
+  TRASH: 'Trash',
+};
+
+export interface InboxTitleInput {
+  viewName?: string | null;
+  labelName?: string | null;
+  viewFilter: 'ALL' | 'UNREAD' | 'STARRED';
+  folder: string;
+}
+
+/**
+ * One title for the header and the search placeholder, so they cannot drift.
+ * Saved view wins over label, then the Unread/Starred chips, then the folder (Inbox, Drafts, Sent, ...).
+ */
+export function inboxTitle(input: InboxTitleInput): string {
+  const view = input.viewName?.trim();
+  if (view) return view;
+  const label = input.labelName?.trim();
+  if (label) return label;
+  if (input.viewFilter === 'UNREAD') return 'Unread';
+  if (input.viewFilter === 'STARRED') return 'Starred';
+  return (FOLDER_TITLES as Record<string, string>)[input.folder] ?? 'Mail';
+}
+
+/** Placeholder for the bottom search pill, for example "Search drafts". */
+export function searchPlaceholder(title: string): string {
+  const name = title.trim();
+  return name ? `Search ${name.toLowerCase()}` : 'Search mail';
+}

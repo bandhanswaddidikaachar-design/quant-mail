@@ -67,6 +67,7 @@ import {
   type ViewKey,
 } from './cal-utils';
 import { calendarChromeLocked } from './cal-chrome';
+import { calendarSearchSource, emptyHintAction, pillQueryText } from './cal-search';
 import { Menu, Modal, useMediaQuery, useOutsideClose, usePopoverPosition } from './cal-ui';
 import { CalendarList, MiniMonth } from './CalendarSidebar';
 import { TimeGrid } from './TimeGrid';
@@ -289,8 +290,10 @@ function ConfirmDialog({
   );
 }
 
-export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled, onChromeHiddenChange, refreshToken }: SuiteAppProps) {
+export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled, onChromeHiddenChange, refreshToken, phoneLead, searchQuery }: SuiteAppProps) {
   const isMobile = useMediaQuery('(max-width: 767px)');
+  // With web-4's pill mounted, the pill's text is the phone search; the in-module field is then hidden.
+  const searchSource = calendarSearchSource({ isMobile, searchQuery });
   const notify = useCallback(
     (message: string, kind?: 'info' | 'ok' | 'error') => {
       if (onNotify) onNotify(message, kind);
@@ -387,6 +390,15 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
     const t = window.setTimeout(() => setDebouncedQuery(query.trim()), 250);
     return () => window.clearTimeout(t);
   }, [query]);
+
+  // The pill owns the text while it drives search. Copy it into the existing query state so the same
+  // 250ms debounce and `listEvents({ q })` call apply. When the pill goes away the text is cleared, so a
+  // hidden filter cannot stay applied to a field nobody can see.
+  useEffect(() => {
+    if (searchSource !== 'pill') return;
+    setQuery(pillQueryText(searchQuery));
+    return () => setQuery('');
+  }, [searchSource, searchQuery]);
 
   /* ---------------- calendars ---------------- */
   useEffect(() => {
@@ -908,22 +920,25 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
       </div>
     ) : null;
 
+  const emptyAction = emptyHintAction(searchSource, Boolean(debouncedQuery), Boolean(filterCount));
   const emptyHint =
     calState === 'ready' && evState === 'ready' && !shown.length && (debouncedQuery || filterCount) ? (
       <div className="qm-cal-banner info" role="status">
         <span>
           {debouncedQuery ? `No events match \u201c${debouncedQuery}\u201d in this range.` : 'No events match the current filters.'}
         </span>
-        <button
-          type="button"
-          className="qm-cal-btn sm"
-          onClick={() => {
-            setQuery('');
-            setFilters(DEFAULT_FILTERS);
-          }}
-        >
-          Clear
-        </button>
+        {emptyAction.label ? (
+          <button
+            type="button"
+            className="qm-cal-btn sm"
+            onClick={() => {
+              if (emptyAction.clearQuery) setQuery('');
+              if (emptyAction.clearFilters) setFilters(DEFAULT_FILTERS);
+            }}
+          >
+            {emptyAction.label}
+          </button>
+        ) : null}
       </div>
     ) : null;
 
@@ -1077,6 +1092,7 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
     return (
       <section className="qm-cal mobile" aria-label="Calendar">
         <header className="qm-cal-m-head">
+          {phoneLead}
           <h1 className="qm-cal-m-title">{effectiveView === 'agenda' || effectiveView === 'month' ? title : title.replace(/,\s*\d{4}$/, '')}</h1>
           <button type="button" className="qm-cal-icon-btn" aria-label="Today" onClick={goToday}>
             <CalendarDays size={20} />
@@ -1103,7 +1119,7 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
             </button>
           </div>
         </div>
-        <div className="qm-cal-m-search">{searchBox}</div>
+        {searchSource === 'field' ? <div className="qm-cal-m-search">{searchBox}</div> : null}
         {eventsBanner}
         {emptyHint}
         <div className="qm-cal-main-body">{mainContent()}</div>

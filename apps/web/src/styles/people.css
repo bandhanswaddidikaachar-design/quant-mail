@@ -136,6 +136,8 @@
   font-weight: 600;
 }
 .qp-bar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+/* The account menu (SuiteAppProps.phoneLead). The shell only passes it on phones, where there is no top bar. */
+.qp-phone-lead { flex: none; display: flex; align-items: center; }
 
 /* Split ----------------------------------------------------------------- */
 .qp-split {
@@ -382,6 +384,8 @@
    cut off above the scroll start). */
 .qp-scroll-center { display: flex; flex-direction: column; }
 .qp-scroll-center > .qp-state { flex: 1 0 auto; justify-content: center; }
+/* Suggestions shown BELOW the empty message are the last thing in the scroller. */
+.qp-state + .qp-suggest { margin-bottom: 0; border-bottom: 0; }
 
 .qp-skeleton { list-style: none; margin: 0; padding: 8px 16px; display: flex; flex-direction: column; gap: 14px; }
 .qp-skeleton li { display: flex; align-items: center; gap: 10px; }
@@ -582,6 +586,9 @@
   .qp-title { min-width: 0; }
   .qp-btn, .qp-btn.qp-sm { min-height: 44px; height: auto; min-width: 44px; justify-content: center; }
   .qp-icon-btn, .qp-back { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  /* The bottom search pill is the one search entry on phones (SuiteAppProps.searchQuery). */
+  .qp-desk-search { display: none; }
+  .qp-title { margin-right: auto; }
   .qp-search { height: 44px; margin: 10px 12px 8px; }
   .qp-search input { font-size: 16px; min-height: 42px; }
   .qp-chip { min-height: 44px; height: 44px; padding: 0 14px; border-radius: 999px; font-size: 13px; }
@@ -595,6 +602,9 @@
   .qp-detail-pane { padding-bottom: env(safe-area-inset-bottom, 0px); }
   /* Empty and error states sit at the end of the scroller; keep their button off the tab bar. */
   .qp-state { padding-bottom: calc(40px + env(safe-area-inset-bottom, 0px)); }
+  /* With the empty message first, the suggestions that follow need their own end clearance: the
+     scroller's 16px alone leaves the last row flush with the tab bar edge (Wave 65 live check). */
+  .qp-state + .qp-suggest { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
   /* No A to Z strip on touch: 26 letters cannot all be 44px targets, and the native People tab has
      none. The sticky letter headings, search and filters remain. */
   .qp-index { display: none; }

@@ -62,6 +62,7 @@ import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { dateGroupHeaders } from '@/lib/date-groups';
 import { compactCount, nextRowIndex, rovingTabIndex, tabKeyTarget } from '@/lib/list-focus';
 import { searchChipClearLabel, searchChipText } from '@/lib/search-chip';
+import type { MailChipId } from '@/lib/mail-header';
 import { snoozeUndoGroups } from '@/lib/snooze-undo';
 import { undoGroupsFor } from '@/lib/mail-undo';
 import {
@@ -147,6 +148,18 @@ interface MailListProps extends SwipePreferences {
   chromeHidden?: boolean;
   /** Notifies parent shell when mobile scroll crosses the hide/show hysteresis threshold. */
   onChromeHiddenChange?: (hidden: boolean) => void;
+  /**
+   * Phone (<=767px) native-style header shown inside the list's sticky block. Hidden on wider
+   * screens by mail.css, where the suite top bar and the list title row stay.
+   */
+  phoneHeader?: {
+    avatarLabel: string;
+    account: string;
+    chips: ReadonlyArray<{ id: MailChipId; label: string }>;
+    activeChip: MailChipId | null;
+    onChip: (id: MailChipId) => void;
+    onOpenFolders: () => void;
+  };
 }
 
 const SAVE_LABEL_NAME = 'Saved';
@@ -455,6 +468,7 @@ export default function MailList({
   onCompose,
   chromeHidden = false,
   onChromeHiddenChange,
+  phoneHeader,
 }: MailListProps) {
   const [overrides, setOverrides] = useState<Record<string, ThreadOverride>>({});
   const [hiddenIds, setHiddenIds] = useState<Set<string>>(() => new Set());
@@ -1531,6 +1545,39 @@ export default function MailList({
 
   const isChromeHidden = chromeHidden && !chromeLocked;
 
+  const renderPager = (className: string) =>
+    page && onPageChange ? (
+      <div className={className}>
+        <span className="list-foot-range">
+          {displayThreads.length === 0
+            ? 'No threads'
+            : `${page.offset + 1}–${page.offset + displayThreads.length}`}
+        </span>
+        <div className="list-foot-nav">
+          <button
+            type="button"
+            className="row-act"
+            aria-label="Previous page"
+            title="Previous page"
+            disabled={loading || page.offset === 0}
+            onClick={() => onPageChange(Math.max(0, page.offset - page.limit))}
+          >
+            <ChevronLeft size={15} aria-hidden />
+          </button>
+          <button
+            type="button"
+            className="row-act"
+            aria-label="Next page"
+            title="Next page"
+            disabled={loading || !page.hasMore}
+            onClick={() => onPageChange(page.offset + page.limit)}
+          >
+            <ChevronRight size={15} aria-hidden />
+          </button>
+        </div>
+      </div>
+    ) : null;
+
   return (
     <section
       ref={sectionRef}
@@ -1858,6 +1905,42 @@ export default function MailList({
             </div>
 
             <div className="focus-filter-sticky" ref={filterWrapRef}>
+              {phoneHeader ? (
+                <div className="mail-phone-head">
+                  <div className="mail-phone-bar">
+                    <button
+                      type="button"
+                      className="avatar mox mail-phone-avatar"
+                      onClick={phoneHeader.onOpenFolders}
+                      aria-label="Open folders and accounts"
+                    >
+                      {phoneHeader.avatarLabel}
+                    </button>
+                    <div className="mail-phone-title">
+                      <h1 className="mail-phone-title-text">{title}</h1>
+                      <button
+                        type="button"
+                        className="mail-phone-folders"
+                        onClick={phoneHeader.onOpenFolders}
+                        aria-label={phoneHeader.account ? `Open folders. ${phoneHeader.account}` : 'Open folders'}
+                      >
+                        {phoneHeader.account ? <span className="mail-phone-account">{phoneHeader.account}</span> : null}
+                        <ChevronDown size={14} aria-hidden />
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      className="mail-phone-refresh"
+                      onClick={refresh}
+                      disabled={syncing}
+                      aria-label="Refresh"
+                      title="Refresh"
+                    >
+                      <RefreshCw size={18} aria-hidden />
+                    </button>
+                  </div>
+                </div>
+              ) : null}
               <div className="focus-filter-bar">
                 <div
                   className="focus-tabs"
@@ -1917,6 +2000,21 @@ export default function MailList({
                 ) : null}
               </div>
 
+              {phoneHeader ? (
+                <div className="mail-phone-chips" role="group" aria-label="Quick views">
+                  {phoneHeader.chips.map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      className="mail-phone-chip"
+                      aria-pressed={phoneHeader.activeChip === chip.id}
+                      onClick={() => phoneHeader.onChip(chip.id)}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
               {onFiltersChange && filtersActive ? (
                 <div className="active-filter-strip" role="group" aria-label="Active filters">
                   {filters.unread ? (
@@ -2386,39 +2484,12 @@ export default function MailList({
                 </Fragment>
               );
             })}
+        {/* Phones: the pager scrolls with the list, above the fixed search pill and FAB row.
+            mail.css shows exactly one of the two pagers at each width. */}
+        {page && onPageChange && (page.offset > 0 || page.hasMore) ? renderPager('list-foot list-foot-inline') : null}
       </div>
 
-      {page && onPageChange && (page.offset > 0 || page.hasMore) ? (
-        <div className="list-foot">
-          <span className="list-foot-range">
-            {displayThreads.length === 0
-              ? 'No threads'
-              : `${page.offset + 1}–${page.offset + displayThreads.length}`}
-          </span>
-          <div className="list-foot-nav">
-            <button
-              type="button"
-              className="row-act"
-              aria-label="Previous page"
-              title="Previous page"
-              disabled={loading || page.offset === 0}
-              onClick={() => onPageChange(Math.max(0, page.offset - page.limit))}
-            >
-              <ChevronLeft size={15} aria-hidden />
-            </button>
-            <button
-              type="button"
-              className="row-act"
-              aria-label="Next page"
-              title="Next page"
-              disabled={loading || !page.hasMore}
-              onClick={() => onPageChange(page.offset + page.limit)}
-            >
-              <ChevronRight size={15} aria-hidden />
-            </button>
-          </div>
-        </div>
-      ) : null}
+      {page && onPageChange && (page.offset > 0 || page.hasMore) ? renderPager('list-foot') : null}
       {onFiltersChange && filterSheetOpen ? (
         <div ref={filterSheetRef}>
           <div

@@ -154,6 +154,26 @@ export function suggestionsPlacement(input: {
 }
 
 /**
+ * What the module search should do with the text the phone pill holds (SuiteAppProps.searchQuery).
+ * On phones the pill is the one search entry and People's own field is hidden, so the pill text is
+ * the filter. On tablet and desktop the in-module field stays the source.
+ *
+ * `fromPill` is the text last seen from the pill, so a change from the pill is told apart from the
+ * user typing in the in-module field after a resize.
+ */
+export function pillQueryAction(input: {
+  phone: boolean;
+  pillQuery: string | undefined;
+  lastPillQuery: string;
+  localQuery: string;
+}): { apply: boolean; query: string; lastPillQuery: string } {
+  const pill = typeof input.pillQuery === 'string' ? input.pillQuery : '';
+  if (!input.phone) return { apply: false, query: input.localQuery, lastPillQuery: pill };
+  if (pill === input.lastPillQuery) return { apply: false, query: input.localQuery, lastPillQuery: pill };
+  return { apply: true, query: pill, lastPillQuery: pill };
+}
+
+/**
  * Roving focus for a menu. `current` is the focused item index, or -1 when focus is on the
  * trigger. Returns the next index, or null when the key is not a menu navigation key.
  */

@@ -536,17 +536,159 @@
     pointer-events: none;
   }
 
-  /* The Compose FAB (shell.css, fixed, 52px tall, 16px above the tab bar) floats over the list's
-     bottom edge. Leave room under the last row (16 + 52 + 12 = 80px) so it is readable when scrolled
-     to the end, keep j/k scrollIntoView clear of it, and keep the pager left of the FAB
-     (16px right + 160px widest FAB + 8px = 184px). Values are checked by fab-clearance.test.ts. */
+  /* Phone mail header (Wave 66): avatar, "Title v" + account, refresh, then quick-view chips.
+     It sits in the sticky .focus-filter-sticky block, so it rides the existing scroll translate
+     (the data-chrome-hidden rule just above) and needs no reclaim. The list title row hides here;
+     this header holds the page heading. */
+  .list-scroll-intro .list-title-row {
+    display: none;
+  }
+
+  .list-scroll-intro:not(:has(> :not(.list-title-row):not(.search))) {
+    display: none;
+  }
+
+  .mail-phone-head {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .mail-phone-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 48px;
+  }
+
+  .mail-phone-avatar {
+    flex: none;
+    width: 36px;
+    height: 36px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+
+  .mail-phone-title {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: flex-start;
+  }
+
+  .mail-phone-title-text {
+    max-width: 100%;
+    margin: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+
+  .mail-phone-folders {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    min-height: 28px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+
+  .mail-phone-account {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .mail-phone-refresh {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text);
+  }
+
+  .mail-phone-chips {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    margin: 0 -10px;
+    padding: 0 10px;
+  }
+
+  .mail-phone-chips::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mail-phone-chip {
+    flex: none;
+    min-height: 44px;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .mail-phone-chip[aria-pressed='true'] {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: var(--brand-text);
+  }
+
+  /* Focused/Other scrolls sideways instead of squeezing next to Filter. */
+  .focus-filter-bar .focus-tabs {
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .focus-filter-bar .focus-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* The search pill (web-4) and the icon-only Compose FAB share one fixed row 16px above the tab
+     bar: 52px tall. The pager renders inside the scroller (MailList) as the last item, so the
+     list only needs bottom room for that row: 16 + 52 + 12 = 80px. Checked by fab-clearance.test.ts. */
   .qm-suite[data-module='mail'] .list-scroll {
     padding-bottom: 80px;
     scroll-padding-bottom: 80px;
   }
 
-  .qm-suite[data-module='mail'] .list-foot {
-    padding-right: 184px;
+  /* One pager per width: the in-scroller copy on phones, the fixed footer elsewhere. */
+  .qm-suite[data-module='mail'] .list > .list-foot {
+    display: none;
+  }
+
+  .qm-suite[data-module='mail'] .list-foot-inline {
+    display: flex;
+    border-top: 0;
+    background: transparent;
+    padding: 10px 12px;
   }
 
   /* Keep the scrollport and its overflow constant across chrome transitions. */
@@ -2033,6 +2175,14 @@
    (shell.css hides the list input there). Scoped to min-width so it never overrides the phone rule. */
 @media (min-width: 768px) {
   .search-chip {
+    display: none;
+  }
+}
+
+/* Phone mail header is phone-only; wider screens keep the top bar and the list title row. */
+@media (min-width: 768px) {
+  .mail-phone-head,
+  .list-foot-inline {
     display: none;
   }
 }

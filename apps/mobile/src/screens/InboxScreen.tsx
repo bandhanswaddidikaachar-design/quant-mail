@@ -84,6 +84,8 @@ import {
   selectionAnnouncement,
   undoConflicts,
   updatedCaption,
+  FOLDER_TITLES,
+  inboxTitle,
 } from '../lib/inbox-triage';
 import type { InboxDismissals, MoveTarget } from '../lib/inbox-triage';
 import { storage } from '../lib/storage';
@@ -111,7 +113,18 @@ import {
 import type { SnoozePreset } from '../lib/mail-utils';
 import { FolderDrawer } from '../components/FolderDrawer';
 import { quantyNavigation, type MailNavigator } from '../lib/quanty-navigation';
+import { SearchPill } from '../components/SearchPill';
+import { UnifiedResults } from '../components/UnifiedResults';
+import {
+  activeMailFilterCount,
+  NO_MAIL_FILTERS,
+  toggleMailFilter,
+  type MailSearchFilter,
+  type MailSearchFilters,
+  type UnifiedTarget,
+} from '../lib/unified-search';
 import { QuantyChatModal } from '../components/QuantyChatModal';
+import { QuantyPillButton } from '../components/QuantyPillButton';
 import { FolderInputIcon, ListFilterIcon } from '../components/mail-icons';
 import {
   DEFAULT_SWIPE_PREFS,
@@ -146,17 +159,6 @@ type ListRow =
 const PAGE_SIZE = 50;
 const SKELETON_COUNT = 8;
 const UNREAD_COUNT_CAP = 100;
-
-const FOLDER_TITLES: Record<Folder, string> = {
-  INBOX: 'Inbox',
-  SENT: 'Sent',
-  DRAFTS: 'Drafts',
-  SNOOZED: 'Snoozed',
-  SCHEDULED: 'Scheduled',
-  ARCHIVE: 'Archive',
-  SPAM: 'Spam',
-  TRASH: 'Trash',
-};
 
 const FOLDER_ICONS: Record<Folder, any> = {
   INBOX: Inbox,
@@ -270,6 +272,9 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const [focus, setFocus] = useState<FocusFilter>('ALL');
   const [query, setQuery] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
+  // Extra mail filters offered under the search pill; they apply only while a query is active.
+  const [searchFilters, setSearchFilters] = useState<MailSearchFilters>(NO_MAIL_FILTERS);
+  const [searchCommit, setSearchCommit] = useState(0);
   const [filterOpen, setFilterOpen] = useState(false);
   const [quantyOpen, setQuantyOpen] = useState(false);
   const [threads, setThreads] = useState<Thread[]>([]);
@@ -391,6 +396,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const chromeLocked = isSelectionMode || searchFocused || !!query || drawerOpen || filterOpen || quantyOpen || snoozeTargets.length > 0;
   const scopeFor = (id: string | null) => JSON.stringify([
     id, folder, viewFilter, category, focus, isDrafts ? '' : debouncedQuery, activeLabelId, activeViewId,
+    debouncedQuery ? searchFilters : null,
   ]);
   const scope = scopeFor(activeAccountId);
   const scopeRef = useRef(scope);
@@ -529,6 +535,13 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
       focus: filtersApply && focus !== 'ALL' ? focus : undefined,
       q: debouncedQuery || undefined,
       unread: viewFilter === 'UNREAD' ? true : undefined,
+      ...(debouncedQuery
+        ? {
+            mentions: searchFilters.mentions || undefined,
+            pinned: searchFilters.pinned || undefined,
+            hasAttachment: searchFilters.hasAttachment || undefined,
+          }
+        : {}),
       limit,
       offset,
     };
@@ -554,9 +567,12 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
 
   const fetchThreads = (offset: number, accountId = activeAccountId, limit = PAGE_SIZE): Promise<Thread[]> =>
     viewFilter === 'STARRED' && !scopedByList
-      ? apiClient.getThreads({
-          accountId: accountId ?? undefined, q: debouncedQuery || undefined, flaggedOnly: true, limit, offset,
-        })
+      ? debouncedQuery && activeMailFilterCount(searchFilters) > 0
+        ? // getThreads cannot send the search filters; listThreads sends flaggedOnly plus them.
+          listThreads({ ...threadQuery(offset, accountId, limit), folder: undefined, flaggedOnly: true })
+        : apiClient.getThreads({
+            accountId: accountId ?? undefined, q: debouncedQuery || undefined, flaggedOnly: true, limit, offset,
+          })
       : listThreads(threadQuery(offset, accountId, limit));
 
   const visibleInStarred = (rows: Thread[]): Thread[] =>
@@ -1326,15 +1342,12 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     ]);
   };
 
-  const viewTitle = activeView
-    ? activeView.name
-    : activeLabel
-      ? activeLabel.name
-      : viewFilter === 'UNREAD'
-        ? 'Unread'
-        : viewFilter === 'STARRED'
-          ? 'Starred'
-          : FOLDER_TITLES[folder];
+  const viewTitle = inboxTitle({
+    viewName: activeView?.name,
+    labelName: activeLabel?.name,
+    viewFilter,
+    folder,
+  });
   const TitleIcon = activeView
     ? Filter
     : activeLabel
@@ -1536,15 +1549,6 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
 
           <TouchableOpacity
             style={styles.headerButton}
-            onPress={() => setQuantyOpen(true)}
-            accessibilityRole="button"
-            accessibilityLabel="Ask Quanty"
-          >
-            <Sparkles size={18} color={colors.headerText} />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.headerButton}
             onPress={() => void refresh('sync')}
             disabled={syncing || refreshing}
             accessibilityRole="button"
@@ -1685,11 +1689,36 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     const lead = swipeText ? swipeText.charAt(0).toUpperCase() + swipeText.slice(1) : '';
     return `${lead}Press and hold a message to select several, and pull down to refresh.`;
   })();
+  /** Clearing the query also clears the search-only filters, so a later search starts unfiltered. */
+  const changeSearch = (value: string) => {
+    setQuery(value);
+    if (!value.trim()) setSearchFilters(NO_MAIL_FILTERS);
+  };
+  const toggleSearchFilter = (key: MailSearchFilter) => setSearchFilters((current) => toggleMailFilter(current, key));
+  const openUnifiedTarget = (target: UnifiedTarget) => {
+    setSearchCommit((n) => n + 1);
+    if (target.screen === 'EventDetail') navigation.navigate('EventDetail', target.params);
+    else if (target.screen === 'ContactDetail') navigation.navigate('ContactDetail', target.params);
+    else navigation.navigate('FileViewer', target.params);
+  };
+  /** Quanty sits at the right end of the search pill (Gmail Gemini pattern); the pill never opens it itself. */
+  const searchPillTrailing: React.ReactNode = <QuantyPillButton onPress={() => setQuantyOpen(true)} />;
+
   const showAnnouncement =
     dismissals !== null && !dismissals.announcement && folder === 'INBOX' && viewFilter === 'ALL' && !debouncedQuery && rows.length > 0;
 
   const renderListHeader = () => (
     <View>
+      <UnifiedResults
+        query={query}
+        focused={searchFocused}
+        filters={searchFilters}
+        onToggleFilter={toggleSearchFilter}
+        onPickRecent={changeSearch}
+        onOpen={openUnifiedTarget}
+        commitToken={searchCommit}
+      />
+
       {offlineMode ? (
         <View style={styles.offlineBanner} accessibilityLiveRegion="polite">
           <Info size={15} color={colors.headerText} />
@@ -2078,30 +2107,20 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
               },
             ]}
           >
-            <Search size={16} color={colors.muted} />
-            <TextInput
+            {/* The one search on this screen: mail filters live below, other apps are grouped in the list header. */}
+            <SearchPill
               value={query}
-              onChangeText={setQuery}
-              onFocus={() => setSearchFocused(true)}
-              onBlur={() => setSearchFocused(false)}
+              onChangeText={changeSearch}
+              onFocusChange={setSearchFocused}
+              onSubmit={() => setSearchCommit((n) => n + 1)}
               placeholder={`Search ${viewTitle.toLowerCase()}`}
-              placeholderTextColor={colors.muted}
-              style={styles.searchInput}
-              autoCapitalize="none"
-              autoCorrect={false}
-              returnKeyType="search"
-              accessibilityLabel="Search mail"
+              accessibilityHint={
+                activeMailFilterCount(searchFilters) > 0 && query.trim()
+                  ? `${activeMailFilterCount(searchFilters)} search filters on`
+                  : undefined
+              }
+              trailing={searchPillTrailing}
             />
-            {query.length > 0 ? (
-              <TouchableOpacity
-                onPress={() => setQuery('')}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                accessibilityRole="button"
-                accessibilityLabel="Clear search"
-              >
-                <X size={15} color={colors.muted} />
-              </TouchableOpacity>
-            ) : null}
           </rn.Animated.View>
 
           <rn.Animated.View style={{ transform: [{ translateY: composeDropY }] }}>

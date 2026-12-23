@@ -2,6 +2,7 @@
  * Shared contract between the suite shell (MailApp: top bar + app rail) and the
  * module apps rendered in its main area (Calendar, People, Files).
  */
+import type { ReactNode } from 'react';
 import type { ComposePrefill } from '@/components/ComposeModal';
 import type { NotifyKind } from '@/components/ThreadView';
 
@@ -109,4 +110,15 @@ export interface SuiteAppProps {
   onChromeHiddenChange?: (hidden: boolean) => void;
   /** Incremented when a workspace write (e.g. Quanty MCP tool) changes shared data so the module refreshes. */
   refreshToken?: number;
+  /**
+   * First control of a module's phone header: the account avatar that opens the account menu. The suite
+   * top bar is gone on phones (Wave 66), so every module renders this at the start of its own header.
+   * Undefined on tablets and desktop, where the top bar still has the account menu.
+   */
+  phoneLead?: ReactNode;
+  /**
+   * Text typed into the phone search pill for this module ('' when empty). Modules feed it into their
+   * existing list filter and hide their own phone search field. Cleared when the module changes.
+   */
+  searchQuery?: string;
 }

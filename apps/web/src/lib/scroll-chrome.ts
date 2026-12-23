@@ -5,10 +5,11 @@ export const SCROLL_MIN_OVERFLOW_PX = 180;
 export const SCROLL_NOISE_PX = 4;
 export const SCROLL_TOGGLE_COOLDOWN_MS = 180;
 /**
- * Space a hidden phone top bar (48px) and bottom bar (56px) hand back to the scroller. Hiding the
- * chrome grows the scrollport by this much, so overflow measured while hidden is this much smaller.
+ * Space a hidden phone tab bar (56px) hands back to the scroller. The phone top bar no longer exists
+ * (Wave 66), so only the tab bar collapses. Hiding it grows the scrollport by this much, so overflow
+ * measured while hidden is this much smaller. shell/chrome-layout.test.ts ties this to --tabbar-h.
  */
-export const SCROLL_RECLAIM_PX = 104;
+export const SCROLL_RECLAIM_PX = 56;
 // Coalesce sub-noise samples from the same pan (including 30 Hz devices), not isolated jitter.
 const CONTINUOUS_SAMPLE_MS = 40;
 

@@ -74,6 +74,12 @@ import { ContactEditorScreen } from '../screens/ContactEditorScreen';
 import { FilesScreen } from '../screens/FilesScreen';
 import { FileViewerScreen } from '../screens/FileViewerScreen';
 import { SettingsScreen as NotionSettingsScreen } from '../screens/SettingsScreen';
+import { AppsSheet } from '../components/AppsSheet';
+import { appsTabPress } from '../lib/quant-apps';
+import * as LucideIcons from 'lucide-react-native';
+
+// The lucide shim declares a subset only; resolve by name with a safe fallback.
+const AppsIcon: any = (LucideIcons as unknown as Record<string, any>).LayoutGrid ?? SettingsIcon;
 
 const Tab = createBottomTabNavigator<RootTabParamList>();
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -910,10 +916,18 @@ function AnimatedTabBar(props: any) {
   );
 }
 
+/** Never shown: the Apps tab press opens AppsSheet instead of navigating here. */
+function AppsTabPlaceholder() {
+  return null;
+}
+
 function MainTabNavigatorInner() {
   const { colors } = useTheme();
   const { setChromeHidden } = useScrollChrome();
+  const [appsOpen, setAppsOpen] = useState(false);
+  const tabNavigation = React.useRef<any>(null);
   return (
+    <>
     <Tab.Navigator
       tabBar={(props: any) => <AnimatedTabBar {...props} />}
       screenListeners={{
@@ -979,9 +993,32 @@ function MainTabNavigatorInner() {
         name="Search"
         component={NotionSearchScreen}
         options={{
+          // Hidden from the tab bar (Wave 66): the Inbox search pill is the one search entry.
+          // The route stays so Quanty's "search for" action (quanty-navigation.ts) still lands here.
           tabBarLabel: 'Search',
+          tabBarButton: () => null,
+          tabBarItemStyle: { display: 'none' },
           tabBarIcon: ({ color, size }: { color: string; size: number }) => (
             <SearchIcon size={size} color={color} />
+          ),
+        }}
+      />
+      <Tab.Screen
+        name="Apps"
+        component={AppsTabPlaceholder}
+        listeners={({ navigation }: { navigation: any }) => ({
+          tabPress: (event: { preventDefault: () => void }) => {
+            tabNavigation.current = navigation;
+            const next = appsTabPress(appsOpen);
+            if (next.preventDefault) event.preventDefault();
+            setAppsOpen(next.open);
+          },
+        })}
+        options={{
+          tabBarLabel: 'Apps',
+          tabBarAccessibilityLabel: 'Apps, open the Quant apps list',
+          tabBarIcon: ({ color, size }: { color: string; size: number }) => (
+            <AppsIcon size={size} color={color} />
           ),
         }}
       />
@@ -999,6 +1036,13 @@ function MainTabNavigatorInner() {
         }}
       />
     </Tab.Navigator>
+    <AppsSheet
+      visible={appsOpen}
+      onClose={() => setAppsOpen(false)}
+      // Same real entry Settings uses (SettingsScreen.tsx "Quanty" row): Mail opens QuantyChatModal.
+      onOpenQuanty={() => tabNavigation.current?.navigate('Mail', { openQuanty: true })}
+    />
+    </>
   );
 }
 

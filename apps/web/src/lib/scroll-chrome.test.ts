@@ -140,12 +140,12 @@ describe('stepScrollChrome', () => {
 
 describe('reclaimed chrome space', () => {
   it('keeps hidden chrome hidden when hiding itself shrank the overflow below the minimum', () => {
-    // 200px of overflow with the chrome shown. Hiding gives back 104px, leaving 96px.
+    // 200px of overflow with the chrome shown. Hiding gives back 56px, leaving 144px.
     let state = createScrollChromeState();
     state = stepScrollChrome(state, 60, { maxScrollTop: 200, now: 1000 });
     state = stepScrollChrome(state, 100, { maxScrollTop: 200, now: 1060 });
     expect(state.hidden).toBe(true);
-    const after = stepScrollChrome(state, 100, { maxScrollTop: 96, now: 1120 });
+    const after = stepScrollChrome(state, 100, { maxScrollTop: 144, now: 1120 });
     expect(after.hidden).toBe(true);
   });
 
@@ -159,8 +159,8 @@ describe('reclaimed chrome space', () => {
     state = stepScrollChrome(state, 300, { maxScrollTop: 400, now: 1000 });
     state = stepScrollChrome(state, 400, { maxScrollTop: 400, now: 1060 });
     expect(state.hidden).toBe(true);
-    // Hiding grew the scrollport by 104px, so the browser clamps scrollTop from 400 to 296.
-    const clamped = stepScrollChrome(state, 296, { maxScrollTop: 296, now: 1100 });
+    // Hiding grew the scrollport by 56px, so the browser clamps scrollTop from 400 to 344.
+    const clamped = stepScrollChrome(state, 344, { maxScrollTop: 344, now: 1100 });
     expect(clamped.hidden).toBe(true);
   });
 });
@@ -182,8 +182,8 @@ describe('isChromeStale', () => {
     expect(isChromeStale(live, true)).toBe(false);
   });
   it('counts the reclaimed space at the boundary', () => {
-    // overflow 76 + 104 = 180: just enough to have been allowed to hide.
-    expect(isChromeStale({ ...live, scrollHeight: 776 }, true)).toBe(false);
-    expect(isChromeStale({ ...live, scrollHeight: 775 }, true)).toBe(true);
+    // overflow 124 + 56 = 180: just enough to have been allowed to hide.
+    expect(isChromeStale({ ...live, scrollHeight: 824 }, true)).toBe(false);
+    expect(isChromeStale({ ...live, scrollHeight: 823 }, true)).toBe(true);
   });
 });

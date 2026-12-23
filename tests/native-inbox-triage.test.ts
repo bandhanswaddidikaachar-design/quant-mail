@@ -4,6 +4,7 @@ import {
   dismissStatus, emptyDismissals, forgetStatus, isStatusDismissed, labelChange, labelState, loadDismissals,
   mapBatch, moveNotice, moveTargets, parseDismissals, saveDismissals, selectionAnnouncement, shouldStarAll,
   updatedCaption,
+  FOLDER_TITLES, inboxTitle, searchPlaceholder,
 } from '../apps/mobile/src/lib/inbox-triage.js';
 
 const NOW = 1_700_000_000_000;
@@ -223,5 +224,41 @@ describe('freshness caption and selection announcement', () => {
     expect(selectionAnnouncement(3, 10)).toBe('3 conversations selected');
     expect(selectionAnnouncement(10, 10)).toBe('All 10 conversations selected');
     expect(selectionAnnouncement(1, 1)).toBe('1 conversation selected');
+  });
+});
+
+describe('inbox header title', () => {
+  const none = { viewFilter: 'ALL' as const };
+
+  it('names every folder the drawer can open', () => {
+    for (const [folder, title] of Object.entries(FOLDER_TITLES)) {
+      expect(inboxTitle({ ...none, folder })).toBe(title);
+    }
+    expect(inboxTitle({ ...none, folder: 'INBOX' })).toBe('Inbox');
+    expect(inboxTitle({ ...none, folder: 'DRAFTS' })).toBe('Drafts');
+    expect(inboxTitle({ ...none, folder: 'SENT' })).toBe('Sent');
+  });
+
+  it('follows the Unread and Starred chips, which live in the inbox folder', () => {
+    expect(inboxTitle({ viewFilter: 'UNREAD', folder: 'INBOX' })).toBe('Unread');
+    expect(inboxTitle({ viewFilter: 'STARRED', folder: 'INBOX' })).toBe('Starred');
+  });
+
+  it('prefers a saved view, then a label, then the chip, then the folder', () => {
+    expect(inboxTitle({ viewFilter: 'UNREAD', folder: 'INBOX', viewName: 'Receipts', labelName: 'Work' })).toBe('Receipts');
+    expect(inboxTitle({ viewFilter: 'UNREAD', folder: 'INBOX', labelName: 'Work' })).toBe('Work');
+    expect(inboxTitle({ viewFilter: 'STARRED', folder: 'DRAFTS' })).toBe('Starred');
+  });
+
+  it('ignores blank names and falls back safely for an unknown folder', () => {
+    expect(inboxTitle({ viewFilter: 'ALL', folder: 'INBOX', viewName: '   ', labelName: '' })).toBe('Inbox');
+    expect(inboxTitle({ viewFilter: 'ALL', folder: 'NOPE' })).toBe('Mail');
+    expect(inboxTitle({ viewFilter: 'ALL', folder: 'INBOX', viewName: ' Receipts ' })).toBe('Receipts');
+  });
+
+  it('builds the pill placeholder from the same title', () => {
+    expect(searchPlaceholder(inboxTitle({ ...none, folder: 'DRAFTS' }))).toBe('Search drafts');
+    expect(searchPlaceholder('Unread')).toBe('Search unread');
+    expect(searchPlaceholder('  ')).toBe('Search mail');
   });
 });

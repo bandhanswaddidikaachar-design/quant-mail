@@ -72,6 +72,11 @@ export interface ThreadListQuery extends ThreadFilters {
   accountId?: string;
   category?: string;
   focus?: string;
+  /** Threads that mention the signed-in user (server matches handle or address in bodies). */
+  mentions?: boolean;
+  pinned?: boolean;
+  /** Starred only (the route's flaggedOnly). */
+  flaggedOnly?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -93,6 +98,9 @@ export async function listThreads(query: ThreadListQuery): Promise<LabeledThread
     from: query.from && query.from.trim() ? query.from.trim() : undefined,
     unread: query.unread ? true : undefined,
     hasAttachments: query.hasAttachment ? true : undefined,
+    mentions: query.mentions ? true : undefined,
+    pinned: query.pinned ? true : undefined,
+    flaggedOnly: query.flaggedOnly ? true : undefined,
     limit: query.limit ?? 50,
     offset: query.offset ?? 0,
   };

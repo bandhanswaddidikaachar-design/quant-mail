@@ -115,21 +115,200 @@
   }
 }
 
-/* Phones: the top-bar search icon is the only search entry (the inline list field is hidden).
-   A dot marks it while a query filters the list. */
-.qm-topbar-mobile-search.has-query {
-  position: relative;
-  color: var(--brand);
+/* ------------------------------------------------------------------ */
+/* Phone search pill (Wave 66): the one search entry on every phone    */
+/* screen. Fixed at the bottom on the FAB row; no layout height.       */
+/* ------------------------------------------------------------------ */
+
+.qm-pill {
+  display: none;
 }
 
-.qm-topbar-mobile-search.has-query::after {
-  content: '';
-  position: absolute;
-  top: 8px;
-  right: 8px;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--brand);
-  box-shadow: 0 0 0 2px var(--topbar, var(--card));
+@media (max-width: 767px) {
+  .qm-pill {
+    --qm-pill-right: 16px;
+    position: fixed;
+    left: 16px;
+    right: var(--qm-pill-right);
+    bottom: calc(var(--tabbar-h, 56px) + 16px + env(safe-area-inset-bottom, 0px));
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    height: 52px;
+    padding: 0 4px 0 0;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card-raised);
+    color: var(--text);
+    box-shadow: var(--shadow-lg);
+    transition: transform 220ms cubic-bezier(.2, .8, .2, 1), opacity 160ms ease;
+  }
+
+  /* The FAB is 52px wide at right 16px: stop 8px short of it. */
+  .qm-pill[data-fab='true'] {
+    --qm-pill-right: 76px;
+  }
+
+  .qm-pill-main {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    height: 100%;
+    padding: 0 8px 0 18px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 15px;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .qm-pill-main svg {
+    flex: none;
+    color: var(--muted);
+  }
+
+  .qm-pill-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+  }
+
+  .qm-pill[data-has-query='true'] .qm-pill-text {
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .qm-pill-clear {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+
+  .qm-pill-trailing {
+    display: flex;
+    flex: none;
+    align-items: center;
+  }
+
+  .qm-pill-main:focus-visible,
+  .qm-pill-clear:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: -2px;
+  }
+
+  /* Hides and returns with the tab bar and the FAB; it does not move the list. */
+  .qm-suite[data-chrome-hidden='true'] .qm-pill {
+    transform: translateY(calc(100% + var(--tabbar-h, 56px) + 24px + env(safe-area-inset-bottom, 0px)));
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* The top bar is gone on phones, so the sheet starts at the top safe area. */
+  .qm-msearch.qm-mobile-search-overlay {
+    padding: calc(env(safe-area-inset-top, 0px) + 8px) 8px calc(env(safe-area-inset-bottom, 0px) + 8px);
+  }
+
+  .qm-msearch-sheet {
+    flex: 1 1 auto;
+    max-height: none;
+    min-height: 0;
+  }
+
+  /* shell.css makes the form a 44px flex row; here the results panel must sit under the field. */
+  .qm-msearch-sheet .qm-topbar-search {
+    display: flex;
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    height: auto;
+    min-height: 0;
+    overflow-y: auto;
+    background: transparent;
+  }
+
+  .qm-msearch-sheet .qm-topbar-search input {
+    flex: 1 1 100%;
+    height: 44px;
+    font-size: 16px;
+  }
+
+  .qm-msearch-sheet .qm-topbar-search-icon {
+    top: 22px;
+    transform: translateY(-50%);
+  }
+
+  .qm-msearch-sheet .qm-search-panel {
+    flex: 1 1 100%;
+    max-height: none;
+    margin-top: 8px;
+  }
+
+  .qm-msearch-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 4px 4px 8px;
+  }
+
+  .qm-msearch-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+  }
+
+  .qm-msearch-cancel {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--brand);
+    font: inherit;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .qm-msearch-cancel:focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+
+  /* People and Files have no FAB. Their lists end above the pill: edge 16 + pill 52 + gap 12. */
+  .qm-suite[data-module='people'] .qp-scroll,
+  .qm-suite[data-module='files'] .qf-list,
+  .qm-suite[data-module='files'] .qf-preview {
+    padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+    scroll-padding-bottom: 80px;
+  }
+}
+
+@media (min-width: 768px) {
+  .qm-pill,
+  .qm-msearch.qm-mobile-search-overlay {
+    display: none !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qm-pill {
+    transition: none;
+  }
 }

@@ -107,7 +107,7 @@ function fromLabel(file: FileItem): string {
 }
 
 export default function FilesApp(props: SuiteAppProps) {
-  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken } = props;
+  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken, phoneLead, searchQuery } = props;
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const scrollChromeRef = useRef(createScrollChromeState());
@@ -165,6 +165,13 @@ export default function FilesApp(props: SuiteAppProps) {
     else notify(`Couldn’t find “${fileTargetName || 'that file'}”.`, 'info');
     onTargetHandled?.();
   }, [debounced, fileTargetName, files, loading, notify, onTargetHandled]);
+
+  // On phones the bottom search pill is the only search field. Its text drives this list's filter through
+  // the same 250 ms debounce as typing here. Undefined means the shell shows no pill, so nothing changes.
+  useEffect(() => {
+    if (searchQuery === undefined) return;
+    setQuery(searchQuery);
+  }, [searchQuery]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebounced(query), 250);
@@ -391,8 +398,17 @@ export default function FilesApp(props: SuiteAppProps) {
   const kindLabel = useMemo(() => KIND_CHIPS.find((chip) => chip.kind === kind)?.label ?? 'All', [kind]);
 
   return (
-    <section className={`qm-files${selected ? ' qf-show-preview' : ''}`} aria-label="Files">
+    <section
+      className={`qm-files${selected ? ' qf-show-preview' : ''}`}
+      aria-label="Files"
+      data-pill={searchQuery !== undefined ? 'on' : undefined}
+    >
       <header className="qf-toolbar">
+        {/* Phone header: the suite top bar is gone on phones, so the account menu and title live here. */}
+        <div className="qf-phone-head">
+          {phoneLead}
+          <h1 className="qf-phone-title">Files</h1>
+        </div>
         <div className="qf-search">
           <Search size={15} aria-hidden="true" />
           <input

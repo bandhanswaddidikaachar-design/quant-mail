@@ -127,6 +127,7 @@ import ConfirmDialog from './ConfirmDialog';
 import ComposeModal, { type ComposePrefill, type ComposeUndo } from './ComposeModal';
 import CommandPalette from './CommandPalette';
 import MailList, { EMPTY_LIST_FILTERS, type FocusFilter, type ListFilters } from './MailList';
+import { MAIL_CHIPS, activeMailChip, chipAction, mailViewTitle, type MailChipId, type MailScope } from '@/lib/mail-header';
 
 const PAGE_SIZE = 50;
 
@@ -141,6 +142,10 @@ import ThreadView, { type NotifyKind } from './ThreadView';
 import AppRail from './shell/AppRail';
 import PaneSplitter, { useDockLayout } from './shell/PaneSplitter';
 import MobileTabBar from './shell/MobileTabBar';
+import AppsSheet from './shell/AppsSheet';
+import MobileSearch from './shell/MobileSearch';
+import QuantyPillButton from './quanty/QuantyPillButton';
+import { dropStaleQuery, nextModuleQuery, scopedQuery, type ModuleQuery } from '@/lib/search-pill';
 import TopBar from './shell/TopBar';
 import MailRibbon from './shell/MailRibbon';
 import { ComposeIcon } from './shell/icons';
@@ -301,6 +306,8 @@ export default function MailApp() {
   const [userEmail, setUserEmail] = useState('');
   const [view, setViewState] = useState<View>('mail');
   const [topSearch, setTopSearch] = useState('');
+  // Text typed into the phone search pill for Calendar, People or Files. Mail keeps its own applied query.
+  const [moduleQuery, setModuleQuery] = useState<ModuleQuery | null>(null);
   // Item picked in the suite search; the destination module opens it, then clears it.
   const [suiteTarget, setSuiteTarget] = useState<SuiteTarget | null>(null);
 
@@ -318,6 +325,11 @@ export default function MailApp() {
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
+  // Each module starts unfiltered: text typed for another module is dropped when the view changes.
+  useEffect(() => {
+    setModuleQuery((current) => dropStaleQuery(current, view));
+  }, [view]);
 
   const [folderKey, setFolderKey] = useState<FolderKey>('INBOX');
   const [category, setCategory] = useState<MailCategory | ''>('');
@@ -384,6 +396,7 @@ export default function MailApp() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialPage, setSettingsInitialPage] = useState<SettingsPage | undefined>(undefined);
   const [quantyOpen, setQuantyOpen] = useState(false);
+  const [appsOpen, setAppsOpen] = useState(false);
   const dockable = useDockLayout();
   const docked = quantyOpen && dockable;
   const [chromeHidden, setChromeHidden] = useState(false);
@@ -1402,6 +1415,15 @@ export default function MailApp() {
     setTopSearch(value);
   }, []);
 
+  // The phone search pill applies typed text to whichever module is showing.
+  const handlePillApply = useCallback(
+    (value: string) => {
+      if (view === 'mail') handleMailQueryChange(value);
+      else setModuleQuery(nextModuleQuery(view, value));
+    },
+    [handleMailQueryChange, view],
+  );
+
   const navigateModule = useCallback(
     (next: SuiteModule, options?: { query?: string; folder?: string; target?: SuiteTarget }) => {
       setView(next);
@@ -2074,15 +2096,24 @@ export default function MailApp() {
         </div>
       );
     });
-  const listTitle = activeLabel
-    ? activeLabel.name
-    : activeView
-      ? activeView.name
-      : searchingEverywhere
-        ? 'Search results'
-        : category
-          ? CATEGORY_META.find((item) => item.value === category)?.label ?? 'Inbox'
-          : folder.label;
+  // Title follows the folder or quick-view chip (native InboxScreen viewTitle parity, Wave 66).
+  const mailScope: MailScope = {
+    folder: folderKey,
+    folderLabel: folder.label,
+    labelName: activeLabel?.name ?? null,
+    viewName: activeView?.name ?? null,
+    categoryLabel: category ? CATEGORY_META.find((item) => item.value === category)?.label ?? 'Inbox' : null,
+    searchingEverywhere,
+    unread: listFilters.unread,
+    flagged: Boolean(listFilters.flagged),
+  };
+  const listTitle = mailViewTitle(mailScope);
+  const selectMailChip = (id: MailChipId) => {
+    const action = chipAction(id);
+    if (folderKey !== action.folder || activeLabel || activeView || category) selectFolder(action.folder);
+    setListFilters((current) => ({ ...current, unread: action.unread, flagged: action.flagged }));
+    setPageOffset(0);
+  };
   const listSubtitle = activeLabel
     ? 'label'
     : activeView
@@ -2196,6 +2227,26 @@ export default function MailApp() {
     return <AuthFlow onAuthenticated={handleAuthenticated} notice={authNotice} />;
   }
 
+  // Phones have no suite top bar, so every module renders the account menu itself (SuiteAppProps.phoneLead).
+  const phoneAccount = (
+    <div className="qm-phone-lead">
+      <AccountSwitcher
+        compact
+        mailbox={{ accounts, activeId: activeAccountId, name: userName, email: userEmail, handle: userHandle }}
+        onMenuOpenChange={setSwitcherOpen}
+        onAccountChange={(accountId) => {
+          handleAccountSelect(accounts.find((entry) => entry.accountId === accountId));
+        }}
+        onAddAccount={() => setConnectOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onSignOut={() => {
+          resetMailboxState();
+          setAuthNotice(null);
+          setAuthState('anon');
+        }}
+      />
+    </div>
+  );
   const suiteProps: SuiteAppProps = {
     ownerEmail: activeAccount?.email || defaultFrom,
     userName: userName || activeAccount?.displayName || undefined,
@@ -2206,6 +2257,8 @@ export default function MailApp() {
     target: suiteTarget,
     onTargetHandled: clearSuiteTarget,
     refreshToken: workspaceRefreshNonce,
+    phoneLead: phoneAccount,
+    searchQuery: scopedQuery(moduleQuery, view),
   };
   const paneClass = view === 'mail' ? ` rp-${readingPane}` : '';
 
@@ -2683,6 +2736,14 @@ export default function MailApp() {
             }
             chromeHidden={chromeHidden}
             onChromeHiddenChange={handleListChromeHidden}
+            phoneHeader={{
+              avatarLabel,
+              account: activeAccount?.email || defaultFrom || '',
+              chips: MAIL_CHIPS,
+              activeChip: activeMailChip(mailScope),
+              onChip: selectMailChip,
+              onOpenFolders: () => setNavDrawerOpen(true),
+            }}
           />
 
           {readingPane !== 'off' ? <PaneSplitter key={readingPane} pane={readingPane} /> : null}
@@ -2783,7 +2844,31 @@ export default function MailApp() {
         </button>
       ) : null}
 
-      <MobileTabBar active={view} onSelect={(next) => navigateModule(next)} badges={{ mail: counts.inboxUnread }} />
+      <MobileSearch
+        module={view}
+        mailTitle={listTitle}
+        appliedQuery={view === 'mail' ? query : scopedQuery(moduleQuery, view)}
+        onApply={handlePillApply}
+        onPick={pickSearchResult}
+        saveHistory={prefs?.search?.saveHistory !== false}
+        includeDeleted={searchIncludeDeleted}
+        mailReaderOpen={readerOpen}
+        trailing={<QuantyPillButton onOpen={() => setQuantyOpen(true)} expanded={quantyOpen} />}
+      />
+
+      <MobileTabBar
+        active={view}
+        onSelect={(next) => navigateModule(next)}
+        badges={{ mail: counts.inboxUnread }}
+        onOpenApps={() => setAppsOpen(true)}
+        appsOpen={appsOpen}
+      />
+      <AppsSheet
+        open={appsOpen}
+        onClose={() => setAppsOpen(false)}
+        onOpenQuanty={() => setQuantyOpen(true)}
+        onOpenSettings={() => openSettings()}
+      />
 
       <ComposeModal
         open={composeOpen}

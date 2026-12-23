@@ -355,6 +355,8 @@ export type RootTabParamList = {
   Search: { query?: string } | undefined;
   People: undefined;
   Files: undefined;
+  /** Opens the Quant apps sheet; the tab press never navigates to it. */
+  Apps: undefined;
   Settings: undefined;
 };
 

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   contactSubtitle, firstDialable, groupContacts, indexLetters, listBody, nextMenuIndex, peopleChromeLocked,
-  phoneHref, sectionKey, suggestionsPlacement, type PeopleChromeInput,
+  phoneHref, pillQueryAction, sectionKey, suggestionsPlacement, type PeopleChromeInput,
 } from './people-layout';
 
 const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
@@ -293,5 +293,100 @@ describe('People empty state placement (source + stylesheet text)', () => {
   it('keeps the phone bottom clearance from Wave 64', () => {
     expect(css).toMatch(/\.qp-state \{ padding-bottom: calc\(40px \+ env\(safe-area-inset-bottom/);
     expect(css).toMatch(/\.qp-scroll \{ padding-right: 0; padding-bottom: calc\(16px \+ env\(safe-area-inset-bottom/);
+  });
+});
+
+describe('pillQueryAction (phone search pill feeds the list filter)', () => {
+  const base = { phone: true, lastPillQuery: '', localQuery: '' };
+
+  it('copies a changed pill query into the list filter on phones', () => {
+    expect(pillQueryAction({ ...base, pillQuery: 'ada' })).toEqual({ apply: true, query: 'ada', lastPillQuery: 'ada' });
+    expect(pillQueryAction({ ...base, pillQuery: 'ada', lastPillQuery: 'ad' })).toEqual({
+      apply: true, query: 'ada', lastPillQuery: 'ada',
+    });
+  });
+
+  it('clearing the pill clears the filter', () => {
+    expect(pillQueryAction({ ...base, pillQuery: '', lastPillQuery: 'ada', localQuery: 'ada' })).toEqual({
+      apply: true, query: '', lastPillQuery: '',
+    });
+  });
+
+  it('does nothing when the pill text did not change', () => {
+    expect(pillQueryAction({ ...base, pillQuery: 'ada', lastPillQuery: 'ada', localQuery: 'ada' }).apply).toBe(false);
+    expect(pillQueryAction({ ...base, pillQuery: '', lastPillQuery: '' }).apply).toBe(false);
+    // A local edit made while the pill text stayed the same is never overwritten.
+    expect(pillQueryAction({ ...base, pillQuery: 'ada', lastPillQuery: 'ada', localQuery: 'adam' })).toEqual({
+      apply: false, query: 'adam', lastPillQuery: 'ada',
+    });
+  });
+
+  it('never applies on tablet and desktop, but remembers the pill text', () => {
+    expect(pillQueryAction({ ...base, phone: false, pillQuery: 'ada', localQuery: 'typed' })).toEqual({
+      apply: false, query: 'typed', lastPillQuery: 'ada',
+    });
+  });
+
+  it('treats a missing or non-string pill query as empty', () => {
+    expect(pillQueryAction({ ...base, pillQuery: undefined }).apply).toBe(false);
+    expect(pillQueryAction({ ...base, pillQuery: undefined, lastPillQuery: 'ada', localQuery: 'ada' })).toEqual({
+      apply: true, query: '', lastPillQuery: '',
+    });
+    expect(pillQueryAction({ ...base, pillQuery: 42 as unknown as string }).apply).toBe(false);
+  });
+
+  it('after a resize to a tablet and back, a stale pill text does not clobber local typing', () => {
+    let last = '';
+    const first = pillQueryAction({ phone: true, pillQuery: 'ada', lastPillQuery: last, localQuery: '' });
+    last = first.lastPillQuery;
+    const tablet = pillQueryAction({ phone: false, pillQuery: 'ada', lastPillQuery: last, localQuery: 'bob' });
+    last = tablet.lastPillQuery;
+    expect(tablet.apply).toBe(false);
+    const back = pillQueryAction({ phone: true, pillQuery: 'ada', lastPillQuery: last, localQuery: 'bob' });
+    expect(back.apply).toBe(false);
+    expect(back.query).toBe('bob');
+  });
+});
+
+describe('People phone search and account lead (source + stylesheet text)', () => {
+  const phoneCss = phoneBlock();
+
+  it('reads phoneLead and searchQuery from props and renders the lead first in the header', () => {
+    expect(peopleApp).toContain('refreshToken, phoneLead, searchQuery } = props;');
+    expect(peopleApp).toMatch(/<header className="qp-bar">\s*\{phoneLead \? <div className="qp-phone-lead">\{phoneLead\}<\/div> : null\}\s*<h1 className="qp-title">/);
+  });
+
+  it('feeds the pill text through the existing debounced query state', () => {
+    expect(peopleApp).toContain('pillQueryAction({ phone, pillQuery: searchQuery, lastPillQuery: lastPillQuery.current, localQuery: query })');
+    expect(peopleApp).toContain('if (next.apply) setQuery(next.query);');
+    expect(peopleApp).toContain('}, [phone, searchQuery]);');
+    // The debounce effect still follows `query`, so the pill text is debounced like typed text.
+    expect(peopleApp).toMatch(/window\.setTimeout\(\(\) => setDebounced\(query\), 250\);/);
+  });
+
+  it('hides only the in-module search field on phones, so there is one search entry', () => {
+    expect(peopleApp).toContain('className="qp-search qp-desk-search"');
+    expect(phoneCss).toContain('.qp-desk-search { display: none; }');
+    expect(css.slice(0, css.indexOf('@media (max-width: 767px)'))).not.toMatch(/\.qp-desk-search\s*\{/);
+    // Filters and sort stay: only the text field goes.
+    expect(peopleApp).toContain('aria-label="Filter contacts"');
+  });
+
+  it('puts the account lead at the start of the header without letting it shrink', () => {
+    expect(css).toMatch(/\.qp-phone-lead\s*\{[^}]*flex:\s*none/);
+    expect(phoneCss).toContain('.qp-title { margin-right: auto; }');
+  });
+
+  it('keeps the suggestions block under the empty message clear of the tab bar', () => {
+    expect(phoneCss).toMatch(/\.qp-state \+ \.qp-suggest \{ padding-bottom: calc\(24px \+ env\(safe-area-inset-bottom/);
+    // The block is a direct sibling right after the empty message, so the selector matches the markup.
+    expect(peopleApp).toMatch(/<\/div>\s*\{placement === 'below' \? suggestionsBlock : null\}/);
+    expect(css).toMatch(/\.qp-state \+ \.qp-suggest \{ margin-bottom: 0; border-bottom: 0; \}/);
+  });
+
+  it('keeps the Wave 64 and 65 bottom clearance and the centered empty state', () => {
+    expect(phoneCss).toMatch(/\.qp-scroll \{ padding-right: 0; padding-bottom: calc\(16px \+ env\(safe-area-inset-bottom/);
+    expect(phoneCss).toMatch(/\.qp-state \{ padding-bottom: calc\(40px \+ env\(safe-area-inset-bottom/);
+    expect(css).toMatch(/\.qp-scroll-center > \.qp-state\s*\{[^}]*flex:\s*1 0 auto/);
   });
 });

@@ -40,7 +40,9 @@ import ContactDetail, { categoryClass } from './ContactDetail';
 import ContactEditor from './ContactEditor';
 import Dialog from './Dialog';
 import OverflowMenu from './OverflowMenu';
-import { contactSubtitle, groupContacts, indexLetters, listBody, peopleChromeLocked, suggestionsPlacement } from './people-layout';
+import {
+  contactSubtitle, groupContacts, indexLetters, listBody, peopleChromeLocked, pillQueryAction, suggestionsPlacement,
+} from './people-layout';
 import { usePhone } from './use-phone';
 
 const PAGE_SIZE = 50;
@@ -57,7 +59,7 @@ const SORT_LABELS: Record<ContactSort, string> = {
 type EditorState = { contact: Contact | null; seed?: { displayName?: string; email?: string } } | null;
 
 export default function PeopleApp(props: SuiteAppProps) {
-  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken } = props;
+  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken, phoneLead, searchQuery } = props;
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const scrollChromeRef = useRef(createScrollChromeState());
@@ -119,6 +121,18 @@ export default function PeopleApp(props: SuiteAppProps) {
       live = false;
     };
   }, [notify, onTargetHandled, targetPersonId]);
+
+  // On phones the bottom search pill is the one search entry (SuiteAppProps.searchQuery), and the
+  // in-module field is hidden. Copy the pill text into the same query state, so the existing 250 ms
+  // debounce and the list filter apply. Only a change of the pill text is applied, so typing in the
+  // in-module field after a resize to a tablet is never overwritten.
+  const lastPillQuery = useRef('');
+  useEffect(() => {
+    const next = pillQueryAction({ phone, pillQuery: searchQuery, lastPillQuery: lastPillQuery.current, localQuery: query });
+    lastPillQuery.current = next.lastPillQuery;
+    if (next.apply) setQuery(next.query);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phone, searchQuery]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebounced(query), 250);
@@ -404,6 +418,7 @@ export default function PeopleApp(props: SuiteAppProps) {
   return (
     <section className={`qm-people${mobileDetail ? ' qp-show-detail' : ''}`} aria-label="People">
       <header className="qp-bar">
+        {phoneLead ? <div className="qp-phone-lead">{phoneLead}</div> : null}
         <h1 className="qp-title">
           <Users size={18} aria-hidden="true" /> People
         </h1>
@@ -461,7 +476,7 @@ export default function PeopleApp(props: SuiteAppProps) {
 
       <div className="qp-split">
         <aside className="qp-list-pane" aria-label="Contact list">
-          <div className="qp-search">
+          <div className="qp-search qp-desk-search">
             <Search size={15} aria-hidden="true" />
             <input
               type="search"

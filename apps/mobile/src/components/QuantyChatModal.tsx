@@ -2,8 +2,6 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo,
   ActivityIndicator,
-  KeyboardAvoidingView,
-  Modal,
   Platform,
   ScrollView,
   Text,
@@ -43,6 +41,17 @@ import {
   type QuantyChatSource,
 } from '../lib/api-ai';
 import { QuantyMarkdown } from './QuantyMarkdown';
+import { QuantySheet } from './QuantySheet';
+import {
+  MCP_CHECKING,
+  MCP_IDLE,
+  mcpAccessibilityLabel,
+  mcpChipAction,
+  shouldCheckMcp,
+  statusFromError,
+  statusFromManifest,
+  type McpStatus,
+} from '../lib/quanty-mcp-status';
 import {
   canRetryQuantyChat,
   isSourcesExpanded,
@@ -110,20 +119,31 @@ const THREAD_PROMPTS = [
 ];
 
 export function QuantyChatModal(props: QuantyChatModalProps): React.ReactNode {
-  // Keep the Modal for its dismissal animation, but never reuse chat, approvals, or pickers
-  // across opens, accounts or threads. Late requests belong only to the unmounted session.
+  // Never reuse chat, approvals or pickers across opens, accounts or threads: a new key remounts the
+  // session. The sheet itself unmounts when `visible` turns false, so it animates in on every open.
+  // Closing runs the sheet's close animation first, then calls onClose (props.onClose).
   const key = JSON.stringify([props.accountId, props.activeThread?.threadId]);
+  if (!props.visible) return null;
   return (
-    <Modal visible={props.visible} animationType="slide" onRequestClose={props.onClose} presentationStyle="pageSheet">
-      {props.visible ? <QuantySession key={key} {...props} /> : null}
-    </Modal>
+    <QuantySheetHost key={key} {...props} />
+  );
+}
+
+function QuantySheetHost(props: QuantyChatModalProps): React.ReactNode {
+  const [growSignal, setGrowSignal] = useState(0);
+  return (
+    <QuantySheet onRequestClose={props.onClose} growSignal={growSignal}>
+      {(requestClose) => (
+        <QuantySession {...props} onClose={requestClose} onFirstAnswer={() => setGrowSignal((value) => value + 1)} />
+      )}
+    </QuantySheet>
   );
 }
 
 function QuantySession({
   onClose, activeThread, accountId, onOpenThread, onOpenCompose, onApplySearch,
-  onOpenEvent, onOpenPerson, onOpenFile, onOpenSettings, onOpenSearch,
-}: QuantyChatModalProps): React.ReactNode {
+  onOpenEvent, onOpenPerson, onOpenFile, onOpenSettings, onOpenSearch, onFirstAnswer,
+}: QuantyChatModalProps & { onFirstAnswer?: () => void }): React.ReactNode {
   const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const styles = useStyles();
@@ -132,7 +152,12 @@ function QuantySession({
   const [state, setState] = useState<QuantyChatState<ChatTurn>>(() => createQuantyChatState<ChatTurn>());
   const dispatch = (action: QuantyChatAction<ChatTurn>) => setState((prev) => quantyChatReducer(prev, action));
   const { turns, input, sending, error, stopped, copiedKey, expandedSources, lastPrompt } = state;
+  // The sheet (QuantySheet) owns keyboard avoidance; the bottom inset is applied unless it is open.
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  const [mcp, setMcp] = useState<McpStatus>(MCP_IDLE);
+  const mcpChecked = useRef(false);
+  const mcpInFlight = useRef(false);
+  const mcpAbort = useRef<AbortController | null>(null);
   const scrollRef = useRef<any>(null);
   const counterRef = useRef(0);
 
@@ -146,6 +171,28 @@ function QuantySession({
   const search = onOpenSearch ?? onApplySearch;
   const retryAvailable = canRetryQuantyChat(state);
   const pad = quantySheetPadding(insets, Platform.OS, keyboardVisible, { sm: spacing.sm, base: spacing.base });
+
+  // One real GET /mcp per sheet open. The manifest is public, so a good answer only says the MCP
+  // server is reachable and lists tools; it does not claim this session is connected. No key is read.
+  const checkMcp = (force = false) => {
+    if (force) mcpChecked.current = false;
+    if (!shouldCheckMcp({ open: true, checkedThisOpen: mcpChecked.current, inFlight: mcpInFlight.current })) return;
+    mcpChecked.current = true;
+    mcpInFlight.current = true;
+    const controller = new AbortController();
+    mcpAbort.current = controller;
+    setMcp(MCP_CHECKING);
+    apiClient.call<unknown>('/mcp', { signal: controller.signal })
+      .then((body) => { if (active.current && mcpAbort.current === controller) setMcp(statusFromManifest(body)); })
+      .catch((cause: unknown) => { if (active.current && mcpAbort.current === controller) setMcp(statusFromError(cause)); })
+      .finally(() => { if (mcpAbort.current === controller) { mcpInFlight.current = false; mcpAbort.current = null; } });
+  };
+
+  useEffect(() => {
+    checkMcp();
+    return () => { mcpAbort.current?.abort(); mcpAbort.current = null; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     active.current = true;
@@ -248,6 +295,7 @@ function QuantySession({
       };
       scrollTarget.current = assistantTurn.id;
       dispatch({ type: 'request-success', assistantTurn });
+      onFirstAnswer?.();
       announce(`Quanty replied. ${quantyMarkdownToPlainText(res.reply).slice(0, 240)}`);
     } catch (cause) {
       if (!isCurrent()) return;
@@ -302,17 +350,15 @@ function QuantySession({
   };
 
   const hasTurns = turns.length > 0;
+  const mcpAction = mcpChipAction(mcp);
+  const mcpDotStyle = mcp.state === 'reachable' ? styles.dotOk : mcp.state === 'checking' || mcp.state === 'idle' ? styles.dotWait : styles.dotWarn;
   const prompts = activeThread ? THREAD_PROMPTS : STARTER_PROMPTS;
 
   return (
-    <KeyboardAvoidingView
-      style={styles.container}
-      enabled={Platform.OS === 'ios'}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-    >
+    <View style={styles.container}>
       <View style={[
         styles.header,
-        { paddingTop: pad.headerTop, paddingLeft: pad.side.left, paddingRight: pad.side.right },
+        { paddingTop: spacing.xs, paddingLeft: pad.side.left, paddingRight: pad.side.right },
       ]}>
         <View style={styles.headerTitleRow}>
           <View style={styles.headerIcon}>
@@ -335,16 +381,6 @@ function QuantySession({
         >
           <RefreshCw size={18} color={colors.textSecondary} />
         </TouchableOpacity>
-        {onOpenSettings ? (
-          <TouchableOpacity
-            style={styles.closeBtn}
-            onPress={() => { onClose(); onOpenSettings(); }}
-            accessibilityRole="button"
-            accessibilityLabel="Open settings"
-          >
-            <Settings size={19} color={colors.textSecondary} />
-          </TouchableOpacity>
-        ) : null}
         <TouchableOpacity
           style={styles.closeBtn}
           onPress={onClose}
@@ -353,6 +389,36 @@ function QuantySession({
         >
           <X size={20} color={colors.textSecondary} />
         </TouchableOpacity>
+      </View>
+
+      <View style={[styles.statusRow, { paddingLeft: pad.side.left, paddingRight: pad.side.right }]}>
+        {mcpAction === 'none' || mcp.state === 'idle' || mcp.state === 'checking' ? (
+          <View style={styles.statusChip} accessible accessibilityLabel={mcpAccessibilityLabel(mcp)} accessibilityLiveRegion="polite">
+            <View style={[styles.statusDot, mcpDotStyle]} />
+            <Text style={styles.statusText} numberOfLines={1}>{mcp.label || 'Checking connection\u2026'}</Text>
+          </View>
+        ) : (
+          <TouchableOpacity
+            style={[styles.statusChip, styles.statusChipTap]}
+            onPress={() => (mcpAction === 'retry' ? checkMcp(true) : onOpenSettings ? (onClose(), onOpenSettings()) : undefined)}
+            accessibilityRole="button"
+            accessibilityLabel={`${mcpAccessibilityLabel(mcp)}. ${mcpAction === 'retry' ? 'Tap to check again' : 'Tap to open settings'}`}
+          >
+            <View style={[styles.statusDot, mcpDotStyle]} />
+            <Text style={styles.statusText} numberOfLines={1}>{mcp.label}</Text>
+          </TouchableOpacity>
+        )}
+        {onOpenSettings ? (
+          <TouchableOpacity
+            style={styles.settingsLink}
+            onPress={() => { onClose(); onOpenSettings(); }}
+            accessibilityRole="link"
+            accessibilityLabel="Quanty and MCP settings"
+          >
+            <Settings size={15} color={colors.accent} />
+            <Text style={styles.settingsLinkText}>Quanty & MCP settings</Text>
+          </TouchableOpacity>
+        ) : null}
       </View>
 
       <ScrollView
@@ -728,8 +794,9 @@ function QuantySession({
             </TouchableOpacity>
           )}
         </View>
+        <Text style={styles.disclaimer}>Quanty can make mistakes. Check important details.</Text>
       </View>
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 
@@ -773,6 +840,43 @@ const useStyles = makeStyles((colors) => ({
   subtitle: {
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
+  },
+  statusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: spacing.sm,
+    paddingVertical: spacing.xs,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+    backgroundColor: colors.surfaceElevated,
+  },
+  statusChip: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    minHeight: 32,
+  },
+  statusChipTap: { minHeight: 44 },
+  statusDot: { width: 8, height: 8, borderRadius: radii.full },
+  dotOk: { backgroundColor: colors.success },
+  dotWarn: { backgroundColor: colors.warning },
+  dotWait: { backgroundColor: colors.muted },
+  statusText: { flexShrink: 1, color: colors.textSecondary, fontSize: typography.fontSizes.xs },
+  settingsLink: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.xs,
+    paddingLeft: spacing.sm,
+  },
+  settingsLinkText: { color: colors.accent, fontSize: typography.fontSizes.xs, fontWeight: typography.fontWeights.semibold },
+  disclaimer: {
+    color: colors.muted,
+    fontSize: typography.fontSizes.tiny,
+    textAlign: 'center',
+    paddingTop: spacing.xs,
   },
   closeBtn: {
     width: 44,

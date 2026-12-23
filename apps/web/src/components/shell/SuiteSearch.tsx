@@ -41,6 +41,8 @@ interface SuiteSearchProps {
   onEscape?: () => void;
   /** Input element id (defaults to the desktop topbar input). */
   inputId?: string;
+  /** Footer line under the results; says what Enter does. Defaults to the mail search wording. */
+  enterHint?: (query: string) => string;
 }
 
 type GroupKey = 'mail' | 'events' | 'people' | 'files' | 'recent';
@@ -157,6 +159,7 @@ export default function SuiteSearch({
   autoFocus = false,
   onEscape,
   inputId = 'qm-top-search',
+  enterHint,
 }: SuiteSearchProps) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
@@ -491,7 +494,7 @@ export default function SuiteSearch({
           ) : null}
           {searching ? (
             <div className="qm-search-foot">
-              Press Enter to search all mail for “{query}”
+              {enterHint ? enterHint(query) : `Press Enter to search all mail for “${query}”`}
             </div>
           ) : null}
           {showRecent ? <div className="qm-search-foot">Delete removes the highlighted recent search</div> : null}

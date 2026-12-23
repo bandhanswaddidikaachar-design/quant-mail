@@ -64,6 +64,10 @@
 .qf-icon-btn:hover { background: var(--hover); color: var(--text); }
 .qf-icon-btn:active:not(:disabled) { transform: scale(0.92); }
 
+/* Phone header (hidden above 767px, where the suite top bar carries the account menu). */
+.qf-phone-head { display: none; }
+.qf-phone-title { margin: 0; font-size: 20px; font-weight: 600; }
+
 /* Toolbar ---------------------------------------------------------------- */
 .qf-toolbar {
   display: flex;
@@ -347,6 +351,9 @@
 /* Responsive: list -> preview navigation below 768px ---------------------------- */
 @media (max-width: 767px) {
   .qf-toolbar { padding: 8px 12px; gap: 8px; }
+  .qf-phone-head { display: flex; align-items: center; gap: 8px; flex: 1 1 100%; min-height: 44px; }
+  /* The pill replaces this field. Without a pill (no data-pill) the field stays, so phones never lose search. */
+  .qm-files[data-pill] .qf-search { display: none; }
   .qf-search { height: 44px; max-width: none; flex-basis: 100%; }
   .qf-search input { font-size: 16px; min-height: 42px; }
   /* No min-width: 0 here, so a narrow phone wraps the sort menu to the next line instead of clipping labels. */

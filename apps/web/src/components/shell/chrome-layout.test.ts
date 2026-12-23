@@ -39,11 +39,11 @@ describe('phone chrome gives its space back when hidden', () => {
   });
 
   it('uses the same bar sizes the scroll controller assumes it reclaims', () => {
-    const { SCROLL_RECLAIM_PX } = { SCROLL_RECLAIM_PX: 104 };
-    expect(shell).toMatch(/--tabbar-h: 56px/);
-    expect(read('../../app/globals.css')).toMatch(/--topbar-h: 48px/);
-    expect(48 + 56).toBe(SCROLL_RECLAIM_PX);
-    expect(read('../../lib/scroll-chrome.ts')).toContain('SCROLL_RECLAIM_PX = 104');
+    // Wave 66: phones have no suite top bar (--topbar-h: 0px), so only the tab bar hands space back.
+    const tabbar = Number(/--tabbar-h: (\d+)px/.exec(shell)?.[1]);
+    expect(tabbar).toBe(56);
+    expect(phone).toMatch(/\.qm-suite \{\n    --topbar-h: 0px;\n  \}/);
+    expect(read('../../lib/scroll-chrome.ts')).toContain(`SCROLL_RECLAIM_PX = ${tabbar}`);
   });
 
   it('leaves the desktop shell alone and keeps the Wave 61b logo change', () => {

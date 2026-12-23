@@ -565,6 +565,13 @@
   text-decoration: none;
 }
 
+.qm-tab-apps {
+  border: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
 .qm-tab.active {
   color: var(--brand);
   font-weight: 600;
@@ -1127,6 +1134,11 @@
 
 /* Phone: single pane, bottom tabs, New mail button. */
 @media (max-width: 767px) {
+  /* Wave 66: modules own their phone header (avatar, title, actions). The variable follows, so the
+     drawer top, overlay padding and compose height need no per-rule edits. */
+  .qm-suite {
+    --topbar-h: 0px;
+  }
   .qm-topbar {
     grid-template-columns: minmax(0, 1fr) auto;
     gap: 6px;
@@ -1136,6 +1148,11 @@
     -webkit-backdrop-filter: none;
     transition: margin-top 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
     will-change: margin-top, opacity;
+  }
+  /* No suite top bar on phones. The topbar rules in this block are now unreachable at this width and
+     stay only until the 768 to 1023px rules are reviewed. Higher specificity than .qm-topbar. */
+  .qm-suite .qm-topbar {
+    display: none;
   }
   /* A hidden bar hands its space back (negative margin), so the content moves up with it and no
      blank strip is left behind. The margin moves the bar out exactly as fast as the content grows. */
@@ -1219,10 +1236,10 @@
     right: 16px;
     bottom: calc(var(--tabbar-h) + 16px + env(safe-area-inset-bottom, 0px));
     z-index: 30;
-    width: auto;
+    width: 52px;
     min-width: 52px;
     height: 52px;
-    padding: 0 20px 0 16px;
+    padding: 0;
     border: 0;
     border-radius: 999px;
     background: var(--brand);
@@ -1237,12 +1254,7 @@
   }
 
   .qm-fab-label {
-    display: inline-block;
-    max-width: 96px;
-    opacity: 1;
-    line-height: 1;
-    overflow: hidden;
-    transition: opacity 140ms ease;
+    display: none;
   }
   .qm-suite[data-chrome-hidden='true'] .qm-fab {
     transform: translateY(calc(var(--tabbar-h) + 24px + env(safe-area-inset-bottom, 0px))) scale(0.94);
@@ -1259,6 +1271,152 @@
   .qm-suite .app .nav,
   .qm-suite .nav-scrim {
     bottom: calc(var(--tabbar-h) + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Phone Apps sheet (fifth tab) and account button                     */
+/* ------------------------------------------------------------------ */
+
+.qm-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.qm-phone-lead {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .qm-phone-lead {
+    display: flex;
+    align-items: center;
+    flex: none;
+  }
+  /* The compact menu is right-aligned for the old top bar (settings.css, loaded after this file). From a
+     trigger at the left edge of a phone header it would open off-screen, so anchor it to the left and keep
+     it inside the viewport. The extra class beats `.qa-switch.is-compact .qa-menu` (0,3,0) by one. */
+  .qm-phone-lead .qa-switch.is-compact .qa-menu {
+    left: 0;
+    right: auto;
+    width: min(300px, calc(100vw - 24px));
+    max-height: min(70dvh, 480px);
+  }
+  .qm-apps-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    display: flex;
+    align-items: flex-end;
+    background: var(--overlay);
+  }
+  .qm-apps-sheet {
+    width: 100%;
+    max-height: min(70dvh, 520px);
+    display: flex;
+    flex-direction: column;
+    border-radius: 16px 16px 0 0;
+    border: 1px solid var(--border);
+    border-bottom: 0;
+    background: var(--card-raised);
+    color: var(--text);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    box-shadow: var(--shadow-lg);
+    animation: qmAppsSheetUp 200ms cubic-bezier(.2, .8, .2, 1);
+  }
+  .qm-apps-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 8px 4px 16px;
+  }
+  .qm-apps-head h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .qm-apps-close {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .qm-apps-list {
+    list-style: none;
+    margin: 0;
+    padding: 0 8px 8px;
+    overflow-y: auto;
+  }
+  .qm-apps-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 52px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 12px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 15px;
+    text-align: left;
+    text-decoration: none;
+    cursor: pointer;
+  }
+  .qm-apps-row:hover,
+  .qm-apps-row:focus-visible {
+    background: var(--hover);
+  }
+  .qm-apps-row[aria-disabled='true'] {
+    color: var(--muted);
+    cursor: default;
+  }
+  .qm-apps-row[aria-disabled='true']:hover {
+    background: transparent;
+  }
+  .qm-apps-icon {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 36px;
+    border-radius: 10px;
+    background: var(--brand-soft);
+    color: var(--brand-hover);
+  }
+  .qm-apps-label {
+    flex: 1;
+    min-width: 0;
+  }
+  .qm-apps-hint {
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .qm-apps-ext {
+    color: var(--muted);
+  }
+}
+
+@keyframes qmAppsSheetUp {
+  from { transform: translateY(24px); opacity: 0.6; }
+  to { transform: translateY(0); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qm-apps-sheet {
+    animation: none !important;
   }
 }
 

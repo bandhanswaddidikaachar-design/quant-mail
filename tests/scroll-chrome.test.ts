@@ -81,7 +81,7 @@ describe('scroll-chrome hysteresis', () => {
   it('lets locks and short content override hidden state, including beyond the new max', () => {
     const hidden = stepScrollChrome(createScrollChromeState(), 380, { now: 500, maxScrollTop: 410 });
     expect(hidden.hidden).toBe(true);
-    // 40 + the 104px the hidden chrome gave back = 144 < 180, so the list is really too short to hide.
+    // 40 + the 56px the hidden tab bar gave back = 96 < 180, so the list is really too short to hide.
     for (const options of [{ maxScrollTop: 40 }, { maxScrollTop: 400, lockedVisible: true }]) {
       const shown = stepScrollChrome(hidden, 420, { ...options, now: 510 });
       expect(shown).toMatchObject({ hidden: false, lastY: options.maxScrollTop, lastToggleAt: 510, accum: 0 });

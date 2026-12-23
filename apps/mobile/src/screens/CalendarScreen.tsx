@@ -14,7 +14,11 @@ import {
 } from '../lib/api-calendar';
 import { Avatar } from '../components/people/Avatar';
 import { useTabScrollChrome } from '../lib/scroll-chrome';
-import { Fab, HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
+import { HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
+import { ModuleSearchBar } from '../components/ModuleSearchBar';
+import { useModuleQuanty } from '../components/ModuleQuanty';
+import { UnifiedResults } from '../components/UnifiedResults';
+import { calendarSearchArg, MODULE_SEARCH, NO_MAIL_FILTERS, type UnifiedTarget } from '../lib/unified-search';
 import {
   IconBack,
   IconCalendar,
@@ -95,7 +99,25 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
   const requestId = useRef(0);
   const inFlight = useRef(false);
   const loadedRange = useRef('');
-  const scrollHandlers = useTabScrollChrome(showPicker || showViews, `${view}:${dateKey(selected)}:${expanded}`);
+  // Event search from the bottom pill. A blank pill leaves `q` undefined, so the request is unchanged.
+  const [query, setQuery] = useState('');
+  const [debounced, setDebounced] = useState('');
+  const [searchFocused, setSearchFocused] = useState(false);
+  const [searchCommit, setSearchCommit] = useState(0);
+  const quanty = useModuleQuanty(navigation);
+  const scrollHandlers = useTabScrollChrome(
+    showPicker || showViews || searchFocused || !!query || quanty.open,
+    `${view}:${dateKey(selected)}:${expanded}`,
+  );
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(query), 250);
+    return () => clearTimeout(t);
+  }, [query]);
+  const eventQ = calendarSearchArg(debounced);
+  const openUnified = (target: UnifiedTarget) => {
+    setSearchCommit((n) => n + 1);
+    navigation?.navigate(target.screen, target.params);
+  };
 
   const routeDate = props.route?.params?.date;
   useEffect(() => {
@@ -122,12 +144,12 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
       if (mode === 'initial') setLoading(true);
       try {
         const [list, calendars] = await Promise.all([
-          listEvents(startIso, endIso),
+          eventQ === undefined ? listEvents(startIso, endIso) : listEvents(startIso, endIso, eventQ),
           listCalendars().catch(() => []),
         ]);
         if (id !== requestId.current) return;
         setHiddenCalendars(calendars.filter((cal) => cal.visible === false).map((cal) => cal.id));
-        loadedRange.current = `${startIso}/${endIso}`;
+        loadedRange.current = `${startIso}/${endIso}/${eventQ ?? ''}`;
         setEvents(list);
         setError(null);
       } catch (e) {
@@ -141,7 +163,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         }
       }
     },
-    [startIso, endIso]
+    [startIso, endIso, eventQ]
   );
 
   useEffect(() => {
@@ -226,7 +248,21 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     </View>
   );
 
-  const hasSnapshot = loadedRange.current === `${startIso}/${endIso}`;
+  const unified = (
+    <UnifiedResults
+      query={query}
+      focused={searchFocused}
+      filters={NO_MAIL_FILTERS}
+      onToggleFilter={() => undefined}
+      onPickRecent={setQuery}
+      onOpen={openUnified}
+      commitToken={searchCommit}
+      showMailFilters={false}
+      resultsTitle="Events"
+    />
+  );
+
+  const hasSnapshot = loadedRange.current === `${startIso}/${endIso}/${eventQ ?? ''}`;
   const blocking = loading && !hasSnapshot ? <StateView loading /> : null;
   const failure = error && !hasSnapshot ? <StateView error={error} onRetry={() => void load('initial')} /> : null;
 
@@ -256,8 +292,9 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     );
   } else if (view === 'month') {
     content = (
-      <ScrollView style={styles.body} refreshControl={refreshControl} {...scrollHandlers}>
+      <ScrollView style={styles.body} refreshControl={refreshControl} keyboardShouldPersistTaps="handled" {...scrollHandlers}>
         {topPicker}
+        {unified}
         <DayList events={visibleEvents} day={selected} onPress={openEvent} />
         <View style={{ height: 96 }} />
       </ScrollView>
@@ -266,7 +303,8 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     content = (
       <View style={styles.body}>
         {topPicker}
-        <ScrollView style={styles.body} refreshControl={refreshControl} {...scrollHandlers}>
+        <ScrollView style={styles.body} refreshControl={refreshControl} keyboardShouldPersistTaps="handled" {...scrollHandlers}>
+          {unified}
           <AgendaView events={visibleEvents} from={selected} days={AGENDA_DAYS} onPress={openEvent} />
           <View style={{ height: 96 }} />
         </ScrollView>
@@ -317,7 +355,16 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
       ) : null}
       {content}
 
-      <Fab label="New event" onPress={() => newEvent(defaultStart(selected))} />
+      <ModuleSearchBar
+        value={query}
+        onChangeText={setQuery}
+        placeholder={MODULE_SEARCH.calendar.placeholder}
+        onFocusChange={setSearchFocused}
+        onSubmit={() => setSearchCommit((n) => n + 1)}
+        trailing={quanty.button}
+        action={{ label: 'New event', onPress: () => newEvent(defaultStart(selected)) }}
+        locked={searchFocused || !!query}
+      />
 
       <PickerSheet
         visible={showPicker}
@@ -340,6 +387,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         onSelect={setView}
         onClose={() => setShowViews(false)}
       />
+      {quanty.sheet}
     </View>
   );
 }

@@ -4,13 +4,17 @@
  */
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, FlatList, RefreshControl, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, FlatList, RefreshControl, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { FileItem, FileKind, FileQuery, listFiles } from '../lib/api-files';
 import { Avatar } from '../components/people/Avatar';
 import { useTabScrollChrome } from '../lib/scroll-chrome';
 import { HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
-import { IconFilter, IconPaperclip, IconSearch, IconX } from '../components/calendar/icons';
+import { IconFilter, IconPaperclip } from '../components/calendar/icons';
+import { ModuleSearchBar } from '../components/ModuleSearchBar';
+import { useModuleQuanty } from '../components/ModuleQuanty';
+import { UnifiedResults } from '../components/UnifiedResults';
+import { MODULE_SEARCH, NO_MAIL_FILTERS, type UnifiedTarget } from '../lib/unified-search';
 import { FileTypeIcon, formatBytes, formatFileDate, senderLabel } from '../components/files/FileParts';
 
 type Chip = 'all' | 'image' | 'document' | 'pdf' | 'spreadsheet' | 'presentation';
@@ -90,7 +94,13 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
   const requestId = useRef(0);
   const inFlight = useRef(false);
   const [searchFocused, setSearchFocused] = useState(false);
-  const scrollHandlers = useTabScrollChrome(showSort || searchFocused || !!query, `${chip}:${sort}`);
+  const [searchCommit, setSearchCommit] = useState(0);
+  const quanty = useModuleQuanty(navigation);
+  const scrollHandlers = useTabScrollChrome(showSort || searchFocused || !!query || quanty.open, `${chip}:${sort}`);
+  const openUnified = (target: UnifiedTarget) => {
+    setSearchCommit((n) => n + 1);
+    navigation?.navigate(target.screen, target.params);
+  };
 
   useEffect(() => {
     const t = setTimeout(() => setDebounced(query), 300);
@@ -193,26 +203,6 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
         </HeaderIconButton>
       </HeaderBar>
 
-      <View style={styles.searchBox}>
-        <IconSearch size={18} color={colors.muted} />
-        <TextInput
-          style={styles.searchInput}
-          value={query}
-          onChangeText={setQuery}
-          onFocus={() => setSearchFocused(true)}
-          onBlur={() => setSearchFocused(false)}
-          placeholder="Search files"
-          placeholderTextColor={colors.muted}
-          autoCapitalize="none"
-          autoCorrect={false}
-          accessibilityLabel="Search files"
-        />
-        {query ? (
-          <TouchableOpacity onPress={() => setQuery('')} accessibilityLabel="Clear search">
-            <IconX size={18} color={colors.muted} />
-          </TouchableOpacity>
-        ) : null}
-      </View>
 
       <View>
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chips}>
@@ -258,7 +248,23 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
         {...scrollHandlers}
         onEndReached={() => void loadMore()}
         onEndReachedThreshold={0.5}
-        ListHeaderComponent={files.length ? <Text style={styles.count}>{total === 1 ? '1 file' : `${total} files`}</Text> : null}
+        ListHeaderComponent={
+          <View>
+            {/* Other apps' hits for the pill query; this list below is the Files results. */}
+            <UnifiedResults
+              query={query}
+              focused={searchFocused}
+              filters={NO_MAIL_FILTERS}
+              onToggleFilter={() => undefined}
+              onPickRecent={setQuery}
+              onOpen={openUnified}
+              commitToken={searchCommit}
+              showMailFilters={false}
+              resultsTitle="Files"
+            />
+            {files.length ? <Text style={styles.count}>{total === 1 ? '1 file' : `${total} files`}</Text> : null}
+          </View>
+        }
         ListFooterComponent={
           loadingMore ? (
             <View style={{ padding: 16 }}>
@@ -285,6 +291,17 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
         onSelect={setSort}
         onClose={() => setShowSort(false)}
       />
+
+      <ModuleSearchBar
+        value={query}
+        onChangeText={setQuery}
+        placeholder={MODULE_SEARCH.files.placeholder}
+        onFocusChange={setSearchFocused}
+        onSubmit={() => setSearchCommit((n) => n + 1)}
+        trailing={quanty.button}
+        locked={searchFocused || !!query}
+      />
+      {quanty.sheet}
     </View>
   );
 }

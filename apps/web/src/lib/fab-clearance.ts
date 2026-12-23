@@ -1,38 +1,33 @@
 /**
- * Phone mail list clearance for the floating Compose button (.qm-fab, shell.css phone block).
- * The FAB is position: fixed above the in-flow tab bar, so it floats over the bottom of the
- * list scroller. These numbers say how much room the list must leave so the last row and the
- * pagination controls are never under it. Values come from shell.css; tests read that file.
+ * Phone mail list end clearance for the fixed row above the tab bar: web-4's search pill and the
+ * icon-only Compose FAB (.qm-fab, shell.css phone block). Both are 52px tall and sit 16px above the
+ * in-flow tab bar, so they float over the bottom of the list scroller. Since Wave 66 the pager is the
+ * last item inside the scroller, so only vertical room matters. Values come from shell.css; tests
+ * read that file.
+ *
+ * Coordinator #501: the padding is constant. It is end-of-list clearance (room after the last row
+ * and pager), not a fixed band over the viewport: while scrolling, rows pass behind the fixed row
+ * like any overlay, and the padding only shows once the scroller reaches its end.
  */
 export interface FabGeometry {
-  /** FAB box height in px. */
+  /** Height of the fixed row (FAB and pill) in px. */
   height: number;
-  /** Gap between the tab bar top and the FAB bottom, in px. */
+  /** Gap between the tab bar top and the row's bottom edge, in px. */
   offset: number;
-  /** Distance from the viewport's right edge, in px. */
-  right: number;
-  /** Widest the FAB can get: horizontal padding + icon + gap + label max-width, in px. */
-  maxWidth: number;
 }
 
-/** Extra breathing room between list content and the FAB, in px. */
+/** Extra breathing room between list content and the fixed row, in px. */
 export const FAB_CLEAR_MARGIN = 12;
 
-/** Bottom padding the list scroller needs so its last row ends above the FAB. */
+/** Bottom padding the list scroller needs so its last item ends above the fixed row. */
 export function listEndClearance(fab: FabGeometry, margin = FAB_CLEAR_MARGIN): number {
   return fab.offset + fab.height + margin;
 }
 
 /**
- * Right padding the pagination footer needs so its controls stay left of the FAB. The footer
- * sits directly above the tab bar, which is lower than the FAB's top edge, so horizontal
- * clearance is enough.
+ * At rest at the end of the list, the last item's bottom edge sits this many px above the fixed
+ * row's top edge. Positive means clear.
  */
-export function footRightClearance(fab: FabGeometry, margin = 8): number {
-  return fab.right + fab.maxWidth + margin;
-}
-
-/** True when footer content of `contentWidth` px fits left of the FAB at `viewportWidth`. */
-export function footFits(viewportWidth: number, contentWidth: number, leftPadding: number, fab: FabGeometry): boolean {
-  return leftPadding + contentWidth <= viewportWidth - footRightClearance(fab);
+export function restGapAboveRow(fab: FabGeometry, padding: number): number {
+  return padding - (fab.offset + fab.height);
 }

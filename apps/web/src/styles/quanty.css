@@ -248,3 +248,112 @@
 @media (max-width: 767px) {
   .qm-quanty-drawer .qm-chat-reply-tool { width: 44px; height: 44px; }
 }
+
+/* Wave 66: Quanty as a phone bottom sheet. Gmail's Gemini flow (Mobbin f2bb4d34, screens a5cfde2b and
+   cd00eb11, seen by the coordinator): grab handle, dimmed screen behind, half height first, full height
+   once an answer arrives, prompt field above the keyboard, a short disclaimer. */
+
+/* Entry at the right end of the search pill. Rendered by the pill, not by the drawer. */
+.qm-quanty-pill-btn {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+}
+.qm-quanty-pill-btn:hover { background: var(--card-hover); }
+.qm-quanty-pill-btn:focus-visible {
+  outline: 2px solid var(--brand-hover);
+  outline-offset: 2px;
+}
+
+/* Connection line, shown in the sheet only. Text always says the state; the dot never carries it alone. */
+.qm-quanty-mcp-status {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 14px;
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.qm-mcp-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--dim);
+}
+.qm-quanty-mcp-status.is-connected .qm-mcp-dot { background: var(--ok); }
+.qm-quanty-mcp-status.is-not-connected .qm-mcp-dot { background: var(--warn); }
+.qm-quanty-mcp-status .qm-mcp-link {
+  margin-inline-start: auto;
+  min-height: 44px;
+  padding: 0 4px;
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font: inherit;
+  white-space: nowrap;
+}
+
+@media (max-width: 767px) {
+  /* The overlay covers the VISIBLE area: MailApp-independent inline top and height come from visualViewport
+     (sheetFrame), and the base inset: 0 bottom is released inline, so a sheet never sits below the keyboard. */
+  .qm-quanty-overlay.is-sheet-overlay {
+    align-items: flex-end;
+    justify-content: stretch;
+    overflow: hidden;
+  }
+  /* Height is set inline from the visible viewport, so it follows the keyboard and the drag. */
+  .qm-quanty-drawer.is-sheet {
+    max-height: 100%;
+    transition: height 220ms cubic-bezier(.2, .8, .2, 1);
+  }
+  .qm-quanty-drawer.is-sheet.is-dragging { transition: none; }
+
+  /* 44px drag handle: a real button, so the sheet never depends on the gesture alone. */
+  .qm-sheet-grab {
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 100%;
+    height: 44px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: grab;
+    touch-action: none;
+  }
+  .qm-sheet-grab .qm-quanty-handle { margin: 0; }
+  .qm-quanty-drawer .qm-sheet-grab:focus-visible {
+    outline: 2px solid var(--brand-hover);
+    outline-offset: -4px;
+    border-radius: 14px;
+  }
+
+  /* Half height is tight: one row of shortcuts and no large mark. */
+  .qm-quanty-drawer.is-sheet .qm-quanty-shortcuts {
+    display: flex;
+    overflow-x: auto;
+    padding-block: 6px;
+    scrollbar-width: none;
+  }
+  .qm-quanty-drawer.is-sheet .qm-quanty-shortcuts::-webkit-scrollbar { display: none; }
+  .qm-quanty-drawer.is-sheet .qm-quanty-shortcuts button { flex: none; }
+  .qm-quanty-drawer.is-sheet .qm-quanty-welcome-mark { display: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .qm-quanty-drawer.is-sheet { transition: none; }
+}
