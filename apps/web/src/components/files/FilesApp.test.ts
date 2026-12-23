@@ -96,7 +96,7 @@ describe('FilesApp phone header and search pill', () => {
   const phone = phoneBlock(css);
 
   it('renders the account lead and one h1 in a phone-only header', () => {
-    expect(source).toContain('refreshToken, phoneLead, searchQuery } = props;');
+    expect(source).toContain('refreshToken, phoneLead, searchQuery, chromeEpoch } = props;');
     expect(source).toMatch(/<div className="qf-phone-head">\s*\{phoneLead\}\s*<h1 className="qf-phone-title">Files<\/h1>/);
     expect(source.match(/<h1\b/g)).toHaveLength(1);
     // The header is hidden by default and only shown inside the phone block.

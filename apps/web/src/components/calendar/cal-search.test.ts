@@ -55,7 +55,7 @@ describe('CalendarApp phone wiring (source text)', () => {
   const css = read('../../styles/calendar.css');
 
   it('reads phoneLead and searchQuery from SuiteAppProps and derives the source from the helper', () => {
-    expect(app).toMatch(/refreshToken, phoneLead, searchQuery \}: SuiteAppProps/);
+    expect(app).toMatch(/refreshToken, phoneLead, searchQuery(, chromeEpoch)? \}: SuiteAppProps/);
     expect(app).toMatch(/calendarSearchSource\(\{ isMobile, searchQuery \}\)/);
   });
 

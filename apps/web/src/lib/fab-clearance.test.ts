@@ -77,7 +77,9 @@ describe('mail.css matches the live FAB geometry', () => {
   it('keeps the clearance constant: no chrome-state padding swap and no reclaim override (#501)', () => {
     expect(/data-chrome-hidden='true'\][^{]*\.list-scroll\s*\{/.test(phone)).toBe(false);
     expect(list.includes('data-chrome-reclaim')).toBe(false);
-    expect(list).toMatch(/stepScrollChrome\(prev, el\.scrollTop, \{ maxScrollTop: el\.scrollHeight - el\.clientHeight \}\)/);
+    const owner = readFileSync(new URL('./mail-scroll-owner.ts', import.meta.url), 'utf8');
+    expect(owner).toMatch(/stepScrollChrome\(prev, el\.scrollTop, \{ maxScrollTop: el\.scrollHeight - el\.clientHeight \}\)/);
+    expect(owner.includes('reclaimPx')).toBe(false);
   });
 
   it('is end-of-list room only: the scroller still runs to the viewport bottom (no margin or fixed height)', () => {

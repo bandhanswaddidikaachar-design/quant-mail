@@ -74,7 +74,8 @@ import {
   type SwipeAction,
   type SwipePreferences,
 } from '@/lib/swipe-physics';
-import { createScrollChromeState, mailPaneMode, resetScrollChromeState, stepScrollChrome } from '@/lib/scroll-chrome';
+import { createScrollChromeState } from '@/lib/scroll-chrome';
+import { attachMailScrollChrome, shouldResyncOnEpoch } from '@/lib/mail-scroll-owner';
 
 export type FocusFilter = '' | InboxFocus;
 
@@ -148,6 +149,8 @@ interface MailListProps extends SwipePreferences {
   chromeHidden?: boolean;
   /** Notifies parent shell when mobile scroll crosses the hide/show hysteresis threshold. */
   onChromeHiddenChange?: (hidden: boolean) => void;
+  /** Shell counter bumped each time it force-shows hidden chrome (web-6, Wave 67). */
+  chromeEpoch?: number;
   /**
    * Phone (<=767px) native-style header shown inside the list's sticky block. Hidden on wider
    * screens by mail.css, where the suite top bar and the list title row stay.
@@ -370,7 +373,12 @@ function snoozeHint(preset: SnoozePreset): string {
   return target.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 }
 
-/** The phone shell has one chrome owner. Observe only shell changes, not individual messages. */
+/**
+ * The phone shell has one chrome owner. The ownership and step logic lives in
+ * lib/mail-scroll-owner.ts (Wave 67): it watches overlay hosts and re-checks ownership on scroll.
+ * When the shell force-shows the chrome it bumps `chromeEpoch` (web-6, SuiteAppProps); the hook then
+ * rebases the controller so the next scroll down reports a fresh hide (verify-2 #543).
+ */
 export function useMailScrollChrome(
   pane: 'list' | 'reader',
   scroller: React.RefObject<HTMLDivElement | null>,
@@ -378,10 +386,12 @@ export function useMailScrollChrome(
   locked: boolean,
   report?: (hidden: boolean) => void,
   interrupt?: () => void,
+  chromeEpoch?: number,
 ) {
   const state = useRef(createScrollChromeState());
   const canInteract = useRef(true);
   const reportRef = useRef(report);
+  const shellShownRef = useRef<(() => void) | null>(null);
   useEffect(() => { reportRef.current = report; }, [report]);
 
   useEffect(() => {
@@ -389,48 +399,34 @@ export function useMailScrollChrome(
     const shell = el?.closest<HTMLElement>('.qm-suite');
     const app = el?.closest<HTMLElement>('.app');
     if (!el || !shell || !app) return;
-    const phone = window.matchMedia('(max-width: 767px)');
-    let mode: ReturnType<typeof mailPaneMode> | undefined;
-    const syncOwner = () => {
-      const next = mailPaneMode(pane, {
-        module: shell.dataset.module,
-        readerOpen: shell.dataset.readerOpen === 'true',
-        phone: phone.matches,
-        visible: !document.hidden && !app.hidden && el.clientHeight > 0,
-        locked: locked || app.classList.contains('nav-drawer-open') ||
-          !!shell.querySelector('[aria-modal="true"], .qc-root, .qm-ctx-menu, .qm-me-menu'),
-      });
-      if (next === mode) return;
-      mode = next;
-      canInteract.current = mode === 'active' || mode === 'desktop';
-      interrupt?.();
-      const offset = Math.min(el.scrollTop, el.scrollHeight - el.clientHeight);
-      state.current = resetScrollChromeState(state.current, offset);
-      if (mode === 'active' || mode === 'locked') reportRef.current?.(false);
-    };
-    const onScroll = () => {
-      if (mode !== 'active' || !el.clientHeight) return;
-      const prev = state.current;
-      const next = stepScrollChrome(prev, el.scrollTop, { maxScrollTop: el.scrollHeight - el.clientHeight });
-      state.current = next;
-      if (next.hidden !== prev.hidden) reportRef.current?.(next.hidden);
-    };
-    syncOwner();
-    const observer = new MutationObserver(syncOwner);
-    observer.observe(shell, { childList: true, attributeFilter: ['data-module', 'data-reader-open'] });
-    observer.observe(app, { attributeFilter: ['class', 'hidden'] });
-    const header = shell.querySelector('.qm-topbar');
-    if (header) observer.observe(header, { childList: true, subtree: true });
-    document.addEventListener('visibilitychange', syncOwner);
-    phone.addEventListener('change', syncOwner);
-    el.addEventListener('scroll', onScroll);
+    const handle = attachMailScrollChrome({
+      pane,
+      el,
+      shell,
+      app,
+      locked,
+      state,
+      canInteract,
+      report: (hidden) => reportRef.current?.(hidden),
+      interrupt,
+      env: {
+        matchMedia: (query) => window.matchMedia(query),
+        createObserver: (callback) => new MutationObserver(callback),
+        doc: document,
+      },
+    });
+    shellShownRef.current = handle.shellShown;
     return () => {
-      observer.disconnect();
-      document.removeEventListener('visibilitychange', syncOwner);
-      phone.removeEventListener('change', syncOwner);
-      el.removeEventListener('scroll', onScroll);
+      shellShownRef.current = null;
+      handle.cleanup();
     };
   }, [interrupt, locked, pane, scope, scroller]);
+
+  const lastEpoch = useRef(chromeEpoch);
+  useEffect(() => {
+    if (shouldResyncOnEpoch(lastEpoch.current, chromeEpoch)) shellShownRef.current?.();
+    lastEpoch.current = chromeEpoch;
+  }, [chromeEpoch]);
   return canInteract;
 }
 
@@ -468,6 +464,7 @@ export default function MailList({
   onCompose,
   chromeHidden = false,
   onChromeHiddenChange,
+  chromeEpoch,
   phoneHeader,
 }: MailListProps) {
   const [overrides, setOverrides] = useState<Record<string, ThreadOverride>>({});
@@ -1274,7 +1271,7 @@ export default function MailList({
   const chromeLocked = selectionCount > 0 || searchFocused || filterSheetOpen || !!openMenu || !!rowMenu;
   const scrollScope = JSON.stringify([title, subtitle, selectedId, query, focus, filters, page?.offset, displayThreads.length]);
   const canInteract = useMailScrollChrome(
-    'list', listScrollRef, scrollScope, chromeLocked, onChromeHiddenChange, cancelGesture,
+    'list', listScrollRef, scrollScope, chromeLocked, onChromeHiddenChange, cancelGesture, chromeEpoch,
   );
 
   useEffect(() => {

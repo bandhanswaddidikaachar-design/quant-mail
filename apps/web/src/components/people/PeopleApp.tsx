@@ -41,7 +41,7 @@ import ContactEditor from './ContactEditor';
 import Dialog from './Dialog';
 import OverflowMenu from './OverflowMenu';
 import {
-  contactSubtitle, groupContacts, indexLetters, listBody, peopleChromeLocked, pillQueryAction, suggestionsPlacement,
+  contactSubtitle, groupContacts, indexLetters, listBody, peopleChromeLocked, pillQueryAction, rebaseOnChromeEpoch, suggestionRowLimit, suggestionsPlacement,
 } from './people-layout';
 import { usePhone } from './use-phone';
 
@@ -59,7 +59,7 @@ const SORT_LABELS: Record<ContactSort, string> = {
 type EditorState = { contact: Contact | null; seed?: { displayName?: string; email?: string } } | null;
 
 export default function PeopleApp(props: SuiteAppProps) {
-  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken, phoneLead, searchQuery } = props;
+  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken, phoneLead, searchQuery, chromeEpoch } = props;
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const scrollChromeRef = useRef(createScrollChromeState());
@@ -163,6 +163,15 @@ export default function PeopleApp(props: SuiteAppProps) {
     scrollChromeRef.current = createScrollChromeState();
     onChromeHiddenChange?.(false);
   }, [filterKey, onChromeHiddenChange, sort]);
+
+  // The shell forced the bars back (a sheet or dialog closed). Rebase this controller, so the next
+  // scroll down hides them again. Nothing is reported: the shell is already showing the bars.
+  const seenChromeEpoch = useRef(chromeEpoch);
+  useEffect(() => {
+    const next = rebaseOnChromeEpoch({ seen: seenChromeEpoch.current, current: chromeEpoch, state: scrollChromeRef.current });
+    seenChromeEpoch.current = next.seen;
+    if (next.rebased) scrollChromeRef.current = next.state;
+  }, [chromeEpoch]);
 
   // External workspace write (e.g. Quanty MCP tool): refetch contacts.
   const refreshSeenRef = useRef(refreshToken);
@@ -392,7 +401,7 @@ export default function PeopleApp(props: SuiteAppProps) {
     placement === 'hidden' ? null : (
       <section className="qp-suggest" aria-label="Frequently contacted">
         <h3>Frequently contacted</h3>
-        {suggestions.slice(0, phone ? 3 : suggestions.length).map((suggestion) => (
+        {suggestions.slice(0, suggestionRowLimit({ phone, placement: placement === 'below' ? 'below' : 'above', total: suggestions.length })).map((suggestion) => (
           <div className="qp-suggest-row" key={suggestion.email}>
             <ContactAvatar
               size="sm"
@@ -576,7 +585,7 @@ export default function PeopleApp(props: SuiteAppProps) {
               </div>
             ) : contacts.length === 0 ? (
               <>
-              <div className="qp-state">
+              <div className={`qp-state${placement === 'below' ? ' qp-state-compact' : ''}`}>
                 <Users size={28} aria-hidden="true" />
                 <p className="qp-state-title">{filtering ? 'No contacts found' : 'No contacts yet'}</p>
                 <p>

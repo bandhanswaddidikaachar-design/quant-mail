@@ -13,6 +13,25 @@ export const SCROLL_RECLAIM_PX = 56;
 // Coalesce sub-noise samples from the same pan (including 30 Hz devices), not isolated jitter.
 const CONTINUOUS_SAMPLE_MS = 40;
 
+/**
+ * The suite shell shows the chrome by force: a sheet, dialog, drawer or module change closes over a list.
+ * The module scroll controllers each keep their own `hidden` flag. If one still says hidden after the shell
+ * forced the bars back, the next scroll down changes nothing (next.hidden equals prev.hidden) and the bars
+ * never hide again until one scroll up and down. The shell therefore counts every forced reveal in an
+ * epoch (SuiteAppProps.chromeEpoch) and each controller rebases when it changes.
+ *
+ * Returns the next epoch: it advances only when the chrome was actually hidden, so an ordinary re-render
+ * of the shell never resets a controller in the middle of a scroll.
+ */
+export function nextChromeEpoch(epoch: number, wasHidden: boolean): number {
+  return wasHidden ? epoch + 1 : epoch;
+}
+
+/** True when a controller must rebase because the shell forced the chrome back. Undefined means no shell. */
+export function chromeEpochChanged(seen: number | undefined, current: number | undefined): boolean {
+  return current !== undefined && seen !== undefined && current !== seen;
+}
+
 export interface ScrollChromeState {
   hidden: boolean;
   lastY: number;

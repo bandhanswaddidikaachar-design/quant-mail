@@ -115,6 +115,8 @@ interface ThreadViewProps {
   notify: (message: string, kind?: NotifyKind) => void;
   /** Reports scroll-retracting mobile chrome state while reading a thread. */
   onChromeHiddenChange?: (hidden: boolean) => void;
+  /** Shell counter bumped each time it force-shows hidden chrome; the reader rebases its scroll controller on it. */
+  chromeEpoch?: number;
   /** Opens the conversational Quanty AI drawer from the reader or summary card. */
   onAskQuanty?: () => void;
 }
@@ -354,6 +356,7 @@ export default function ThreadView({
   replyToLabel,
   notify,
   onChromeHiddenChange,
+  chromeEpoch,
   onAskQuanty,
 }: ThreadViewProps) {
   const [replyBody, setReplyBody] = useState('');
@@ -424,6 +427,8 @@ export default function ThreadView({
     'reader', readerScrollRef, threadId,
     loading || !!error || replyFocused || snoozeOpen || moreOpen,
     onChromeHiddenChange,
+    undefined,
+    chromeEpoch,
   );
 
   useEffect(() => {

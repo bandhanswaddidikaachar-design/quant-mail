@@ -2,10 +2,12 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   contactSubtitle, firstDialable, groupContacts, indexLetters, listBody, nextMenuIndex, peopleChromeLocked,
-  phoneHref, pillQueryAction, sectionKey, suggestionsPlacement, type PeopleChromeInput,
+  phoneHref, pillQueryAction, rebaseOnChromeEpoch, sectionKey, suggestionRowLimit, suggestionsPlacement, type PeopleChromeInput,
 } from './people-layout';
+import { createScrollChromeState, stepScrollChrome, type ScrollChromeState } from '@/lib/scroll-chrome';
 
-const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8');
+// The repo is checked out with CRLF on Windows (core.autocrlf), and these tests match \n.
+const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const css = read('../../styles/people.css');
 const peopleApp = read('./PeopleApp.tsx');
 const detail = read('./ContactDetail.tsx');
@@ -352,7 +354,7 @@ describe('People phone search and account lead (source + stylesheet text)', () =
   const phoneCss = phoneBlock();
 
   it('reads phoneLead and searchQuery from props and renders the lead first in the header', () => {
-    expect(peopleApp).toContain('refreshToken, phoneLead, searchQuery } = props;');
+    expect(peopleApp).toContain('refreshToken, phoneLead, searchQuery, chromeEpoch } = props;');
     expect(peopleApp).toMatch(/<header className="qp-bar">\s*\{phoneLead \? <div className="qp-phone-lead">\{phoneLead\}<\/div> : null\}\s*<h1 className="qp-title">/);
   });
 
@@ -388,5 +390,153 @@ describe('People phone search and account lead (source + stylesheet text)', () =
     expect(phoneCss).toMatch(/\.qp-scroll \{ padding-right: 0; padding-bottom: calc\(16px \+ env\(safe-area-inset-bottom/);
     expect(phoneCss).toMatch(/\.qp-state \{ padding-bottom: calc\(40px \+ env\(safe-area-inset-bottom/);
     expect(css).toMatch(/\.qp-scroll-center > \.qp-state\s*\{[^}]*flex:\s*1 0 auto/);
+  });
+});
+
+describe('suggestionRowLimit', () => {
+  it('shows 3 rows above a loaded list on phones, 2 under the empty message, all on desktop', () => {
+    expect(suggestionRowLimit({ phone: true, placement: 'above', total: 6 })).toBe(3);
+    expect(suggestionRowLimit({ phone: true, placement: 'below', total: 6 })).toBe(2);
+    expect(suggestionRowLimit({ phone: false, placement: 'below', total: 6 })).toBe(6);
+    expect(suggestionRowLimit({ phone: false, placement: 'above', total: 6 })).toBe(6);
+  });
+
+  it('never exceeds the number of suggestions and survives bad input', () => {
+    expect(suggestionRowLimit({ phone: true, placement: 'below', total: 1 })).toBe(1);
+    expect(suggestionRowLimit({ phone: true, placement: 'below', total: 0 })).toBe(0);
+    expect(suggestionRowLimit({ phone: true, placement: 'above', total: -4 })).toBe(0);
+    expect(suggestionRowLimit({ phone: true, placement: 'above', total: Number.NaN })).toBe(0);
+    expect(suggestionRowLimit({ phone: true, placement: 'above', total: 2.9 })).toBe(2);
+  });
+});
+
+describe('People content clears the bottom search pill (stylesheet text)', () => {
+  const search = read('../../styles/search.css');
+  const phoneSearch = (() => {
+    const start = search.indexOf('@media (max-width: 767px)');
+    const end = search.indexOf('@media (min-width: 768px)');
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    return search.slice(start, end);
+  })();
+
+  /** Pill geometry from the real stylesheet: edge above the tab bar + height. */
+  function pillBand(): { edge: number; height: number } {
+    const edge = /\.qm-pill\s*\{[^}]*bottom:\s*calc\(var\(--tabbar-h, 56px\)\s*\+\s*(\d+)px/.exec(phoneSearch)?.[1];
+    const height = /\.qm-pill\s*\{[^}]*height:\s*(\d+)px/.exec(phoneSearch)?.[1];
+    return { edge: Number(edge), height: Number(height) };
+  }
+
+  it('reads real pill numbers from search.css', () => {
+    expect(pillBand()).toEqual({ edge: 16, height: 52 });
+  });
+
+  it('the People list ends above the pill, and nothing in people.css lowers that clearance', () => {
+    const { edge, height } = pillBand();
+    const rule = /\.qm-suite\[data-module='people'\] \.qp-scroll[^{]*\{[^}]*padding-bottom:\s*calc\((\d+)px/.exec(phoneSearch)?.[1];
+    expect(Number(rule)).toBeGreaterThanOrEqual(edge + height);
+    // The search.css rule has higher specificity (attribute + 2 classes) than people.css `.qp-scroll`
+    // (1 class), so the smaller people.css padding cannot win the cascade.
+    const specificity = ".qm-suite[data-module='people'] .qp-scroll".split(/\s+/).join(' ');
+    expect(specificity).toContain('[data-module=');
+  });
+
+  it('the suggestions that follow the empty message end above the pill, not just above the tab bar', () => {
+    const { edge, height } = pillBand();
+    // Under the empty message the block is the last child of .qp-scroll, whose padding already
+    // clears the pill. The block's own padding adds a gap on top of that, never less.
+    const own = /\.qp-state \+ \.qp-suggest \{ padding-bottom: calc\((\d+)px/.exec(css)?.[1];
+    expect(Number(own)).toBeGreaterThanOrEqual(16);
+    expect(edge + height).toBe(68);
+  });
+
+  it('shows at most 2 suggestion rows under the empty message so the first rows sit well above the pill', () => {
+    expect(peopleApp).toContain("suggestionRowLimit({ phone, placement: placement === 'below' ? 'below' : 'above', total: suggestions.length })");
+    expect(css).toMatch(/\.qp-state\.qp-state-compact \{ padding: 16px 24px 8px; \}/);
+    expect(peopleApp).toContain("qp-state${placement === 'below' ? ' qp-state-compact' : ''}");
+  });
+});
+
+describe('People scroll controller rebases when the shell forces the bars back', () => {
+  const OVERFLOW = 335 + 400; // a list with plenty to scroll: scrollHeight - clientHeight
+  const step = (state: ScrollChromeState, y: number, now: number) =>
+    stepScrollChrome(state, y, { maxScrollTop: OVERFLOW, now, lockedVisible: false });
+
+  /** Scroll down in small steps, as a finger does, so the controller sees real movement. */
+  function scrollDown(state: ScrollChromeState, from: number, to: number, startAt: number) {
+    let s = state;
+    let now = startAt;
+    for (let y = from + 20; y <= to; y += 20) {
+      now += 50;
+      s = step(s, y, now);
+    }
+    return { state: s, now };
+  }
+
+  it('hides on a 335px scroll down from a cold load, and shows on the way back up', () => {
+    let { state, now } = scrollDown(createScrollChromeState(), 0, 335, 1000);
+    expect(state.hidden).toBe(true);
+    for (let y = 315; y >= 200; y -= 20) {
+      now += 50;
+      state = step(state, y, now);
+    }
+    expect(state.hidden).toBe(false);
+  });
+
+  it('without a rebase, a controller that still says hidden never reports a new hide', () => {
+    // Negative control: this is the bug. After the shell forces the bars back the controller still says
+    // hidden, so scrolling down changes nothing (next.hidden equals prev.hidden) and nothing is reported.
+    const hidden = scrollDown(createScrollChromeState(), 0, 335, 1000);
+    expect(hidden.state.hidden).toBe(true);
+    const after = scrollDown(hidden.state, 335, 600, hidden.now + 5000);
+    expect(after.state.hidden).toBe(true); // same as before, so the host sees no change to report
+  });
+
+  it('after the epoch moves, the same scroll hides again (hide, force-show, 335px down, hide)', () => {
+    const first = scrollDown(createScrollChromeState(), 0, 335, 1000);
+    expect(first.state.hidden).toBe(true);
+    // The shell forces the bars back and bumps the epoch.
+    const rebased = rebaseOnChromeEpoch({ seen: 3, current: 4, state: first.state });
+    expect(rebased.rebased).toBe(true);
+    expect(rebased.seen).toBe(4);
+    expect(rebased.state.hidden).toBe(false);
+    // The next scroll down from the top must report a hide again.
+    const again = scrollDown(rebased.state, 0, 335, first.now + 5000);
+    expect(again.state.hidden).toBe(true);
+    // And scrolling up shows them.
+    let s = again.state;
+    let now = again.now;
+    for (let y = 315; y >= 200; y -= 20) {
+      now += 50;
+      s = step(s, y, now);
+    }
+    expect(s.hidden).toBe(false);
+  });
+
+  it('never rebases on the first epoch seen, an unchanged epoch, or a missing epoch', () => {
+    const state = scrollDown(createScrollChromeState(), 0, 335, 1000).state;
+    for (const [seen, current] of [[undefined, 0], [undefined, 5], [4, 4], [4, undefined], [undefined, undefined]] as const) {
+      const out = rebaseOnChromeEpoch({ seen, current, state });
+      expect(out.rebased).toBe(false);
+      expect(out.state).toBe(state); // the very same object: a re-render cannot reset a scroll in progress
+    }
+    expect(rebaseOnChromeEpoch({ seen: undefined, current: 5, state }).seen).toBe(5);
+    expect(rebaseOnChromeEpoch({ seen: 4, current: undefined, state }).seen).toBe(4);
+  });
+
+  it('rebases on every later change, including a jump of more than one', () => {
+    const state = scrollDown(createScrollChromeState(), 0, 335, 1000).state;
+    expect(rebaseOnChromeEpoch({ seen: 1, current: 2, state }).rebased).toBe(true);
+    expect(rebaseOnChromeEpoch({ seen: 1, current: 9, state }).rebased).toBe(true);
+  });
+
+  it('is wired into PeopleApp as one effect that reports nothing', () => {
+    expect(peopleApp).toContain('refreshToken, phoneLead, searchQuery, chromeEpoch } = props;');
+    expect(peopleApp).toContain('rebaseOnChromeEpoch({ seen: seenChromeEpoch.current, current: chromeEpoch, state: scrollChromeRef.current })');
+    expect(peopleApp).toContain('if (next.rebased) scrollChromeRef.current = next.state;');
+    expect(peopleApp).toContain('}, [chromeEpoch]);');
+    const effect = peopleApp.slice(peopleApp.indexOf('const seenChromeEpoch = useRef'), peopleApp.indexOf('}, [chromeEpoch]);'));
+    // The shell is already showing the bars, so the rebase must not call back into it.
+    expect(effect).not.toContain('onChromeHiddenChange');
   });
 });

@@ -4,6 +4,7 @@
  * No DOM access, so every rule is unit-tested under Vitest.
  */
 import type { FileOrder, FileSort } from './api-files';
+import { chromeEpochChanged, resetScrollChromeState, type ScrollChromeState } from './scroll-chrome';
 
 /** One choice in the phone sort menu, which folds sort key and order into a single native select. */
 export interface FilesSortOption {
@@ -85,4 +86,22 @@ export function fileRowLabel(input: {
 export function fileDetailDate(value: string, format: (date: Date) => string = (date) => date.toLocaleString()): string {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '—' : format(date);
+}
+
+/**
+ * Wave 67: the shell can force the phone chrome back to shown (a sheet or dialog closed) while this
+ * module's own scroll controller still says hidden. Then the next scroll down changes nothing, because
+ * next.hidden equals prev.hidden, and the bars never hide again. When the shell's chromeEpoch advances,
+ * rebase the controller at the real scroll position. It reports nothing, because the shell is already
+ * shown, and it keeps the reveal cooldown. `seen` always follows the latest epoch.
+ */
+export function filesChromeOnEpoch(
+  seen: number | undefined,
+  current: number | undefined,
+  state: ScrollChromeState,
+  offset: number,
+  now = Date.now(),
+): { seen: number | undefined; state: ScrollChromeState } {
+  if (!chromeEpochChanged(seen, current)) return { seen: current ?? seen, state };
+  return { seen: current, state: resetScrollChromeState(state, Number.isFinite(offset) ? offset : 0, now) };
 }

@@ -119,7 +119,7 @@ import {
   syncFailure,
   syncNotice,
 } from '@/lib/mail-refresh';
-import { isChromeStale } from '@/lib/scroll-chrome';
+import { isChromeStale, nextChromeEpoch } from '@/lib/scroll-chrome';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 import { useDrawerModal } from '@/lib/use-drawer-modal';
 import { pickActionMessage, type MessageAction } from '@/lib/thread-reader';
@@ -400,6 +400,9 @@ export default function MailApp() {
   const dockable = useDockLayout();
   const docked = quantyOpen && dockable;
   const [chromeHidden, setChromeHidden] = useState(false);
+  const [chromeEpoch, setChromeEpoch] = useState(0);
+  const chromeHiddenRef = useRef(false);
+  chromeHiddenRef.current = chromeHidden;
   // Safety net: hidden chrome must always have a scroller that can bring it back. Opening a detail
   // pane that does not overflow, or any scroller that unmounts, would otherwise strand it hidden.
   const lastScrollerRef = useRef<HTMLElement | null>(null);
@@ -415,7 +418,10 @@ export default function MailApp() {
   useEffect(() => {
     if (!chromeHidden) return;
     const timer = window.setInterval(() => {
-      if (isChromeStale(lastScrollerRef.current, true)) setChromeHidden(false);
+      if (isChromeStale(lastScrollerRef.current, true)) {
+        setChromeEpoch((epoch) => nextChromeEpoch(epoch, true));
+        setChromeHidden(false);
+      }
     }, 400);
     return () => window.clearInterval(timer);
   }, [chromeHidden]);
@@ -426,6 +432,8 @@ export default function MailApp() {
   }, []);
 
   useEffect(() => {
+    // A forced reveal: count it only if the chrome was hidden, so a plain re-render never resets a controller.
+    setChromeEpoch((epoch) => nextChromeEpoch(epoch, chromeHiddenRef.current));
     setChromeHidden(false);
   }, [view, folderKey, readerOpen, selectedId, navDrawerOpen, accountMenuOpen, switcherOpen, composeOpen, settingsOpen, quantyOpen, paletteOpen, connectOpen, dialog]);
 
@@ -2259,6 +2267,7 @@ export default function MailApp() {
     refreshToken: workspaceRefreshNonce,
     phoneLead: phoneAccount,
     searchQuery: scopedQuery(moduleQuery, view),
+    chromeEpoch,
   };
   const paneClass = view === 'mail' ? ` rp-${readingPane}` : '';
 
@@ -2735,6 +2744,7 @@ export default function MailApp() {
                 : undefined
             }
             chromeHidden={chromeHidden}
+            chromeEpoch={chromeEpoch}
             onChromeHiddenChange={handleListChromeHidden}
             phoneHeader={{
               avatarLabel,
@@ -2777,6 +2787,7 @@ export default function MailApp() {
             onMessageAction={handleMessageAction}
             replyToLabel={replyToLabel}
             notify={notify}
+            chromeEpoch={chromeEpoch}
             onChromeHiddenChange={handleReaderChromeHidden}
             onAskQuanty={() => setQuantyOpen(true)}
           />

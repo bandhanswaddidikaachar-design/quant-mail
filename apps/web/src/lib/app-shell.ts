@@ -121,4 +121,10 @@ export interface SuiteAppProps {
    * existing list filter and hide their own phone search field. Cleared when the module changes.
    */
   searchQuery?: string;
+  /**
+   * Advances each time the shell forces the phone chrome back to shown while it was hidden (a sheet,
+   * dialog or drawer closed, or the module changed). A module that keeps its own scroll controller resets
+   * it when this changes, with no report, because the shell is already shown. See scroll-chrome.ts.
+   */
+  chromeEpoch?: number;
 }

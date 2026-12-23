@@ -605,6 +605,8 @@
   /* With the empty message first, the suggestions that follow need their own end clearance: the
      scroller's 16px alone leaves the last row flush with the tab bar edge (Wave 65 live check). */
   .qp-state + .qp-suggest { padding-bottom: calc(24px + env(safe-area-inset-bottom, 0px)); }
+  /* With suggestions below it the message is short, so the suggestions start well above the pill. */
+  .qp-state.qp-state-compact { padding: 16px 24px 8px; }
   /* No A to Z strip on touch: 26 letters cannot all be 44px targets, and the native People tab has
      none. The sticky letter headings, search and filters remain. */
   .qp-index { display: none; }

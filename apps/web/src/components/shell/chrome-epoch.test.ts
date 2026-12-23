@@ -1,0 +1,68 @@
+import { readFileSync } from 'node:fs';
+import { describe, expect, it } from 'vitest';
+
+const read = (file: string) => readFileSync(new URL(file, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+const app = read('../MailApp.tsx');
+const shellTypes = read('../../lib/app-shell.ts');
+
+describe('shell chrome epoch wiring', () => {
+  it('exposes the epoch to every module through SuiteAppProps', () => {
+    expect(shellTypes).toContain('chromeEpoch?: number;');
+    expect(app).toContain('    chromeEpoch,\n  };');
+  });
+
+  it('counts a forced reveal only when the chrome was hidden', () => {
+    expect(app).toContain('setChromeEpoch((epoch) => nextChromeEpoch(epoch, chromeHiddenRef.current));');
+    expect(app).toContain('chromeHiddenRef.current = chromeHidden;');
+  });
+
+  it('counts the stale-scroller safety net too, because it also shows the chrome by force', () => {
+    expect(app).toContain('setChromeEpoch((epoch) => nextChromeEpoch(epoch, true));');
+  });
+
+  it('does not bump the epoch for the module reports themselves', () => {
+    const start = app.indexOf('const handleSuiteChromeHidden = useCallback(');
+    const body = app.slice(start, app.indexOf('// Browser Back', start));
+    expect(body).not.toContain('setChromeEpoch');
+  });
+});
+
+describe('phone sheets at rest (coordinator #553)', () => {
+  // The audit measured sheets 24px and 28px past the viewport. Those equal the first frame of each
+  // 200ms entrance animation, so the end state must be identity and the box must fit the viewport.
+  const shell = read('../../styles/shell.css');
+  const globals = read('../../app/globals.css');
+  const keyframe = (css: string, name: string) => {
+    const at = css.indexOf(`@keyframes ${name} {`);
+    return css.slice(at, css.indexOf('\n}\n', at));
+  };
+
+  it.each([
+    [shell, 'qmAppsSheetUp', 24],
+    [globals, 'qmQuantySheetUp', 28],
+  ] as const)('%s ends at identity and starts %ipx low', (css, name, offset) => {
+    const body = keyframe(css, name);
+    expect(body).toContain(`from { transform: translateY(${offset}px); opacity: 0.6; }`);
+    expect(body).toContain('to { transform: translateY(0); opacity: 1; }');
+  });
+
+  it('keeps the Apps sheet inside the viewport once settled', () => {
+    const scrim = /\.qm-apps-scrim \{([^}]*)\}/.exec(shell)?.[1] ?? '';
+    const sheet = /\.qm-apps-sheet \{([^}]*)\}/.exec(shell)?.[1] ?? '';
+    expect(scrim).toContain('position: fixed;');
+    expect(scrim).toContain('inset: 0;');
+    expect(scrim).toContain('align-items: flex-end;');
+    expect(sheet).toContain('max-height: min(70dvh, 520px);');
+    expect(sheet).toContain('animation: qmAppsSheetUp 200ms');
+    expect(sheet).toContain('padding-bottom: env(safe-area-inset-bottom, 0px);');
+    // A 200ms animation never runs under reduced motion, so a measurement there is the settled box.
+    expect(shell).toMatch(/@media \(prefers-reduced-motion: reduce\) \{\n  \.qm-apps-sheet \{\n    animation: none !important;/);
+  });
+
+  it('keeps the Quanty phone sheet pinned to the visible area by inline frame, not by the animation', () => {
+    const drawer = read('../QuantyDrawer.tsx');
+    expect(drawer).toContain("{ ...sheetFrame(viewport), bottom: 'auto' }");
+    const quanty = read('../../styles/quanty.css');
+    expect(quanty).toContain('.qm-quanty-drawer.is-sheet {\n    max-height: 100%;');
+  });
+});

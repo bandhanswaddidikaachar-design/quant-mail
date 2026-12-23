@@ -68,6 +68,7 @@ import {
 } from './cal-utils';
 import { calendarChromeLocked } from './cal-chrome';
 import { calendarSearchSource, emptyHintAction, pillQueryText } from './cal-search';
+import { rebaseOnEpoch } from './cal-epoch';
 import { Menu, Modal, useMediaQuery, useOutsideClose, usePopoverPosition } from './cal-ui';
 import { CalendarList, MiniMonth } from './CalendarSidebar';
 import { TimeGrid } from './TimeGrid';
@@ -290,7 +291,7 @@ function ConfirmDialog({
   );
 }
 
-export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled, onChromeHiddenChange, refreshToken, phoneLead, searchQuery }: SuiteAppProps) {
+export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, onTargetHandled, onChromeHiddenChange, refreshToken, phoneLead, searchQuery, chromeEpoch }: SuiteAppProps) {
   const isMobile = useMediaQuery('(max-width: 767px)');
   // With web-4's pill mounted, the pill's text is the phone search; the in-module field is then hidden.
   const searchSource = calendarSearchSource({ isMobile, searchQuery });
@@ -353,6 +354,15 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
     scrollChromeRef.current = createScrollChromeState();
     onChromeHiddenChange?.(false);
   }, [anchor, calState, isMobile, mobileView, onChromeHiddenChange]);
+
+  // The shell forced the bars back to shown (a sheet or dialog closed): rebase this controller so the next
+  // scroll down can hide them again. No report, because the shell is already shown.
+  const seenEpochRef = useRef(chromeEpoch);
+  useEffect(() => {
+    const next = rebaseOnEpoch(scrollChromeRef.current, seenEpochRef.current, chromeEpoch);
+    scrollChromeRef.current = next.state;
+    seenEpochRef.current = next.seen;
+  }, [chromeEpoch]);
 
   const handleContentScroll = useCallback(
     (scrollTop: number, maxScrollTop?: number) => {

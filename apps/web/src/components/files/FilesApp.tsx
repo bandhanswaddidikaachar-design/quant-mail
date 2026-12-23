@@ -26,6 +26,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } 
 import {
   FILES_SORT_OPTIONS,
   canInlinePdf,
+  filesChromeOnEpoch,
   fileDetailDate,
   fileRowLabel,
   filesCountText,
@@ -107,7 +108,7 @@ function fromLabel(file: FileItem): string {
 }
 
 export default function FilesApp(props: SuiteAppProps) {
-  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken, phoneLead, searchQuery } = props;
+  const { onCompose, onNavigate, onNotify, onChromeHiddenChange, refreshToken, phoneLead, searchQuery, chromeEpoch } = props;
   const [query, setQuery] = useState('');
   const [searchFocused, setSearchFocused] = useState(false);
   const scrollChromeRef = useRef(createScrollChromeState());
@@ -364,6 +365,7 @@ export default function FilesApp(props: SuiteAppProps) {
   // Phone list -> preview is a page swap. Show the chrome on the way in and out, put focus on the
   // preview heading, and bring the list back at the row the user left.
   const listRef = useRef<HTMLDivElement | null>(null);
+  const previewRef = useRef<HTMLElement | null>(null);
   const listScrollRef = useRef(0);
   const previewHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const lastRowRef = useRef<string | null>(null);
@@ -388,6 +390,16 @@ export default function FilesApp(props: SuiteAppProps) {
     const id = lastRowRef.current;
     if (id) list.querySelector<HTMLElement>(`[data-file-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
   }, [onChromeHiddenChange, selectedId]);
+
+  // The shell forced the chrome back (chromeEpoch advanced): rebase this controller at the visible
+  // scroller's real position so the next scroll down can hide again. No report; the shell is shown.
+  const chromeEpochSeen = useRef(chromeEpoch);
+  useEffect(() => {
+    const scroller = [previewRef.current, listRef.current].find((el) => el !== null && el.clientHeight > 0);
+    const next = filesChromeOnEpoch(chromeEpochSeen.current, chromeEpoch, scrollChromeRef.current, scroller?.scrollTop ?? 0);
+    chromeEpochSeen.current = next.seen;
+    scrollChromeRef.current = next.state;
+  }, [chromeEpoch]);
 
   const pdfInline = typeof navigator === 'undefined' ? true : canInlinePdf(navigator as { pdfViewerEnabled?: boolean });
 
@@ -596,7 +608,7 @@ export default function FilesApp(props: SuiteAppProps) {
         </div>
 
         {selected ? (
-          <aside className="qf-preview" aria-label="File preview" onScroll={handleFilesScroll}>
+          <aside className="qf-preview" aria-label="File preview" ref={previewRef} onScroll={handleFilesScroll}>
             <div className="qf-preview-nav">
               <button type="button" className="qf-icon-btn qf-back" onClick={closePreview} aria-label="Back to files">
                 <ArrowLeft size={18} />

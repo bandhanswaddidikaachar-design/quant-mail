@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   createScrollChromeState,
   mailPaneMode,
+  chromeEpochChanged,
   isChromeStale,
+  nextChromeEpoch,
   resetScrollChromeState,
   SCROLL_DELTA_HIDE_PX,
   SCROLL_DELTA_SHOW_PX,
@@ -185,5 +187,39 @@ describe('isChromeStale', () => {
     // overflow 124 + 56 = 180: just enough to have been allowed to hide.
     expect(isChromeStale({ ...live, scrollHeight: 824 }, true)).toBe(false);
     expect(isChromeStale({ ...live, scrollHeight: 823 }, true)).toBe(true);
+  });
+});
+
+describe('chrome epoch (shell forced reveal)', () => {
+  it('advances only when the chrome was hidden', () => {
+    expect(nextChromeEpoch(4, true)).toBe(5);
+    expect(nextChromeEpoch(4, false)).toBe(4);
+  });
+
+  it('asks a controller to rebase only on a real change, and never without a shell', () => {
+    expect(chromeEpochChanged(3, 4)).toBe(true);
+    expect(chromeEpochChanged(4, 4)).toBe(false);
+    expect(chromeEpochChanged(undefined, 4)).toBe(false);
+    expect(chromeEpochChanged(3, undefined)).toBe(false);
+  });
+
+  it('rebasing after a forced reveal makes the next 335px scroll report a hide again', () => {
+    // A long list: the controller hides on scroll down.
+    let state = createScrollChromeState();
+    state = stepScrollChrome(state, 60, { maxScrollTop: 2900, now: 1000 });
+    state = stepScrollChrome(state, 100, { maxScrollTop: 2900, now: 1060 });
+    expect(state.hidden).toBe(true);
+    // The shell now forces the bars back (a sheet closed). A controller reports only when its flag flips.
+    const reports = (prev: typeof state, next: typeof state) => next.hidden !== prev.hidden;
+    // Bug: without a rebase the flag is still true, so a further 335px scroll down reports nothing.
+    const stale = stepScrollChrome(state, 435, { maxScrollTop: 2900, now: 2000 });
+    expect(reports(state, stale)).toBe(false);
+    // Fix: rebase at the current offset; the same scroll then reports a real hide.
+    const rebased = createScrollChromeState(100);
+    const fresh = stepScrollChrome(rebased, 435, { maxScrollTop: 2900, now: 2000 });
+    expect(reports(rebased, fresh)).toBe(true);
+    expect(fresh.hidden).toBe(true);
+    // And scrolling back up reveals again.
+    expect(stepScrollChrome(fresh, 300, { maxScrollTop: 2900, now: 2400 }).hidden).toBe(false);
   });
 });

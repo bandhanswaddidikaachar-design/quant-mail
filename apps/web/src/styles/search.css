@@ -291,10 +291,15 @@
     outline-offset: 2px;
   }
 
-  /* People and Files have no FAB. Their lists end above the pill: edge 16 + pill 52 + gap 12. */
+  /* Every phone scroller ends above the pill row: edge 16 + pill 52 + gap 12 = 80px (PILL_CLEARANCE_PX).
+     Mail's list (mail.css) and the Calendar month grid and agenda (calendar.css) set their own end padding.
+     The rest are here. Selectors carry the module attribute so they win over the module's base 16px rule
+     (people.css .qp-scroll, files.css .qf-list) by specificity, not by file order. */
   .qm-suite[data-module='people'] .qp-scroll,
+  .qm-suite[data-module='people'] .qp-detail-pane,
   .qm-suite[data-module='files'] .qf-list,
-  .qm-suite[data-module='files'] .qf-preview {
+  .qm-suite[data-module='files'] .qf-preview,
+  .qm-suite[data-module='calendar'] .qm-cal-tg-scroll {
     padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
     scroll-padding-bottom: 80px;
   }

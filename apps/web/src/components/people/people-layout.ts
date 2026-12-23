@@ -4,6 +4,7 @@
  * are checked by people-layout.test.ts.
  */
 import type { Contact, ContactSort } from '@/lib/api-people';
+import { chromeEpochChanged, createScrollChromeState, type ScrollChromeState } from '@/lib/scroll-chrome';
 
 /** Same breakpoint as the phone block in people.css and shell.css. */
 export const PHONE_QUERY = '(max-width: 767px)';
@@ -171,6 +172,36 @@ export function pillQueryAction(input: {
   if (!input.phone) return { apply: false, query: input.localQuery, lastPillQuery: pill };
   if (pill === input.lastPillQuery) return { apply: false, query: input.localQuery, lastPillQuery: pill };
   return { apply: true, query: pill, lastPillQuery: pill };
+}
+
+/**
+ * How many "Frequently contacted" rows to show. Phones show 3 above a loaded list. Under the empty
+ * message only 2: the pill covers the bottom 68px (edge 16 + pill 52), and a third row would start
+ * beyond it on a short screen. Desktop shows all.
+ */
+export function suggestionRowLimit(input: { phone: boolean; placement: 'above' | 'below'; total: number }): number {
+  const total = Math.max(0, Math.floor(Number.isFinite(input.total) ? input.total : 0));
+  if (!input.phone) return total;
+  return Math.min(total, input.placement === 'below' ? 2 : 3);
+}
+
+/**
+ * The shell forces the bars back (a sheet, dialog or drawer closes) and counts it in
+ * SuiteAppProps.chromeEpoch. If People's own controller still says hidden, the next scroll down
+ * would change nothing. When the epoch moves from one number to another, return a fresh controller
+ * state; otherwise return the same object, so an ordinary re-render never resets a scroll in progress.
+ * The caller reports nothing: the shell is already showing the bars.
+ */
+export function rebaseOnChromeEpoch(input: {
+  seen: number | undefined;
+  current: number | undefined;
+  state: ScrollChromeState;
+}): { seen: number | undefined; state: ScrollChromeState; rebased: boolean } {
+  if (!chromeEpochChanged(input.seen, input.current)) {
+    // The first number we ever see is remembered without a reset.
+    return { seen: input.current ?? input.seen, state: input.state, rebased: false };
+  }
+  return { seen: input.current, state: createScrollChromeState(), rebased: true };
 }
 
 /**

@@ -679,6 +679,21 @@
     scroll-padding-bottom: 80px;
   }
 
+  /* Wave 67 (#540, #548): an empty list stacks the empty state right under the sticky header, so
+     its button could rest inside the pill band. While the empty state is shown, the scroller lays
+     out as a column and the empty state takes the space above the 80px end padding, centring its
+     content there. Rows keep their normal block layout: this applies only with an empty state. */
+  .qm-suite[data-module='mail'] .list-scroll:has(> .empty-state) {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .qm-suite[data-module='mail'] .list-scroll > .empty-state {
+    flex: 1 0 auto;
+    padding-top: 24px;
+    padding-bottom: 24px;
+  }
+
   /* One pager per width: the in-scroller copy on phones, the fixed footer elsewhere. */
   .qm-suite[data-module='mail'] .list > .list-foot {
     display: none;
