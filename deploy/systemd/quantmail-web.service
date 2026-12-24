@@ -1,0 +1,26 @@
+[Unit]
+Description=QuantMail Next.js web frontend (:4201)
+Documentation=https://quantmail.in
+After=network-online.target quantmail.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=quant
+Group=quant
+WorkingDirectory=/opt/quantmail-web/current
+Environment=NODE_ENV=production
+Environment=NEXT_TELEMETRY_DISABLED=1
+# The web app proxies /v1, /mcp and /health to the backend (apps/web/next.config.ts). It gets no
+# backend secrets, so /etc/quantmail/env is deliberately not loaded here.
+Environment=QUANTMAIL_API_ORIGIN=http://127.0.0.1:4200
+ExecStart=/usr/bin/node /opt/quantmail-web/current/node_modules/next/dist/bin/next start -p 4201 -H 127.0.0.1
+Restart=always
+RestartSec=3
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

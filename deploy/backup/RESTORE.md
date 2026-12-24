@@ -93,7 +93,7 @@ To set up a bucket from scratch (or check the current one):
 
    ```bash
    sudo install -d -m 0700 -o root -g root /etc/quantmail
-   sudo install -m 0600 -o root -g root /dev/null /etc/quantmail/backup.env
+   sudo test -f /etc/quantmail/backup.env || sudo install -m 0600 -o root -g root /dev/null /etc/quantmail/backup.env
    sudoedit /etc/quantmail/backup.env
    ```
 

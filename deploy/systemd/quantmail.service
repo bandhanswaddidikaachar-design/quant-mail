@@ -10,10 +10,12 @@ User=quant
 Group=quant
 WorkingDirectory=/opt/quantmail
 Environment=NODE_ENV=production
-Environment=HOST=0.0.0.0
+Environment=HOST=127.0.0.1
 Environment=PORT=4200
 Environment=QUANTMAIL_DB_PATH=/var/lib/quantmail/quantmail.sqlite
 Environment=QUANTMAIL_DATA_DIR=/var/lib/quantmail
+# Primary VM env file (root-owned 0600); optional so a missing file does not block boot.
+EnvironmentFile=-/etc/quantmail/env
 ExecStart=/usr/bin/node /opt/quantmail/dist/src/server.js
 Restart=always
 RestartSec=3

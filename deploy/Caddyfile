@@ -96,6 +96,10 @@ api.quantmail.in {
 		X-Powered-By "QuantMail API / QuantOS"
 		-Server
 	}
+	# Same limit as quantmail.in: 20 MB attachments plus base64 and JSON overhead.
+	request_body {
+		max_size 30MiB
+	}
 	reverse_proxy 127.0.0.1:4200 {
 		header_up Host {host}
 		header_up X-Real-IP {remote_host}
@@ -121,18 +125,9 @@ cooks.quantrinity.in {
 }
 
 :80 {
-	encode zstd gzip
-	handle /download/* {
-		root * /var/lib/quantmail/releases
-		uri strip_prefix /download
-		file_server
-	}
-	handle {
-		reverse_proxy 127.0.0.1:3008 {
-			header_up Host {host}
-			header_up X-Real-IP {remote_host}
-		}
-	}
+	# Unmatched plaintext Host: redirect to HTTPS. Never serve /var/lib/quantmail/releases or
+	# proxy to the legacy backend on :3008 from here.
+	redir https://{host}{uri} permanent
 }
 
 # MX host: Caddy only issues the TLS certificate used by inbound SMTP STARTTLS.

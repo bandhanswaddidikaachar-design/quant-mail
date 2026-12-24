@@ -3,6 +3,7 @@ Description=QuantMail nightly SQLite backup
 Documentation=file:///opt/quantmail/deploy/backup/RESTORE.md
 After=local-fs.target network-online.target
 Wants=network-online.target
+RequiresMountsFor=/var/lib/quantmail
 
 [Service]
 Type=oneshot

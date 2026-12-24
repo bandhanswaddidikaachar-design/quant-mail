@@ -9,6 +9,7 @@ on:
       - 'apps/web/**'
       - 'package.json'
       - 'Dockerfile'
+      - 'deploy/**'
       - '.github/workflows/deploy-oci.yml'
   workflow_dispatch:
     inputs:
@@ -226,6 +227,7 @@ jobs:
               sudo install -m 0644 /opt/quantmail/deploy/systemd/quantmail-backup.timer /etc/systemd/system/quantmail-backup.timer
               sudo systemctl daemon-reload
               sudo systemctl enable --now quantmail-backup.timer
+              sudo systemctl is-active --quiet quantmail-backup.timer || { echo 'ERROR: quantmail-backup.timer is not active'; exit 1; }
             fi
 
             # /etc/caddy/Caddyfile is shared with other sites on this VM (web app on :4201,
@@ -264,6 +266,19 @@ jobs:
             rm -f /tmp/quantmail-web-src.tar.gz
             sudo chown -R $SSH_USER:$SSH_USER \"\$REL_DIR\"
 
+            # Unit for the Next.js web frontend (:4201), tracked in deploy/systemd. It is installed
+            # only when the VM has none, so a working hand-made unit is never overwritten.
+            if [ -f /opt/quantmail/deploy/systemd/quantmail-web.service ]; then
+              if [ ! -f /etc/systemd/system/quantmail-web.service ]; then
+                sudo install -m 0644 /opt/quantmail/deploy/systemd/quantmail-web.service /etc/systemd/system/quantmail-web.service
+                sudo systemctl daemon-reload
+                echo 'Installed quantmail-web.service from deploy/systemd.'
+              elif ! sudo cmp -s /opt/quantmail/deploy/systemd/quantmail-web.service /etc/systemd/system/quantmail-web.service; then
+                echo 'NOTE: /etc/systemd/system/quantmail-web.service differs from deploy/systemd/quantmail-web.service; leaving the VM unit as is.'
+              fi
+              sudo systemctl enable quantmail-web.service
+            fi
+
             npm --prefix \"\$REL_DIR\" ci --no-audit --no-fund
             NODE_OPTIONS=\"--max-old-space-size=1536\" npm --prefix \"\$REL_DIR\" run build
 
@@ -292,7 +307,7 @@ jobs:
               exit 1
             fi
 
-            ls -1dt /opt/quantmail-web/releases/* 2>/dev/null | tail -n +4 | xargs -r sudo rm -rf --
+            find /opt/quantmail-web/releases -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +4 | cut -d' ' -f2- | xargs -r sudo rm -rf --
           "
 
       # Off-VM backup settings for quantmail-backup.service (deploy/backup/RESTORE.md). Secrets go
