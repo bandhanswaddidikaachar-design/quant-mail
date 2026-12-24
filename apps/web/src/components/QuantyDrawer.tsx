@@ -322,7 +322,9 @@ function QuantyConversation({
   const addStoppedNote = useCallback(
     () => setTurns((cur) => [
       ...cur,
-      { id: nextQuantyTurnId(), role: 'assistant', content: 'Stopped. Nothing was changed.', error: true, stopped: true },
+      // Stop only ends this client's wait. The server may still finish the turn, so never
+      // promise cancellation or rollback here.
+      { id: nextQuantyTurnId(), role: 'assistant', content: 'Stopped waiting. Quanty may still finish this request.', error: true, stopped: true },
     ]),
     [setTurns],
   );
@@ -940,7 +942,7 @@ function QuantyConversation({
                     <span className="qm-thinking-dot" aria-hidden />
                     <span className="qm-thinking-dot" aria-hidden />
                     <span className="qm-thinking-dot" aria-hidden />
-                    <span>Checking your workspace…</span>
+                    <span>Working on your request…</span>
                     <button type="button" className="btn sm qm-quanty-stop-inline" onClick={stopChat}>Stop</button>
                   </div>
                 </div>

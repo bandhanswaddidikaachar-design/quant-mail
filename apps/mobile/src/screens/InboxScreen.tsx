@@ -94,6 +94,7 @@ import { canSyncAccount, mapAccount } from '../lib/account-mapping';
 import { needsReconnect } from '../lib/api-settings';
 import { createInboxRefresh, type RefreshReason } from '../lib/inbox-refresh';
 import { inboxSelectionBackAction } from '../lib/inbox-selection-back';
+import { BOTTOM_SCRIM_BANDS, headerCaptionLines, inboxChromeLockedVisible } from '../lib/inbox-chrome';
 import { inboxEmptyLayout, selectedFolderColors } from '../lib/inbox-presentation';
 import { sendMail } from '../lib/api-compose';
 import {
@@ -421,7 +422,11 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const scope = scopeFor(activeAccountId);
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
-  const scrollHandlers = useTabScrollChrome(chromeLocked, scope);
+  // The Inbox list never retracts the header, chips, search pill or tab bar (lib/inbox-chrome.ts).
+  // Chrome never retracts here, so the list needs no JS onScroll/onLayout/onContentSizeChange handlers
+  // (they only fed the hide logic and cost a JS event every 16 ms while scrolling). The hook still
+  // resets the shared chrome state on focus and keyboard changes.
+  useTabScrollChrome(inboxChromeLockedVisible(chromeLocked), scope);
 
   useEffect(() => {
     if (!route?.params?.openQuanty) return;
@@ -1600,11 +1605,15 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
               ) : null}
               <ChevronDown size={16} color={colors.headerTextSecondary} />
             </View>
-            <Text style={styles.accountCaption} numberOfLines={1}>
-              {[activeAccount?.email ?? 'QuantMail', offlineMode ? 'Offline' : updatedCaption(lastLoadedAt, Math.max(clock, lastLoadedAt ?? 0))]
-                .filter(Boolean)
-                .join(' \u00b7 ')}
-            </Text>
+            {headerCaptionLines(
+              rn.Dimensions.get('window').width,
+              activeAccount?.email ?? 'QuantMail',
+              offlineMode ? 'Offline' : updatedCaption(lastLoadedAt, Math.max(clock, lastLoadedAt ?? 0)),
+            ).map((line, index) => (
+              <Text key={index} style={styles.accountCaption} numberOfLines={1}>
+                {line}
+              </Text>
+            ))}
           </TouchableOpacity>
 
           <View style={styles.flexFill} />
@@ -2078,7 +2087,6 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             </View>
           ) : null
         }
-        {...scrollHandlers}
         onEndReached={() => void loadMore()}
         onEndReachedThreshold={0.4}
         // Label chips, dynamic type, dates and drafts vary in height: keep FlatList's measured layout.
@@ -2151,6 +2159,29 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
               <Text style={styles.undoAction}>Undo</Text>
             </TouchableOpacity>
           ) : null}
+        </View>
+      ) : null}
+
+      {!isSelectionMode && !searchActive ? (
+        <View
+          pointerEvents="none"
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            bottom: tabBarHeight,
+            height: barHeight + 2 * spacing.md,
+            zIndex: 9,
+          }}
+        >
+          {BOTTOM_SCRIM_BANDS.map((band, index) => (
+            <View
+              key={index}
+              style={{ flex: band.heightShare, backgroundColor: colors.background, opacity: band.opacity }}
+            />
+          ))}
         </View>
       ) : null}
 

@@ -4,6 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from './sqlite-pragmas.js';
 import { RouteError, badRequest, conflict, notFound } from './route-context.js';
 
 // ---------------------------------------------------------------------------
@@ -834,7 +835,7 @@ export class PeopleStore {
     this.db = new DatabaseSync(options.dbPath ?? ':memory:');
     this.clock = options.now ?? (() => new Date());
     this.db.exec('PRAGMA foreign_keys = ON;');
-    if ((options.dbPath ?? ':memory:') !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL;');
+    configureSqliteConnection(this.db, options.dbPath);
     this.db.exec(SCHEMA_SQL);
   }
 

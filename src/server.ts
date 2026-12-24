@@ -115,7 +115,9 @@ import { createPeopleRoutes } from './people-routes.js';
 import { createFilesRoutes } from './files-routes.js';
 import { createMailRulesRoutes } from './mail-rules.js';
 import { createSearchRoutes } from './search-routes.js';
+import { registerDriveRoutes } from './drive/index.js';
 import { IdempotencyError, IdempotencyStore, hashIdempotentRequest, normalizeIdempotencyKey } from './idempotency.js';
+import { SendRateLimitError, createSendRateLimiter, parseSendLimit, type SendRateLimiterOptions } from './send-rate-limit.js';
 import { WebhookReplayCache, WebhookReplayError } from './webhook-replay.js';
 import {
   McpToolError,
@@ -370,6 +372,17 @@ export interface QuantMailServerDeps {
    */
   requireAuth?: boolean;
   requireApprovalGrant?: boolean;
+  /**
+   * Per-owner outbound send quota. Defaults to QUANTMAIL_SEND_LIMIT_PER_HOUR (60) and
+   * QUANTMAIL_SEND_LIMIT_PER_DAY (300). Applies to POST /v1/mail/send, /v1/emails, /v1/emails/batch
+   * and the MCP mail_send tool.
+   */
+  sendLimits?: SendRateLimiterOptions;
+  /**
+   * Separate per-owner quota for mail the server sends for the owner (rule forwards, auto-replies).
+   * Defaults to QUANTMAIL_SYSTEM_SEND_LIMIT_PER_HOUR (100) and QUANTMAIL_SYSTEM_SEND_LIMIT_PER_DAY (500).
+   */
+  systemSendLimits?: SendRateLimiterOptions;
   smtpInbound?: { enabled?: boolean };
   /**
    * Quant ID OIDC provider at /oidc (ADR-024). Off unless this is an options object or
@@ -1085,6 +1098,35 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   const accountSync = deps.accountSync ?? new MultiAccountSyncEngine({ masterKey: vaultKey, fetchImpl: deps.accountFetch });
   const inbox = deps.inbox ?? new SmartInboxEngine();
 
+  // Per-owner outbound quota for mail the user sends (POST /v1/mail/send, /v1/emails, /v1/emails/batch,
+  // MCP mail_send). Reserved inside runIdempotentSend's send callback, so an idempotent replay (which
+  // sends nothing) never counts, and refunded when the send throws.
+  const sendLimiter = createSendRateLimiter({
+    perHour: parseSendLimit(deps.sendLimits?.perHour ?? process.env['QUANTMAIL_SEND_LIMIT_PER_HOUR'], 60),
+    perDay: parseSendLimit(deps.sendLimits?.perDay ?? process.env['QUANTMAIL_SEND_LIMIT_PER_DAY'], 300),
+    ...(deps.sendLimits?.now ? { now: deps.sendLimits.now } : {}),
+  });
+  const reserveSend = (ownerId: string, units = 1): { refund: (units?: number) => void } => {
+    const quota = sendLimiter.consume(ownerId, units);
+    if (!quota.ok) throw new SendRateLimitError(quota.retryAfterSeconds, quota.window, quota.max);
+    return quota;
+  };
+  // Separate, higher quota for mail the server sends on the owner's behalf (rule forwards and
+  // auto-replies). Over quota the auto-send is dropped with a warning; inbound delivery is never failed.
+  const systemSendLimiter = createSendRateLimiter({
+    perHour: parseSendLimit(deps.systemSendLimits?.perHour ?? process.env['QUANTMAIL_SYSTEM_SEND_LIMIT_PER_HOUR'], 100),
+    perDay: parseSendLimit(deps.systemSendLimits?.perDay ?? process.env['QUANTMAIL_SYSTEM_SEND_LIMIT_PER_DAY'], 500),
+    ...(deps.systemSendLimits?.now ? { now: deps.systemSendLimits.now } : {}),
+  });
+  const reserveSystemSend = (ownerId: string, kind: 'auto-reply' | 'rule forward', units = 1) => {
+    const quota = systemSendLimiter.consume(ownerId, units);
+    if (quota.ok) return quota;
+    console.warn(
+      `[quant-mail] ${kind} dropped for owner ${ownerId}: system send limit reached (${quota.max} per ${quota.window}), retry in ${quota.retryAfterSeconds}s`,
+    );
+    return null;
+  };
+
   // Blocked senders (Settings > Blocked) drop inbound mail at ingest; linked
   // external accounts send through their own transport instead of the platform relay.
   // Injected test doubles may not implement these hooks, so each is optional.
@@ -1182,8 +1224,20 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         if (!text?.trim()) text = ar.internalMessage || ar.externalMessage;
         if (!text?.trim()) return;
-        if (!userDataStore.claimAutoReply(message.ownerId, sender)) return;
-        const identity = resolveOutboundIdentity({ ownerId: message.ownerId, accountId: message.accountId });
+        // System quota first, so a dropped reply does not consume the one-reply-per-sender claim.
+        const quota = reserveSystemSend(message.ownerId, 'auto-reply');
+        if (!quota) return;
+        if (!userDataStore.claimAutoReply(message.ownerId, sender)) {
+          quota.refund();
+          return;
+        }
+        let identity: { accountId: string; from: string };
+        try {
+          identity = resolveOutboundIdentity({ ownerId: message.ownerId, accountId: message.accountId });
+        } catch (error) {
+          quota.refund();
+          throw error;
+        }
         void inbox
           .queueOrSendEmail(
             {
@@ -1199,6 +1253,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             moxClient,
           )
           .catch((error: unknown) => {
+            quota.refund();
             console.error(`[quant-mail] auto-reply failed: ${error instanceof Error ? error.message : String(error)}`);
           });
       } catch (error) {
@@ -1341,6 +1396,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       createdAt: row.createdAt,
     };
   };
+
+  /** A sqlite thread row as a list item (no messages), for the sqlite-backed list responses. */
+  const sqlThreadToListItem = (st: SqliteThreadRecord): MailThreadSummary => ({
+    threadId: st.threadId,
+    ownerId: st.ownerId,
+    accountIds: st.accountIds,
+    subject: st.subject,
+    snippet: st.snippet,
+    participants: st.participants,
+    primarySender: st.primarySender,
+    folder: st.folder as any,
+    category: st.category as any,
+    focus: st.focus as any,
+    unread: Boolean(st.unread),
+    flagged: Boolean(st.flagged),
+    highestPhishingRiskScore: st.highestPhishingRisk,
+    phishingVerdict: st.phishingVerdict as any,
+    messageCount: st.messageCount,
+    lastMessageAt: st.lastMessageAt,
+    hasAttachments: st.hasAttachments === true,
+    messages: [],
+  });
 
   const recordToThread = (row: SqliteThreadRecord, messages: StoredMailMessage[]): MailThreadSummary => ({
     threadId: row.threadId,
@@ -2431,8 +2508,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     dbPath: domainDbPath('mail-rules.sqlite', dbPath, domainDataDir, join, dirname),
     inbox,
     forward: async (input) => {
-      const identity = resolveOutboundIdentity({ ownerId: input.ownerId });
-      await inbox.queueOrSendEmail({ ...input, accountId: identity.accountId, from: identity.from }, moxClient);
+      // Counted per recipient. Over quota the forward is dropped (logged); the inbound message is unaffected.
+      const quota = reserveSystemSend(input.ownerId, 'rule forward', Math.max(1, input.to.length));
+      if (!quota) return;
+      try {
+        const identity = resolveOutboundIdentity({ ownerId: input.ownerId });
+        await inbox.queueOrSendEmail({ ...input, accountId: identity.accountId, from: identity.from }, moxClient);
+      } catch (error) {
+        quota.refund();
+        throw error;
+      }
     },
     selfAddresses: (ownerId) => {
       const out = accountSync.listAccounts(ownerId).map((account) => account.email.toLowerCase());
@@ -2450,8 +2535,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     calendarDbPath: domainDbPath('calendar.sqlite', dbPath, domainDataDir, join, dirname),
     peopleDbPath: domainDbPath('people.sqlite', dbPath, domainDataDir, join, dirname),
   });
-  const domainRoutes: DomainRoutes[] = [calendarRoutes, peopleRoutes, filesRoutes, rulesRoutes, searchRoutes];
-  const DOMAIN_PATH = /^\/v1\/(calendar|people|files|search|mail\/rules)(\/|$)/;
+  const driveRoutes = registerDriveRoutes({ mailDbPath: dbPath, dataDir: domainDataDir });
+  const domainRoutes: DomainRoutes[] = [calendarRoutes, peopleRoutes, filesRoutes, rulesRoutes, searchRoutes, driveRoutes];
+  const DOMAIN_PATH = /^\/v1\/(calendar|people|files|search|drive|mail\/rules)(\/|$)/;
 
   const readJsonObject = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
     const body = parseJsonBuffer<unknown>(await readRawBody(req));
@@ -4045,6 +4131,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         ensureOwnerLoaded,
         ensureThreadLoaded,
         resolveOutboundIdentity,
+        reserveSend,
         getProfileSummary: (oid: string) => {
           const user = getUserById(oid);
           const accounts = accountSync.listAccounts(oid).map((a) => ({
@@ -4657,6 +4744,54 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           ...(pinnedFilter ? { pinned: true } : {}),
           ...(mentionNeedles ? { mentions: mentionNeedles } : {}),
         };
+        // Opt-in keyset paging (`cursor`, or `paging=keyset` to start a walk). It is served from the
+        // sqlite store only, so an offset page and a keyset cursor can never be mixed: the default
+        // response (in-memory, offset paging) never carries `nextCursor`, and `offset` is ignored here.
+        const cursorParam = parsedUrl.searchParams.get('cursor')?.trim() || undefined;
+        if (cursorParam !== undefined || parsedUrl.searchParams.get('paging') === 'keyset') {
+          if (!sqliteStore || !ownerId) {
+            throw new QuantMailServerError('INVALID_PAGINATION', 'Cursor paging is not available for this request', 400);
+          }
+          const sqlFilters = {
+            ownerId,
+            ...(accountId ? { accountId } : {}),
+            folder: folderParam,
+            ...(excludeFolders.length > 0 ? { excludeFolders } : {}),
+            category: categoryParam,
+            flaggedOnly,
+            q,
+            ...(unreadFilter ? { unreadOnly: true } : {}),
+            ...(hasAttachmentsFilter ? { hasAttachments: true } : {}),
+            ...(label ? { label } : {}),
+            ...(pinnedFilter ? { pinned: true } : {}),
+            ...(mentionNeedles ? { mentions: mentionNeedles } : {}),
+          };
+          let page: ReturnType<typeof sqliteStore.listThreadsPage>;
+          try {
+            page = sqliteStore.listThreadsPage({
+              ...sqlFilters,
+              focus: focusParam,
+              ...(limit !== undefined ? { limit } : {}),
+              ...(cursorParam ? { cursor: cursorParam } : {}),
+            });
+          } catch (error) {
+            if (error instanceof SqliteStoreError && error.code === 'INVALID_CURSOR') {
+              throw new QuantMailServerError('INVALID_PAGINATION', 'cursor is invalid', 400);
+            }
+            throw error;
+          }
+          sendJson(res, 200, {
+            threads: page.threads.map(sqlThreadToListItem),
+            total: sqliteStore.countThreads({ ...sqlFilters, focus: focusParam }),
+            focusCounts:
+              typeof sqliteStore.countThreadsByFocus === 'function'
+                ? sqliteStore.countThreadsByFocus(sqlFilters)
+                : { all: page.threads.length, focused: 0, other: 0 },
+            nextCursor: page.nextCursor,
+          });
+          return;
+        }
+
         let threads = inbox.listThreads({ ...threadFilters, limit, offset });
         let total =
           ownerId && typeof inbox.countThreads === 'function'
@@ -4672,6 +4807,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           try {
             const sqlThreads = sqliteStore.listThreads({
               ownerId,
+              ...(accountId ? { accountId } : {}),
               folder: folderParam as any,
               ...(excludeFolders.length > 0 ? { excludeFolders } : {}),
               category: categoryParam as any,
@@ -4683,32 +4819,17 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
               ...(label ? { label } : {}),
               ...(pinnedFilter ? { pinned: true } : {}),
               ...(mentionNeedles ? { mentions: mentionNeedles } : {}),
+              // The client's explicit limit/offset apply to this fallback too (they used to be dropped).
+              ...(limit !== undefined ? { limit } : {}),
+              ...(offset !== undefined ? { offset } : {}),
             } as any);
             if (sqlThreads.length > 0) {
-              threads = sqlThreads.map((st) => ({
-                threadId: st.threadId,
-                ownerId: st.ownerId,
-                accountIds: st.accountIds,
-                subject: st.subject,
-                snippet: st.snippet,
-                participants: st.participants,
-                primarySender: st.primarySender,
-                folder: st.folder as any,
-                category: st.category as any,
-                focus: st.focus as any,
-                unread: Boolean(st.unread),
-                flagged: Boolean(st.flagged),
-                highestPhishingRiskScore: st.highestPhishingRisk,
-                phishingVerdict: st.phishingVerdict as any,
-                messageCount: st.messageCount,
-                lastMessageAt: st.lastMessageAt,
-                hasAttachments: st.hasAttachments === true,
-                messages: [],
-              }));
+              threads = sqlThreads.map(sqlThreadToListItem);
               total = threads.length;
               if (typeof sqliteStore.countThreadsByFocus === 'function') {
                 focusCounts = sqliteStore.countThreadsByFocus({
                   ownerId,
+                  ...(accountId ? { accountId } : {}),
                   folder: folderParam as any,
                   ...(excludeFolders.length > 0 ? { excludeFolders } : {}),
                   category: categoryParam as any,
@@ -4741,6 +4862,48 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const thread = inbox.getThread(threadId, ownerId);
         if (!thread) {
           throw new QuantMailServerError('THREAD_NOT_FOUND', `Thread '${threadId}' not found`, 404);
+        }
+
+        // Opt-in message paging (`messageLimit` and/or `messageCursor`). Without either, the full
+        // thread is returned exactly as before. A page is read from the sqlite store, so a cursor
+        // from one store is never applied to another: without a persisted copy it is a 400.
+        const rawMessageLimit = parsedUrl.searchParams.get('messageLimit');
+        const messageCursor = parsedUrl.searchParams.get('messageCursor')?.trim() || undefined;
+        const wantsMessagePaging = (rawMessageLimit !== null && rawMessageLimit.trim() !== '') || messageCursor !== undefined;
+        if (wantsMessagePaging) {
+          let messageLimit: number | undefined;
+          if (rawMessageLimit !== null && rawMessageLimit.trim() !== '') {
+            messageLimit = Number(rawMessageLimit);
+            if (!Number.isInteger(messageLimit) || messageLimit < 1 || messageLimit > 1000) {
+              throw new QuantMailServerError('INVALID_PAGINATION', 'messageLimit must be an integer between 1 and 1000', 400);
+            }
+          }
+          const row = sqliteStore?.getThread(threadId);
+          if (!sqliteStore || !row || row.ownerId !== thread.ownerId) {
+            if (messageCursor !== undefined) {
+              throw new QuantMailServerError('INVALID_PAGINATION', 'messageCursor is not available for this thread', 400);
+            }
+            // Nothing persisted to page through: the whole thread is already the complete answer.
+            sendJson(res, 200, { thread, messagesNextCursor: null });
+            return;
+          }
+          let page: ReturnType<typeof sqliteStore.listMessagesByThreadPage>;
+          try {
+            page = sqliteStore.listMessagesByThreadPage(threadId, {
+              ...(messageLimit !== undefined ? { limit: messageLimit } : {}),
+              ...(messageCursor ? { cursor: messageCursor } : {}),
+            });
+          } catch (error) {
+            if (error instanceof SqliteStoreError && error.code === 'INVALID_CURSOR') {
+              throw new QuantMailServerError('INVALID_PAGINATION', 'messageCursor is invalid', 400);
+            }
+            throw error;
+          }
+          sendJson(res, 200, {
+            thread: { ...thread, messages: page.messages.map((m) => recordToMessage(m, row)) },
+            messagesNextCursor: page.nextCursor,
+          });
+          return;
         }
         sendJson(res, 200, { thread });
         return;
@@ -5186,6 +5349,23 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           })),
         );
 
+        // Everything that can still reject the request with a 400 runs before the quota is reserved.
+        const importance = parseMailImportance(body.importance);
+        let undoDelay: number | undefined;
+        if (body.undoSendSeconds !== undefined && body.undoSendSeconds !== null) {
+          undoDelay = Number(body.undoSendSeconds);
+          if (!Number.isInteger(undoDelay) || undoDelay < 1 || undoDelay > 60) {
+            throw new QuantMailServerError('INVALID_UNDO_WINDOW', 'undoSendSeconds must be an integer between 1 and 60', 400);
+          }
+          if (body.scheduledAt) {
+            throw new QuantMailServerError('INVALID_UNDO_WINDOW', 'undoSendSeconds cannot be combined with scheduledAt', 400);
+          }
+        }
+
+        // Per-owner send quota (429 + Retry-After). Reached only for a request that would send, so
+        // approval failures, validation errors and idempotent replays do not use any of it.
+        const quota = reserveSend(ownerId);
+
         const sendInput = {
           ownerId,
           accountId: identity.accountId,
@@ -5201,20 +5381,20 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           draftId: body.draftId,
           attachments: Array.isArray(body.attachments) && body.attachments.length > 0 ? body.attachments : undefined,
           approvalGrantId: body.approvalGrantId,
-          importance: parseMailImportance(body.importance),
+          importance,
         };
 
         // Undo send: hold the message for N seconds; the client cancels with
         // POST /v1/mail/send/:jobId/undo. A timer dispatches it as soon as it is due.
-        if (body.undoSendSeconds !== undefined && body.undoSendSeconds !== null) {
-          const delay = Number(body.undoSendSeconds);
-          if (!Number.isInteger(delay) || delay < 1 || delay > 60) {
-            throw new QuantMailServerError('INVALID_UNDO_WINDOW', 'undoSendSeconds must be an integer between 1 and 60', 400);
+        if (undoDelay !== undefined) {
+          const delay = undoDelay;
+          let pending: Awaited<ReturnType<typeof inbox.createPendingSend>>;
+          try {
+            pending = await inbox.createPendingSend(ownerId, sendInput, { delaySeconds: delay });
+          } catch (error) {
+            quota.refund();
+            throw error;
           }
-          if (body.scheduledAt) {
-            throw new QuantMailServerError('INVALID_UNDO_WINDOW', 'undoSendSeconds cannot be combined with scheduledAt', 400);
-          }
-          const pending = await inbox.createPendingSend(ownerId, sendInput, { delaySeconds: delay });
           if (body.approvalGrantId) {
             approvalGrants.consumeGrant(body.approvalGrantId);
           }
@@ -5227,7 +5407,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           return { statusCode: 202, body: pending };
         }
 
-        const result = await inbox.queueOrSendEmail({ ...sendInput, scheduledAt: body.scheduledAt }, moxClient);
+        let result: Awaited<ReturnType<typeof inbox.queueOrSendEmail>>;
+        try {
+          result = await inbox.queueOrSendEmail({ ...sendInput, scheduledAt: body.scheduledAt }, moxClient);
+        } catch (error) {
+          quota.refund();
+          throw error;
+        }
 
         if (body.approvalGrantId) {
           approvalGrants.consumeGrant(body.approvalGrantId);
@@ -5413,13 +5599,21 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
 
         const idempotencyKey = normalizeIdempotencyKey(req.headers['idempotency-key'], body.idempotencyKey);
-        await runIdempotentSend(res, { ownerId, route: 'POST /v1/emails', key: idempotencyKey, body }, async () => ({
-          statusCode: 201,
-          body: await developerApi.sendTransactionalEmail(body, moxClient, {
-            ownerId,
-            apiKey: authenticatedApiKey,
-          }),
-        }));
+        await runIdempotentSend(res, { ownerId, route: 'POST /v1/emails', key: idempotencyKey, body }, async () => {
+          const quota = reserveSend(ownerId);
+          try {
+            return {
+              statusCode: 201,
+              body: await developerApi.sendTransactionalEmail(body, moxClient, {
+                ownerId,
+                apiKey: authenticatedApiKey,
+              }),
+            };
+          } catch (error) {
+            quota.refund();
+            throw error;
+          }
+        });
         return;
       }
 
@@ -5448,19 +5642,36 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         await runIdempotentSend(
           res,
           { ownerId, route: 'POST /v1/emails/batch', key: idempotencyKey, body },
-          async ({ priorProgress, recordProgress }) => ({
-            statusCode: 201,
-            body: {
-              // Each sent item is recorded under the key before the next one starts, so a retry
-              // after a failure at item N sends only items N..end.
-              data: await developerApi.sendBatchEmails(emailList, moxClient, {
-                ownerId,
-                apiKey: authenticatedApiKey,
-                startResults: priorProgress as ResendEmailResult[],
-                onResult: recordProgress,
-              }),
-            },
-          }),
+          async ({ priorProgress, recordProgress }) => {
+            // Items an earlier attempt already sent (priorProgress) were counted then; only the
+            // rest is reserved now, and items that were not sent when a failure stops the batch
+            // are given back.
+            const alreadySent = Math.min(priorProgress.length, emailList.length);
+            const pendingItems = emailList.length - alreadySent;
+            const quota = reserveSend(ownerId, pendingItems);
+            let sentNow = 0;
+            try {
+              return {
+                statusCode: 201,
+                body: {
+                  // Each sent item is recorded under the key before the next one starts, so a retry
+                  // after a failure at item N sends only items N..end.
+                  data: await developerApi.sendBatchEmails(emailList, moxClient, {
+                    ownerId,
+                    apiKey: authenticatedApiKey,
+                    startResults: priorProgress as ResendEmailResult[],
+                    onResult: (results) => {
+                      sentNow = Math.max(0, results.length - alreadySent);
+                      recordProgress(results);
+                    },
+                  }),
+                },
+              };
+            } catch (error) {
+              quota.refund(pendingItems - sentNow);
+              throw error;
+            }
+          },
         );
         return;
       }
@@ -5741,6 +5952,17 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         },
       });
     } catch (error) {
+      if (error instanceof SendRateLimitError) {
+        sendJson(
+          res,
+          429,
+          {
+            error: { code: error.code, message: error.message, retryAfterSeconds: error.retryAfterSeconds },
+          },
+          { 'retry-after': String(error.retryAfterSeconds) },
+        );
+        return;
+      }
       if (error instanceof UserDataError || error instanceof RouteError) {
         sendJson(res, error.status, { error: { code: error.code, message: error.message } });
         return;

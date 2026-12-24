@@ -87,6 +87,12 @@ export interface McpExecutionDeps {
     accountId: string;
     from: string;
   };
+  /**
+   * Reserves outbound send quota for the owner before mail_send sends. Throws (a 429-style
+   * error) when over quota. The returned `refund` gives the unit back if the send fails.
+   * Optional so embedders and tests that build McpExecutionDeps by hand are not metered.
+   */
+  reserveSend?: (ownerId: string, units?: number) => { refund: (units?: number) => void };
   getProfileSummary: (ownerId: string) => {
     id: string;
     email?: string;
@@ -696,6 +702,8 @@ export async function executeQuantMailMcpTool(
       accountId: asString(args['accountId']),
       from: asString(args['from']),
     });
+    // Per-owner send quota, after the approval check so a refused or unapproved call uses none.
+    const quota = deps.reserveSend?.(pinnedOwnerId);
     const sendInput: SendMailInput = {
       ownerId: pinnedOwnerId,
       accountId: identity.accountId,
@@ -712,7 +720,10 @@ export async function executeQuantMailMcpTool(
       scheduledAt: asString(args['scheduledAt']),
       approvalGrantId: check.grant.approvalGrantId,
     };
-    const result = await deps.inbox.queueOrSendEmail(sendInput, deps.moxClient);
+    const result = await deps.inbox.queueOrSendEmail(sendInput, deps.moxClient).catch((error: unknown) => {
+      quota?.refund();
+      throw error;
+    });
     deps.approvalGrants.consumeGrant(check.grant.approvalGrantId);
     return {
       ok: true,

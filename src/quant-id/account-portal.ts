@@ -17,6 +17,7 @@ import {
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from '../sqlite-pragmas.js';
 
 import type { TotpStore } from './totp.js';
 
@@ -392,9 +393,9 @@ CREATE INDEX IF NOT EXISTS idx_portal_activity_account ON quantid_portal_activit
 
 function openPortalDb(dataDir: string): DatabaseSync {
   mkdirSync(dataDir, { recursive: true });
-  const db = new DatabaseSync(join(dataDir, PORTAL_DB_NAME));
-  db.exec('PRAGMA busy_timeout = 5000;');
-  db.exec('PRAGMA journal_mode = WAL;');
+  const path = join(dataDir, PORTAL_DB_NAME);
+  const db = new DatabaseSync(path);
+  configureSqliteConnection(db, path);
   db.exec(PORTAL_SCHEMA);
   return db;
 }

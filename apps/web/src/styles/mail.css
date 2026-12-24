@@ -575,23 +575,39 @@
     align-items: flex-start;
   }
 
-  .mail-phone-title-text {
+  /* Native Inbox header: folder icon, title, chevron, then the account and update line below. */
+  .mail-phone-title-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     max-width: 100%;
+    min-width: 0;
+  }
+
+  .mail-phone-title-icon {
+    flex: none;
+    color: var(--text);
+  }
+
+  .mail-phone-title-text {
+    min-width: 0;
     margin: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 20px;
+    font-size: 22px;
     font-weight: 700;
     letter-spacing: -0.015em;
   }
 
+  /* Chevron only. The 44px target extends past the glyph, so the title row keeps its height. */
   .mail-phone-folders {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    max-width: 100%;
-    min-height: 28px;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    margin: -8px -6px -8px -4px;
     padding: 0;
     border: 0;
     background: transparent;
@@ -604,7 +620,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 12px;
+    font-size: 13px;
     color: var(--muted);
   }
 
@@ -636,22 +652,69 @@
 
   .mail-phone-chip {
     flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
     min-height: 44px;
-    padding: 0 14px;
-    border: 1px solid var(--border);
+    padding: 0 16px;
+    border: 1.5px solid var(--text-secondary, var(--muted));
     border-radius: 999px;
     background: transparent;
     color: var(--text);
     font: inherit;
-    font-size: 13px;
+    font-size: 15px;
     font-weight: 600;
     white-space: nowrap;
+  }
+
+  .mail-phone-chip svg {
+    flex: none;
+  }
+
+  /* Right-edge fade that says the row scrolls sideways. It is driven by the row's own scroll position
+     (scroll-driven animation, see --chips-fade-end below the phone block) and is 0 wherever that is
+     unsupported or the row does not overflow, so the last chip is never dimmed when fully visible. */
+  @supports (animation-timeline: scroll()) {
+    .mail-phone-chips {
+      -webkit-mask-image: linear-gradient(to right, #000 calc(100% - var(--chips-fade-end)), transparent);
+      mask-image: linear-gradient(to right, #000 calc(100% - var(--chips-fade-end)), transparent);
+      animation: chips-fade-end linear both;
+      animation-timeline: scroll(self inline);
+    }
+  }
+
+  /* The unread dot sits in the left gutter, clear of the avatar, without the ring that touched it. */
+  .list-scroll .thread-row > .unread-dot {
+    left: 4px;
+    box-shadow: none;
   }
 
   .mail-phone-chip[aria-pressed='true'] {
     background: var(--brand);
     border-color: var(--brand);
     color: var(--brand-text);
+  }
+
+  /* All / Focused / Other as in the native Inbox: an outlined pill, the selected segment filled. */
+  .focus-filter-bar .focus-tab[aria-selected='true'] {
+    background: var(--text);
+    border-color: transparent;
+    color: var(--obsidian);
+    box-shadow: none;
+  }
+
+  .focus-filter-bar .focus-tab[aria-selected='true'] .focus-tab-count {
+    background: color-mix(in srgb, var(--obsidian) 14%, transparent);
+    color: inherit;
+  }
+
+  /* The right-hand row control is an outline flag on phones, a star from 768px up. */
+  .thread-row .thread-star-star {
+    display: none;
+  }
+
+  .thread-row .thread-star-flag {
+    display: block;
   }
 
   /* Focused/Other scrolls sideways instead of squeezing next to Filter. */
@@ -2201,6 +2264,24 @@
   .search-chip {
     display: none;
   }
+}
+
+/* Fade length for the phone chips row (used only inside the phone block). It is 28px at scroll start,
+   0 at the end, so nothing is dimmed once the last chip is in view. */
+@property --chips-fade-end {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@keyframes chips-fade-end {
+  from { --chips-fade-end: 28px; }
+  to { --chips-fade-end: 0px; }
+}
+
+/* The phone-only flag glyph of the row control stays out of wider layouts. */
+.thread-star-flag {
+  display: none;
 }
 
 /* Phone mail header is phone-only; wider screens keep the top bar and the list title row.

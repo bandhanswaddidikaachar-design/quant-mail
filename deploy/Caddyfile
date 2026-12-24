@@ -40,8 +40,9 @@ quantmail.in, mail.quantrinity.in {
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
-		X-Frame-Options "SAMEORIGIN"
+		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"
 		X-Powered-By "QuantMail / QuantOS"
 		-Server
 	}
@@ -61,6 +62,10 @@ quantmail.in, mail.quantrinity.in {
 	# quantmail-web: API and protocol paths -> backend :4200
 	@qmapi path /v1/* /api/* /mcp /mcp/* /health /.well-known/*
 	handle @qmapi {
+		# Largest accepted API body: 20 MB of attachments plus base64 and JSON overhead.
+		request_body {
+			max_size 30MiB
+		}
 		reverse_proxy 127.0.0.1:4200 {
 			header_up Host {host}
 			header_up X-Real-IP {remote_host}
@@ -87,6 +92,7 @@ api.quantmail.in {
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()"
 		X-Powered-By "QuantMail API / QuantOS"
 		-Server
 	}

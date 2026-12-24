@@ -5,6 +5,7 @@
  * All times are unix seconds. Every query uses bound parameters.
  */
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { configureSqliteConnection } from './sqlite-pragmas.js';
 
 export interface SessionRecord {
   id: string;
@@ -170,8 +171,9 @@ export class AuthSecurityStore {
 
   constructor(path = ':memory:') {
     this.db = new DatabaseSync(path);
-    if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL');
-    this.db.exec('PRAGMA busy_timeout = 5000');
+    // FULL, not NORMAL: a session revocation or reset-token use must not come back after a power
+    // loss or OS crash.
+    configureSqliteConnection(this.db, path, { synchronous: 'FULL' });
     this.db.exec(SCHEMA);
   }
 

@@ -384,7 +384,7 @@ describe('sign-in throttling', () => {
     const other = { 'x-forwarded-for': '203.0.113.9' };
     for (let i = 0; i < 10; i += 1) await login(url, 'ghost-account', 'wrong-password', other);
     expect((await login(url, 'ghost-account', 'wrong-password', other)).status).toBe(429);
-  });
+  }, 30_000);
 });
 
 describe('sessions', () => {

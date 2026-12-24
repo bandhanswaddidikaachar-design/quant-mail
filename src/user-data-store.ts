@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from './sqlite-pragmas.js';
 import type { EmailTemplate, TemplateStore } from './email-templates.js';
 
 // ---------------------------------------------------------------------------
@@ -651,6 +652,7 @@ export class UserDataStore {
     this.db = new DatabaseSync(options.dbPath ?? ':memory:');
     this.clock = options.now ?? (() => new Date());
     this.db.exec('PRAGMA foreign_keys = ON;');
+    configureSqliteConnection(this.db, options.dbPath);
     this.db.exec(SCHEMA_SQL);
     this.migrateLabelColumns();
   }

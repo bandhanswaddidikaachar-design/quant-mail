@@ -1586,10 +1586,14 @@ export class SmartInboxEngine {
       results.push(thread);
     }
 
+    // Same order as the sqlite keyset (pinned DESC, last_message_at DESC, thread_id DESC), so the
+    // in-memory list is deterministic for same-second mail and agrees with sqlite paging.
     results.sort((x, y) => {
       const pin = (y.pinned === true ? 1 : 0) - (x.pinned === true ? 1 : 0);
       if (pin !== 0) return pin;
-      return Date.parse(y.lastMessageAt) - Date.parse(x.lastMessageAt);
+      const time = Date.parse(y.lastMessageAt) - Date.parse(x.lastMessageAt);
+      if (time !== 0) return time;
+      return x.threadId < y.threadId ? 1 : x.threadId > y.threadId ? -1 : 0;
     });
     return results;
   }

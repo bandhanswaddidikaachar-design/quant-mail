@@ -9,20 +9,16 @@ import {
   ArrowLeft,
   ArrowUp,
   Download,
-  File as FileIcon,
-  FileArchive,
-  FileImage,
-  FileSpreadsheet,
-  FileText,
+  ExternalLink,
   Mail,
   Paperclip,
-  Presentation,
   RefreshCw,
   Search,
   Send,
+  Upload,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   FILES_SORT_OPTIONS,
   canInlinePdf,
@@ -52,6 +48,16 @@ import {
   type FileOrder,
   type FileSort,
 } from '@/lib/api-files';
+import { filesFromDataTransfer } from '@/lib/api-drive';
+import DriveView, { useDriveController } from './DriveView';
+import { formatFileDate, kindIcon } from './file-icons';
+
+type FilesView = 'attachments' | 'drive';
+
+const VIEWS: { label: string; value: FilesView }[] = [
+  { label: 'Attachments', value: 'attachments' },
+  { label: 'My Drive', value: 'drive' },
+];
 
 const KIND_CHIPS: { label: string; kind: FileKind | undefined }[] = [
   { label: 'All', kind: undefined },
@@ -73,34 +79,15 @@ const SORT_LABELS: Record<FileSort, string> = { date: 'Date', name: 'Name', size
 /** Largest file Share will attach. Larger files fall back to a subject-only draft. */
 const MAX_SHARE_BYTES = 5 * 1024 * 1024;
 
-function kindIcon(kind: FileKind, size = 18): ReactElement {
-  switch (kind) {
-    case 'image':
-      return <FileImage size={size} />;
-    case 'pdf':
-      return <FileText size={size} />;
-    case 'document':
-      return <FileText size={size} />;
-    case 'spreadsheet':
-      return <FileSpreadsheet size={size} />;
-    case 'presentation':
-      return <Presentation size={size} />;
-    case 'archive':
-      return <FileArchive size={size} />;
-    default:
-      return <FileIcon size={size} />;
-  }
-}
+const formatDate = formatFileDate;
 
-function formatDate(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  const now = new Date();
-  if (date.toDateString() === now.toDateString()) {
-    return date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
-  }
-  const sameYear = date.getFullYear() === now.getFullYear();
-  return date.toLocaleDateString(undefined, sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' });
+/**
+ * Opens a PDF blob in the browser's own viewer in a new tab. The viewer runs in the browser's PDF
+ * process, outside this page, so no script from the file can reach the app's origin or its token.
+ */
+function openPdfPreview(url: string | null): void {
+  if (!url) return;
+  window.open(url, '_blank', 'noopener,noreferrer');
 }
 
 function fromLabel(file: FileItem): string {
@@ -125,6 +112,12 @@ export default function FilesApp(props: SuiteAppProps) {
   const [selected, setSelected] = useState<FileItem | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [sharing, setSharing] = useState(false);
+  const [view, setView] = useState<FilesView>('attachments');
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const [dragging, setDragging] = useState(false);
+  const dragDepthRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [preview, setPreview] = useState<{
     id: string;
     url: string | null;
@@ -141,6 +134,62 @@ export default function FilesApp(props: SuiteAppProps) {
     notifyRef.current?.(message, level);
   }, []);
 
+  // My Drive. The controller lives here so uploads keep running while the user switches views.
+  const drive = useDriveController({ active: view === 'drive', notify });
+  const { addFiles: addDriveFiles, reload: reloadDrive } = drive;
+
+  const showView = useCallback((next: FilesView) => {
+    setView(next);
+    if (next === 'drive') setSelected(null);
+    const list = listRef.current;
+    if (list) list.scrollTop = 0;
+  }, []);
+
+  const chooseFiles = useCallback(() => {
+    setView('drive');
+    setSelected(null);
+    fileInputRef.current?.click();
+  }, []);
+
+  const onFilesPicked = useCallback(
+    (event: React.ChangeEvent<HTMLInputElement>) => {
+      const picked = Array.from(event.target.files ?? []);
+      event.target.value = '';
+      if (picked.length > 0) addDriveFiles(picked);
+    },
+    [addDriveFiles],
+  );
+
+  const dragHasFiles = (event: React.DragEvent): boolean => Array.from(event.dataTransfer?.types ?? []).includes('Files');
+  const onDragEnter = (event: React.DragEvent) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragging(true);
+  };
+  const onDragOver = (event: React.DragEvent) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+  };
+  const onDragLeave = (event: React.DragEvent) => {
+    if (!dragHasFiles(event)) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragging(false);
+  };
+  const onDrop = (event: React.DragEvent) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDragging(false);
+    const { files: dropped, skippedFolders } = filesFromDataTransfer(event.dataTransfer);
+    if (skippedFolders > 0) notify('Folders can’t be uploaded yet. Drop files instead.', 'info');
+    if (dropped.length === 0) return;
+    setView('drive');
+    setSelected(null);
+    addDriveFiles(dropped);
+  };
+
   // Suite search picked a file: filter the list to its name, then select it once loaded.
   const { target, onTargetHandled } = props;
   const fileTarget = target?.kind === 'file' ? target : null;
@@ -150,6 +199,7 @@ export default function FilesApp(props: SuiteAppProps) {
   useEffect(() => {
     if (!fileTargetId) return;
     pendingFileRef.current = fileTargetId;
+    setView('attachments');
     setKind(undefined);
     setDirection(undefined);
     setQuery(fileTargetName);
@@ -201,7 +251,10 @@ export default function FilesApp(props: SuiteAppProps) {
 
   const hasMoreRef = useRef(false);
   const busyRef = useRef(false);
-  hasMoreRef.current = !loading && !error && files.length < total;
+  const driveBusyRef = useRef(false);
+  driveBusyRef.current = drive.loadingMore;
+  hasMoreRef.current =
+    view === 'drive' ? !drive.loading && !drive.error && !drive.disabled && drive.hasMore : !loading && !error && files.length < total;
 
   async function loadMore() {
     if (busyRef.current || loadingMore || files.length >= total) return;
@@ -246,7 +299,8 @@ export default function FilesApp(props: SuiteAppProps) {
     if (refreshSeenRef.current === refreshToken) return;
     refreshSeenRef.current = refreshToken;
     setReloadKey((n) => n + 1);
-  }, [refreshToken]);
+    reloadDrive();
+  }, [refreshToken, reloadDrive]);
 
   const handleFilesScroll = useCallback(
     (event: React.UIEvent<HTMLElement>) => {
@@ -266,7 +320,7 @@ export default function FilesApp(props: SuiteAppProps) {
 
   // The list also loads the next page near the bottom, like the native Files tab (onEndReached).
   const loadMoreRef = useRef<() => void>(() => undefined);
-  loadMoreRef.current = () => void loadMore();
+  loadMoreRef.current = () => (viewRef.current === 'drive' ? drive.loadMore() : void loadMore());
   const handleListScroll = useCallback(
     (event: React.UIEvent<HTMLElement>) => {
       handleFilesScroll(event);
@@ -277,7 +331,7 @@ export default function FilesApp(props: SuiteAppProps) {
           scrollHeight: el.scrollHeight,
           clientHeight: el.clientHeight,
           hasMore: hasMoreRef.current,
-          busy: busyRef.current,
+          busy: viewRef.current === 'drive' ? driveBusyRef.current : busyRef.current,
         })
       ) {
         loadMoreRef.current();
@@ -408,12 +462,19 @@ export default function FilesApp(props: SuiteAppProps) {
   const hasMore = files.length < total;
   const activePreview = preview && selected && preview.id === selected.id ? preview : null;
   const kindLabel = useMemo(() => KIND_CHIPS.find((chip) => chip.kind === kind)?.label ?? 'All', [kind]);
+  const previewOpen = view === 'attachments' && selected !== null;
+  const previewUrl = activePreview?.url ?? null;
 
   return (
     <section
-      className={`qm-files${selected ? ' qf-show-preview' : ''}`}
+      className={`qm-files${previewOpen ? ' qf-show-preview' : ''}`}
       aria-label="Files"
       data-pill={searchQuery !== undefined ? 'on' : undefined}
+      data-view={view}
+      onDragEnter={onDragEnter}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
     >
       <header className="qf-toolbar">
         {/* Phone header: the suite top bar is gone on phones, so the account menu and title live here. */}
@@ -439,6 +500,22 @@ export default function FilesApp(props: SuiteAppProps) {
           ) : null}
         </div>
 
+        <div className="qf-seg qf-view-seg" role="group" aria-label="Files view">
+          {VIEWS.map((entry) => (
+            <button
+              type="button"
+              key={entry.value}
+              className={view === entry.value ? 'qf-on' : undefined}
+              aria-pressed={view === entry.value}
+              onClick={() => showView(entry.value)}
+            >
+              {entry.label}
+            </button>
+          ))}
+        </div>
+
+        {view === 'attachments' ? (
+        <>
         <div className="qf-seg" role="group" aria-label="Direction">
           {DIRECTIONS.map((entry) => (
             <button
@@ -471,7 +548,11 @@ export default function FilesApp(props: SuiteAppProps) {
             ))}
           </select>
         </label>
+        </>
+        ) : null}
 
+        <div className="qf-toolbar-end">
+        {view === 'attachments' ? (
         <div className="qf-sort">
           <label>
             Sort
@@ -492,8 +573,14 @@ export default function FilesApp(props: SuiteAppProps) {
             {order === 'desc' ? <ArrowDown size={15} /> : <ArrowUp size={15} />}
           </button>
         </div>
+        ) : null}
+          <button type="button" className="qf-btn qf-primary qf-upload-btn" onClick={chooseFiles}>
+            <Upload size={15} aria-hidden="true" /> Upload
+          </button>
+        </div>
       </header>
 
+      {view === 'attachments' ? (
       <div className="qf-chips" role="group" aria-label="File type">
         {KIND_CHIPS.map((chip) => (
           <button
@@ -512,10 +599,13 @@ export default function FilesApp(props: SuiteAppProps) {
           </span>
         ) : null}
       </div>
+      ) : null}
 
       <div className="qf-body">
         <div className="qf-list" ref={listRef} onScroll={handleListScroll}>
-          {loading ? (
+          {view === 'drive' ? (
+            <DriveView drive={drive} query={query} onUpload={chooseFiles} />
+          ) : loading ? (
             <ul className="qf-skeleton" aria-busy="true" aria-label="Loading files">
               {Array.from({ length: 8 }, (_, index) => (
                 <li key={index}>
@@ -607,7 +697,7 @@ export default function FilesApp(props: SuiteAppProps) {
           )}
         </div>
 
-        {selected ? (
+        {previewOpen && selected ? (
           <aside className="qf-preview" aria-label="File preview" ref={previewRef} onScroll={handleFilesScroll}>
             <div className="qf-preview-nav">
               <button type="button" className="qf-icon-btn qf-back" onClick={closePreview} aria-label="Back to files">
@@ -679,12 +769,14 @@ export default function FilesApp(props: SuiteAppProps) {
                   <p>Download the file to open it in your PDF viewer.</p>
                 </div>
               ) : activePreview?.url && previewKind(selected) === 'pdf' ? (
-                <iframe
-                  className="qf-preview-pdf"
-                  title={`Preview of ${selected.filename}`}
-                  src={activePreview.url}
-                  sandbox="allow-scripts allow-same-origin"
-                />
+                <div className="qf-state">
+                  <span className="qf-ico qf-k-pdf qf-ico-lg">{kindIcon('pdf', 36)}</span>
+                  <p className="qf-state-title">PDF preview opens in a new tab</p>
+                  <p>Your browser shows it in its own PDF viewer, outside the app.</p>
+                  <button type="button" className="qf-btn qf-primary" onClick={() => openPdfPreview(previewUrl)}>
+                    <ExternalLink size={15} aria-hidden="true" /> Open preview
+                  </button>
+                </div>
               ) : activePreview?.text !== undefined && previewKind(selected) === 'text' ? (
                 <div className="qf-preview-text-wrap">
                   <pre className="qf-preview-text" tabIndex={0} aria-label={`Contents of ${selected.filename}`}>
@@ -717,6 +809,19 @@ export default function FilesApp(props: SuiteAppProps) {
           </aside>
         ) : null}
       </div>
+
+      {dragging ? (
+        <div className="qf-drop" aria-hidden="true">
+          <div className="qf-drop-card">
+            <Upload size={28} />
+            <p>Drop files to upload to My Drive</p>
+          </div>
+        </div>
+      ) : null}
+      <input ref={fileInputRef} type="file" multiple hidden tabIndex={-1} aria-hidden="true" onChange={onFilesPicked} />
+      <button type="button" className="qf-fab" aria-label="Upload files" title="Upload files" onClick={chooseFiles}>
+        <Upload size={20} aria-hidden="true" />
+      </button>
     </section>
   );
 }

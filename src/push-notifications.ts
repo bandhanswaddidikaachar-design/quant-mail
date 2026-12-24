@@ -13,6 +13,7 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from './sqlite-pragmas.js';
 
 // ---------------------------------------------------------------------------
 // Token store
@@ -179,11 +180,16 @@ export class PushTokenStore {
     this.maxTokensPerAccount =
       Number.isFinite(cap) && cap >= 1 ? Math.min(100, Math.floor(cap)) : DEFAULT_MAX_TOKENS_PER_ACCOUNT;
 
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    try {
-      this.db.exec('PRAGMA journal_mode = WAL;');
-    } catch {
-      // In-memory or read-only filesystems may not support WAL; the store still works.
+    if (this.ownsDb) {
+      configureSqliteConnection(this.db, opts.dbPath, { walOptional: true });
+    } else {
+      // A shared connection belongs to its owner; leave its synchronous setting alone.
+      this.db.exec('PRAGMA busy_timeout = 5000;');
+      try {
+        this.db.exec('PRAGMA journal_mode = WAL;');
+      } catch {
+        // In-memory or read-only filesystems may not support WAL; the store still works.
+      }
     }
     this.db.exec(PUSH_TOKEN_SCHEMA_SQL);
   }

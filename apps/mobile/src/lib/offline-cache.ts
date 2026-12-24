@@ -10,9 +10,20 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { Message, Thread } from '../types';
 import type { SendMailRequest } from './api-compose';
 import { isApiError } from './api-client';
+import {
+  OFFLINE_MESSAGE_BODY_LIMIT,
+  capThreadMessages,
+  compactAccessIndex,
+  pickEvictions,
+  sanitizeAccessIndex,
+  touchAccessIndex,
+} from './offline-cache-bounds';
+import type { ThreadAccessIndex } from './offline-cache-bounds';
 
 export const OFFLINE_THREAD_LIMIT = 100;
 export const OFFLINE_OUTBOX_KEY = 'quantmail_offline_outbox';
+/** LRU index: thread-detail storage key -> last access time. Matches neither prefix below. */
+export const OFFLINE_THREAD_INDEX_KEY = 'quantmail_offline_lru_index';
 
 const THREADS_PREFIX = 'quantmail_offline_threads_';
 const THREAD_DETAIL_PREFIX = 'quantmail_offline_thread_';
@@ -105,28 +116,74 @@ export async function saveCachedThreads(
   await writeJson(offlineThreadsKey(accountId, folder), trimmed);
 }
 
+// LRU index. Read-modify-write is serialized so concurrent saves do not drop each other's entries.
+let indexChain: Promise<unknown> = Promise.resolve();
+
+function withIndexLock<T>(task: () => Promise<T>): Promise<T> {
+  const run = indexChain.then(task, task);
+  indexChain = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+async function readAccessIndex(): Promise<ThreadAccessIndex> {
+  return sanitizeAccessIndex(await readJson<unknown>(OFFLINE_THREAD_INDEX_KEY));
+}
+
+async function touchThreadAccess(key: string): Promise<void> {
+  await withIndexLock(async () => {
+    const index = await readAccessIndex();
+    await writeJson(OFFLINE_THREAD_INDEX_KEY, touchAccessIndex(index, key, Date.now()));
+  });
+}
+
+/** Records the write in the LRU index and removes least recently used thread records past the cap. */
+async function recordAccessAndPrune(savedKey: string): Promise<void> {
+  await withIndexLock(async () => {
+    let index = touchAccessIndex(await readAccessIndex(), savedKey, Date.now());
+    try {
+      const existing = (await AsyncStorage.getAllKeys()).filter((key) => key.startsWith(THREAD_DETAIL_PREFIX));
+      const evicted = pickEvictions(index, existing, OFFLINE_THREAD_LIMIT, savedKey);
+      if (evicted.length > 0) await AsyncStorage.multiRemove(evicted);
+      index = compactAccessIndex(index, existing, evicted);
+    } catch {
+      // Pruning is best-effort; keep the touched index.
+    }
+    await writeJson(OFFLINE_THREAD_INDEX_KEY, index);
+  });
+}
+
 export async function loadCachedThread(
   accountId: string | null | undefined,
   threadId: string,
 ): Promise<CachedThread | null> {
-  const parsed = await readJson<unknown>(offlineThreadKey(accountId, threadId));
+  const key = offlineThreadKey(accountId, threadId);
+  const parsed = await readJson<unknown>(key);
   if (!parsed || typeof parsed !== 'object') return null;
   const record = parsed as Partial<CachedThread> & Partial<Thread>;
+  let result: CachedThread | null = null;
   if (record.thread && typeof record.thread === 'object' && typeof record.thread.threadId === 'string') {
-    return {
+    result = {
       thread: record.thread,
       messages: Array.isArray(record.messages) ? record.messages : [],
       cachedAt: typeof record.cachedAt === 'number' ? record.cachedAt : 0,
     };
-  }
-  // Older shape: a bare Thread object.
-  if (typeof record.threadId === 'string') {
+  } else if (typeof record.threadId === 'string') {
+    // Older shape: a bare Thread object.
     const bare = record as Thread;
-    return { thread: bare, messages: Array.isArray(bare.messages) ? bare.messages : [], cachedAt: 0 };
+    result = { thread: bare, messages: Array.isArray(bare.messages) ? bare.messages : [], cachedAt: 0 };
   }
-  return null;
+  if (result) await touchThreadAccess(key).catch(() => undefined);
+  return result;
 }
 
+/**
+ * Saves one thread. Only the newest OFFLINE_MESSAGE_BODY_LIMIT messages keep their bodies; older
+ * ones keep headers. After the write, the least recently used thread records beyond
+ * OFFLINE_THREAD_LIMIT are removed.
+ */
 export async function saveCachedThread(
   accountId: string | null | undefined,
   thread: Thread,
@@ -134,7 +191,13 @@ export async function saveCachedThread(
   cachedAt: number = Date.now(),
 ): Promise<void> {
   if (!thread || typeof thread.threadId !== 'string') return;
-  await writeJson(offlineThreadKey(accountId, thread.threadId), { thread, messages, cachedAt });
+  const key = offlineThreadKey(accountId, thread.threadId);
+  const cappedMessages = capThreadMessages(messages, OFFLINE_MESSAGE_BODY_LIMIT).messages;
+  const cappedThread = Array.isArray(thread.messages)
+    ? { ...thread, messages: capThreadMessages(thread.messages, OFFLINE_MESSAGE_BODY_LIMIT).messages }
+    : thread;
+  await writeJson(key, { thread: cappedThread, messages: cappedMessages, cachedAt });
+  await recordAccessAndPrune(key).catch(() => undefined);
 }
 
 // ---------------------------------------------------------------------------
@@ -299,7 +362,12 @@ export async function clearOfflineCache(accountId?: string | null): Promise<void
     const keys = await AsyncStorage.getAllKeys();
     const doomed = keys.filter((key) => {
       if (!scoped) {
-        return key.startsWith(THREADS_PREFIX) || key.startsWith(THREAD_DETAIL_PREFIX) || key === OFFLINE_OUTBOX_KEY;
+        return (
+          key.startsWith(THREADS_PREFIX) ||
+          key.startsWith(THREAD_DETAIL_PREFIX) ||
+          key === OFFLINE_THREAD_INDEX_KEY ||
+          key === OFFLINE_OUTBOX_KEY
+        );
       }
       return (
         key.startsWith(`${THREADS_PREFIX}${segment}_`) ||
@@ -308,6 +376,19 @@ export async function clearOfflineCache(accountId?: string | null): Promise<void
     });
     if (doomed.length > 0) {
       await AsyncStorage.multiRemove(doomed);
+    }
+    if (scoped) {
+      // Drop this account's entries from the shared index; remove the index when nothing is left.
+      await withIndexLock(async () => {
+        const index = await readAccessIndex();
+        const prefix = `${THREAD_DETAIL_PREFIX}${segment}_`;
+        const next: ThreadAccessIndex = {};
+        for (const [key, time] of Object.entries(index)) {
+          if (!key.startsWith(prefix)) next[key] = time;
+        }
+        if (Object.keys(next).length === 0) await AsyncStorage.removeItem(OFFLINE_THREAD_INDEX_KEY);
+        else await writeJson(OFFLINE_THREAD_INDEX_KEY, next);
+      });
     }
   } catch {
     // Best-effort cleanup.

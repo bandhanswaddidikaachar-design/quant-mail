@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from './sqlite-pragmas.js';
 
 import type { QueuedDelivery, SovereignRetryEntry, SovereignRetryStore } from './sovereign-mail-engine.js';
 
@@ -55,7 +56,9 @@ export class SqliteRetryStore implements SovereignRetryStore {
   constructor(options: { dbPath?: string } = {}) {
     const path = options.dbPath ?? ':memory:';
     this.db = new DatabaseSync(path);
-    if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL;');
+    // FULL, not NORMAL: a queued retry is a send the API already accepted, so it must survive a
+    // power loss or OS crash, not only an app crash.
+    configureSqliteConnection(this.db, path, { synchronous: 'FULL' });
     this.db.exec(SCHEMA_SQL);
   }
 

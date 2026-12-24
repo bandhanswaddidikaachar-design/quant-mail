@@ -101,15 +101,16 @@ describe('reader wiring', () => {
   const frame = read('./mail-frame-contrast.ts');
   const pure = read('./mail-contrast.ts');
 
-  it('runs the fixer after the background match inside the frame fit', () => {
+  it('runs the fixer after the background match inside the frame fit (light theme)', () => {
     const fit = view.slice(view.indexOf('const fit = (): void => {'), view.indexOf('const onLoad = (): void => {'));
-    expect(fit.indexOf('matchBackground(frame, doc);')).toBeGreaterThan(-1);
-    expect(fit.indexOf('fixUnreadableText(doc);')).toBeGreaterThan(fit.indexOf('matchBackground(frame, doc);'));
-    expect(view).toContain("import { fixUnreadableText } from '@/lib/mail-frame-contrast';");
+    const light = fit.slice(fit.indexOf('} else {'));
+    expect(light.indexOf('matchBackground(frame, doc);')).toBeGreaterThan(-1);
+    expect(light.indexOf('fixUnreadableText(doc);')).toBeGreaterThan(light.indexOf('matchBackground(frame, doc);'));
+    expect(view).toContain("import { adaptToDark, fixUnreadableText } from '@/lib/mail-frame-contrast';");
   });
 
   it('only recolours text and never loosens the sanitizer or the CSP', () => {
-    expect(frame).toContain("setProperty('color'");
+    expect(frame).toContain("setTracked(state, el, 'color'");
     expect(frame).not.toMatch(/innerHTML|outerHTML|insertAdjacent|setAttribute|allow-scripts/);
     expect(view).toContain('sandbox="allow-popups allow-same-origin"');
     expect(view).toContain("img-src cid: data:${allowRemoteImages ? ' https: http:' : ''}");
@@ -136,7 +137,7 @@ describe('reader wiring', () => {
   it('keeps recoloured links recognisable', () => {
     expect(frame).toContain("el.closest('a')");
     expect(frame).toContain('readableLinkColor(backdrop)');
-    expect(frame).toContain("setProperty('text-decoration', 'underline')");
+    expect(frame).toContain("setTracked(state, anchor, 'text-decoration', 'underline')");
   });
 
   it('skips elements whose real backdrop is an image it cannot measure', () => {

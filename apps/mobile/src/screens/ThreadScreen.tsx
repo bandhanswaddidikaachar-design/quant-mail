@@ -29,6 +29,7 @@ import {
   Tag,
   ShieldAlert,
   ShieldCheck,
+  Star,
   Trash2,
 } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
@@ -104,8 +105,11 @@ import {
   folderDisplayName,
   initialExpandedKeys,
   isExpanded,
+  offersReplyAll,
   overridesForAll,
+  recipientSummary,
   toggledOverrides,
+  type ReplySource,
 } from '../lib/thread-reader';
 
 type EditorNavigator = (screen: 'EventEditor', params?: RootStackParamList['EventEditor']) => void;
@@ -393,9 +397,6 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         color: colors.categories[thread.category] ?? colors.accent,
       });
     }
-    if (thread.flagged) {
-      chips.push({ key: 'flag', text: 'Starred', color: colors.warning });
-    }
     if (thread.pinned) {
       chips.push({ key: 'pin', text: 'PINNED', color: colors.accent });
     }
@@ -682,22 +683,22 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     ]);
   };
 
+  const replySourceOf = (message: Message): ReplySource => ({
+    messageId: message.messageId,
+    references: message.references,
+    sender: senderAddressOf(message),
+    to: recipientListOf(message),
+    cc: ccListOf(message),
+    quoted: quoteMessage(message),
+  });
+
   /** Reply / Reply all / Forward for one message (defaults to the latest). Uses that message's ids and recipients. */
   const composeFromThread = (mode: 'reply' | 'replyAll' | 'forward', replyBody?: string, target?: Message) => {
     if (!thread) return;
     const message = target ?? messages[messages.length - 1];
     const params = composeParamsFor(
       mode,
-      message
-        ? {
-            messageId: message.messageId,
-            references: message.references,
-            sender: senderAddressOf(message),
-            to: recipientListOf(message),
-            cc: ccListOf(message),
-            quoted: quoteMessage(message),
-          }
-        : { sender: thread.primarySender ?? '', to: [], cc: [], quoted: '' },
+      message ? replySourceOf(message) : { sender: thread.primarySender ?? '', to: [], cc: [], quoted: '' },
       {
         threadId: thread.threadId,
         subject: thread.subject,
@@ -822,6 +823,17 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     thread.phishingVerdict === 'PHISHING' ? colors.security.phishing : colors.security.suspicious;
   const riskText = thread.phishingVerdict === 'PHISHING' ? 'Phishing risk' : 'Suspicious';
 
+  const lastMessage = messages[messages.length - 1];
+  const canReplyAll = lastMessage
+    ? offersReplyAll(replySourceOf(lastMessage), {
+        threadId: thread.threadId,
+        subject: thread.subject,
+        accountId: selectedAccountId ?? thread.accountIds?.[0],
+        selfAddresses: accounts.map((account) => account.email),
+      })
+    : false;
+  const starLabel = thread.flagged ? 'Remove star' : 'Star conversation';
+
   const menuEntries: MenuEntry[] = [
     {
       id: 'snooze',
@@ -894,7 +906,6 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     const date = messageDateOf(message);
     const to = recipientListOf(message);
     const cc = ccListOf(message);
-    const recipientTotal = to.length + cc.length;
     const recipientsOpen = expandedRecipients[key] === true;
     const badge = authBadgeOf(message);
     const badgeColor =
@@ -960,22 +971,30 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         {expanded ? (
           <View style={styles.expandedBody}>
             <TouchableOpacity
+              style={styles.recipientsToggle}
               onPress={() => toggleRecipients(key)}
               hitSlop={HIT_SLOP}
               accessibilityRole="button"
               accessibilityLabel={recipientsOpen ? 'Hide recipients' : 'Show recipients'}
+              accessibilityHint={recipientSummary(to, cc, accounts.map((account) => account.email))}
+              accessibilityState={{ expanded: recipientsOpen }}
             >
-              <Text style={styles.recipientsText} numberOfLines={recipientsOpen ? undefined : 1}>
-                {recipientsOpen
-                  ? [
-                      `To: ${to.join(', ') || 'Undisclosed recipients'}`,
-                      cc.length > 0 ? `Cc: ${cc.join(', ')}` : null,
-                    ]
-                      .filter(Boolean)
-                      .join('\n')
-                  : `To: ${to[0] ?? 'undisclosed recipients'}${recipientTotal > 1 ? ` +${recipientTotal - 1}` : ''} ›`}
+              <Text style={[styles.recipientsText, styles.recipientsSummary]} numberOfLines={1}>
+                {recipientSummary(to, cc, accounts.map((account) => account.email))}
               </Text>
+              <ChevronDown
+                size={14}
+                color={colors.muted}
+                style={recipientsOpen ? { transform: [{ rotate: '180deg' }] } : undefined}
+              />
             </TouchableOpacity>
+            {recipientsOpen ? (
+              <Text style={styles.recipientsText} selectable>
+                {[`To: ${to.join(', ') || 'Undisclosed recipients'}`, cc.length > 0 ? `Cc: ${cc.join(', ')}` : null]
+                  .filter(Boolean)
+                  .join('\n')}
+              </Text>
+            ) : null}
 
             <View style={styles.metaRow}>
               <Text style={styles.fullDate}>{formatFullDate(date)}</Text>
@@ -1088,7 +1107,25 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         ]}
         keyboardShouldPersistTaps="handled"
       >
-        <Text style={styles.subject}>{thread.subject || '(no subject)'}</Text>
+        <View style={styles.subjectRow}>
+          <Text style={styles.subject} accessibilityRole="header">
+            {thread.subject || '(no subject)'}
+          </Text>
+          <TouchableOpacity
+            style={styles.starButton}
+            onPress={() => void applyPatch({ flagged: !thread.flagged }, 'flag')}
+            disabled={busyAction !== null}
+            accessibilityRole="button"
+            accessibilityLabel={starLabel}
+            accessibilityState={{ selected: !!thread.flagged, disabled: busyAction !== null }}
+          >
+            <Star
+              size={22}
+              color={thread.flagged ? colors.warning : colors.muted}
+              fill={thread.flagged ? colors.warning : 'transparent'}
+            />
+          </TouchableOpacity>
+        </View>
 
         {messages.length > 1 ? (
           <TouchableOpacity
@@ -1362,15 +1399,17 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             <Reply size={20} color={colors.brand} />
             <Text style={styles.actionLabel}>Reply</Text>
           </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={() => composeFromThread('replyAll')}
-            accessibilityRole="button"
-            accessibilityLabel="Reply all"
-          >
-            <ReplyAll size={20} color={colors.brand} />
-            <Text style={styles.actionLabel}>Reply all</Text>
-          </TouchableOpacity>
+          {canReplyAll ? (
+            <TouchableOpacity
+              style={styles.actionButton}
+              onPress={() => composeFromThread('replyAll')}
+              accessibilityRole="button"
+              accessibilityLabel="Reply all"
+            >
+              <ReplyAll size={20} color={colors.brand} />
+              <Text style={styles.actionLabel}>Reply all</Text>
+            </TouchableOpacity>
+          ) : null}
           <TouchableOpacity
             style={styles.actionButton}
             onPress={() => composeFromThread('forward')}
@@ -1697,12 +1736,25 @@ const useStyles = makeStyles((colors) => ({
     paddingBottom: spacing.huge,
     gap: spacing.md,
   },
+  subjectRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: spacing.xs,
+  },
   subject: {
+    flex: 1,
     color: colors.text,
-    fontSize: typography.fontSizes.lg,
+    fontSize: typography.fontSizes.xl,
     fontWeight: typography.fontWeights.bold,
     letterSpacing: typography.letterSpacing.tight,
-    lineHeight: typography.lineHeights.lg,
+    lineHeight: typography.lineHeights.xl,
+  },
+  starButton: {
+    width: MIN_TOUCH,
+    height: MIN_TOUCH,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.full,
   },
   chipRow: {
     flexDirection: 'row',
@@ -1858,6 +1910,16 @@ const useStyles = makeStyles((colors) => ({
     marginLeft: 44,
     gap: spacing.sm,
   },
+  recipientsToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    maxWidth: '100%',
+    gap: spacing.xxs + 2,
+  },
+  recipientsSummary: {
+    flexShrink: 1,
+  },
   recipientsText: {
     color: colors.muted,
     fontSize: typography.fontSizes.xs,
@@ -1991,27 +2053,25 @@ const useStyles = makeStyles((colors) => ({
   },
   actionBar: {
     flexDirection: 'row',
-    gap: spacing.xs,
-    padding: spacing.xs,
-    borderRadius: radii.full,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surfaceElevated,
-    shadowColor: '#000',
-    shadowOpacity: 0.18,
-    shadowRadius: 12,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 6,
+    gap: spacing.sm,
   },
   actionButton: {
     flex: 1,
-    minHeight: MIN_TOUCH,
+    minHeight: MIN_TOUCH + 4,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: spacing.xs,
     paddingVertical: spacing.sm,
     borderRadius: radii.full,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceElevated,
+    shadowColor: '#000',
+    shadowOpacity: 0.18,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 4,
   },
   actionLabel: {
     color: colors.text,
