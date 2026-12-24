@@ -1,0 +1,4 @@
+# Expo prebuild (CNG) output. debug.keystore must never be committed.
+/android
+/ios
+/.expo
