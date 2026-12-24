@@ -41,6 +41,7 @@ import {
 import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { sanitizeMailHtml } from '@/lib/html-sanitizer';
+import { fixUnreadableText } from '@/lib/mail-frame-contrast';
 import {
   EMPTY_EXPANSION,
   attachmentKey,
@@ -288,6 +289,8 @@ function MailFrame({ title, srcDoc }: { title: string; srcDoc: string }) {
       const next = Math.ceil(body.getBoundingClientRect().height);
       if (next > 0) setHeight((prev) => (Math.abs(prev - next) > 1 ? next : prev));
       matchBackground(frame, doc);
+      // Run after the background is matched so text is judged against what is really painted.
+      fixUnreadableText(doc);
     };
 
     const onLoad = (): void => {

@@ -4,25 +4,8 @@
 
 import { apiClient } from './api-client';
 
-export type EmailType = 'work' | 'home' | 'other';
-export type PhoneType = 'mobile' | 'work' | 'home' | 'other';
-
-export interface ContactEmail {
-  type: EmailType;
-  address: string;
-}
-export interface ContactPhone {
-  type: PhoneType;
-  number: string;
-}
-export interface ContactAddress {
-  type: EmailType;
-  street?: string;
-  city?: string;
-  region?: string;
-  postalCode?: string;
-  country?: string;
-}
+import type { ContactAddress, ContactEmail, ContactPhone } from './contact-types';
+export type { ContactAddress, ContactEmail, ContactPhone, EmailType, PhoneType } from './contact-types';
 
 export interface Contact {
   id: string;

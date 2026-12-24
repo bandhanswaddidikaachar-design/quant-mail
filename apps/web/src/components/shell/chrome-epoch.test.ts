@@ -14,7 +14,11 @@ describe('shell chrome epoch wiring', () => {
   it('routes forced reveals and reports through the one atomic state transition', () => {
     expect(app).toContain('const [chrome, setChrome] = useState<ChromeVisibilityState>(() => createChromeVisibilityState(suppressed));');
     expect(app).toContain('setChrome(forceChromeShown)');
-    expect(app).toContain('setChrome((current) => reportChromeHidden(current, hidden))');
+    const report = /const reportChrome = useCallback\(\(hidden: boolean\) => \{([\s\S]*?)\n  \}, \[\]\);/.exec(app)?.[1] ?? '';
+    const reportCode = report.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    expect(reportCode).toContain('const holdFocus = hidden && keyboardChromeFocusHoldsVisible(document.activeElement);');
+    expect(reportCode).toMatch(/setChrome\(\(current\) => reportChromeHiddenWithFocus\(current, hidden, holdFocus\)\);/);
+    expect(reportCode.indexOf('const holdFocus')).toBeLessThan(reportCode.indexOf('setChrome('));
     expect(app).toContain('setChrome(syncChromeSuppression(chrome, suppressed))');
     expect(app).not.toContain('chromeHiddenRef');
     expect(app).not.toContain('setChromeEpoch');
@@ -41,7 +45,23 @@ describe('shell chrome epoch wiring', () => {
 
   it('does not mount separate passive effects that double-force a single close', () => {
     expect(app).not.toContain('suppressionCleared');
-    expect(app.match(/forceShowChrome\(\)/g)).toHaveLength(1);
+    // Only navigation should rebase through a passive effect. Keyboard focus is
+    // an independent event, not a second effect for the same overlay close.
+    const effects = [...app.matchAll(/^  useEffect\(\(\) => \{([\s\S]*?)^  \}, \[([^\]]*)\]\);/gm)];
+    const reveals = effects.filter(([, body]) => body?.includes('forceShowChrome()'));
+    expect(reveals).toHaveLength(1);
+    expect(reveals[0]?.[2]).toBe('view, folderKey, readerOpen, selectedId, forceShowChrome');
+  });
+
+  it('restores keyboard focus only when it enters a hidden control group', () => {
+    const handler = /onFocusCapture=\{\(event\) => \{([\s\S]*?)\n      \}\}/.exec(app)?.[1] ?? '';
+    const handlerCode = handler.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+    expect(handlerCode).toMatch(/if \(chromeAttr && event\.target\.closest\(KEYBOARD_CHROME_FOCUS_SELECTOR\)\) \{\s*forceShowChrome\(\);/);
+    expect(app).toMatch(/import\s*\{[^}]*KEYBOARD_CHROME_FOCUS_SELECTOR[^}]*\}\s*from\s*'@\/lib\/chrome-focus';/);
+    const focus = read('../../lib/chrome-focus.ts');
+    for (const selector of ['.qm-tabbar', '.qm-pill', '.qm-fab', '.focus-filter-sticky']) {
+      expect(focus).toContain(selector);
+    }
   });
 });
 

@@ -13,6 +13,7 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as Haptics from 'expo-haptics';
+import { UNSTABLE_usePreventRemove as usePreventRemove } from '@react-navigation/native';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   AlertTriangle,
@@ -43,6 +44,7 @@ import {
   readUndoSendSeconds,
   searchContacts,
   sendMail,
+  withNewSendIdempotencyKey,
   undoSendParam,
   updateDraft,
 } from '../lib/api-compose';
@@ -125,7 +127,7 @@ export interface ComposeParams {
 }
 
 export interface ComposeScreenProps {
-  navigation: { goBack: () => void };
+  navigation: { goBack: () => void; dispatch?: (action: import('@react-navigation/routers').NavigationAction) => void };
   route?: { params?: ComposeParams };
 }
 
@@ -146,6 +148,9 @@ interface ComposeSnapshot {
   to: string[];
   cc: string[];
   bcc: string[];
+  toInput: string;
+  ccInput: string;
+  bccInput: string;
   subject: string;
   body: string;
   staged: StagedAttachment[];
@@ -221,12 +226,19 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
   const [toast, setToast] = useState<ToastState | null>(null);
   const [importanceHigh, setImportanceHigh] = useState(false);
   const [closeSheetOpen, setCloseSheetOpen] = useState(false);
+  const [hasUnsaved, setHasUnsaved] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [leaveApproved, setLeaveApproved] = useState(false);
   const [signature, setSignature] = useState<string>('');
   const [availOpen, setAvailOpen] = useState(false);
   const [slots, setSlots] = useState<AvailabilitySlot[] | null>(null);
   const [slotsError, setSlotsError] = useState<string | null>(null);
   const [pickedSlots, setPickedSlots] = useState<string[]>([]);
   const bodyInputRef = useRef<any>(null);
+  const toInputRef = useRef<any>(null);
+  const ccInputRef = useRef<any>(null);
+  const bccInputRef = useRef<any>(null);
+  const subjectInputRef = useRef<any>(null);
   const rootRef = useRef<any>(null);
   const keyboardFrame = useRef<KeyboardFrame | null>(null);
   const keyboardPadValue = useRef(0);
@@ -235,10 +247,17 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
   const offlineCloseTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dirty = useRef(false);
   const closed = useRef(false);
+  const closingRef = useRef(false);
+  const leaveDispatched = useRef(false);
+  const pendingLeaveAction = useRef<import('@react-navigation/routers').NavigationAction | null>(null);
+  const lastSavedKey = useRef<string | null>(null);
+  const editVersion = useRef(0);
+  const sendingRef = useRef(false);
   const mounted = useRef(true);
   const attachmentVersion = useRef(0);
   const savedAttachmentVersion = useRef(0);
   const saveChain = useRef<Promise<unknown>>(Promise.resolve());
+  const writesPending = useRef(0);
   const autosaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hydratedThread = useRef<string | null>(null);
   // Signature block seeded into an untouched body; the reply quote is placed below it.
@@ -262,11 +281,14 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
     to,
     cc,
     bcc,
+    toInput,
+    ccInput,
+    bccInput,
     subject,
     body,
     staged,
   });
-  latest.current = { accounts, account: activeAccount, to, cc, bcc, subject, body, staged };
+  latest.current = { accounts, account: activeAccount, to, cc, bcc, toInput, ccInput, bccInput, subject, body, staged };
 
   const formats = useMemo(() => activeFormats(body, selection), [body, selection]);
 
@@ -375,7 +397,8 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
       }
       savedAttachmentVersion.current = 0;
       attachmentVersion.current = fileIds.length ? 1 : 0;
-      dirty.current = fileIds.length > 0;
+      dirty.current = false;
+      setHasUnsaved(false);
       setStaged(files);
       setDraftStatus(draft && !fileIds.length ? 'saved' : 'idle');
     };
@@ -468,7 +491,8 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
   // ---------------------------------------------------------------------------
 
   const enqueue = useCallback(<T,>(task: () => Promise<T>): Promise<T> => {
-    const run = saveChain.current.then(task);
+    writesPending.current += 1;
+    const run = saveChain.current.then(task).finally(() => { writesPending.current -= 1; });
     saveChain.current = run.catch(() => undefined);
     return run;
   }, []);
@@ -481,9 +505,9 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         if (!account || draftLoading || loadError || attaching) throw new Error('Wait for the account and attachments before saving.');
         const fields = {
           accountId: account.accountId,
-          to: snapshot.to,
-          cc: snapshot.cc,
-          bcc: snapshot.bcc,
+          to: uniqueAddresses([...snapshot.to, ...splitAddresses(snapshot.toInput)]),
+          cc: uniqueAddresses([...snapshot.cc, ...splitAddresses(snapshot.ccInput)]),
+          bcc: uniqueAddresses([...snapshot.bcc, ...splitAddresses(snapshot.bccInput)]),
           subject: snapshot.subject,
           // Keep markdown in `body` so a reopened draft keeps its formatting.
           body: snapshot.body,
@@ -493,6 +517,10 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
           threadId: draftThreadId.current,
         };
         const versionAtStart = attachmentVersion.current;
+        // The serialized writer can already have saved the same edit while the
+        // close menu was open. Compare the wire fields, not the attachment bytes.
+        const key = JSON.stringify([fields, versionAtStart]);
+        if (draftIdRef.current && lastSavedKey.current === key) return draftIdRef.current;
         const attachments = attachmentPayload(snapshot.staged, params.fileIds);
         const changed = versionAtStart !== savedAttachmentVersion.current;
         const input = changed ? { ...fields, attachments } : fields;
@@ -500,56 +528,71 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
           createDraft, updateDraft, onCreated: (createdId) => { draftIdRef.current = createdId; },
         }, attachments);
         savedAttachmentVersion.current = versionAtStart;
+        lastSavedKey.current = key;
         return id;
       }),
     [enqueue, draftLoading, loadError, attaching, params.fileIds],
   );
 
-  const deleteServerDraft = useCallback(async (): Promise<void> => {
+  // Discard waits for any serialized save. Only a confirmed delete or 404
+  // releases the id, so the same draft can be retried after a network error.
+  const removeDraftStrict = useCallback(async (): Promise<void> => {
     await saveChain.current;
     const id = draftIdRef.current;
     if (!id) return;
-    draftIdRef.current = null;
     try {
       await deleteDraft(id);
-    } catch {
-      // The draft may already be gone; nothing else to clean up.
+    } catch (cause) {
+      if (!isNotFoundError(cause)) throw cause;
     }
+    draftIdRef.current = null;
+    lastSavedKey.current = null;
   }, []);
+
+  // Once delivery or durable outbox storage succeeded, failed cleanup must
+  // never turn a successful send into a second attempt.
+  const deleteServerDraft = () => removeDraftStrict().catch(() => undefined);
 
   const hasContent =
     to.length > 0 ||
     cc.length > 0 ||
     bcc.length > 0 ||
+    splitAddresses(toInput).length > 0 ||
+    splitAddresses(ccInput).length > 0 ||
+    splitAddresses(bccInput).length > 0 ||
     subject.trim().length > 0 ||
     body.trim().length > 0 ||
     staged.length > 0;
 
   useEffect(() => {
-    if (!dirty.current || closed.current || sending || draftLoading || loadError || attaching || !activeAccount || !hasContent) return;
+    if (closingRef.current || !dirty.current || closed.current || sending || draftLoading || loadError || attaching || !activeAccount || !hasContent) return;
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     autosaveTimer.current = setTimeout(() => {
-      if (closed.current || !mounted.current) return;
+      if (closed.current || closingRef.current || !mounted.current) return;
+      const version = editVersion.current;
       setDraftStatus('saving');
       persistDraft()
         .then(() => {
-          if (mounted.current) setDraftStatus('saved');
+          if (mounted.current && !closingRef.current && version === editVersion.current) setDraftStatus('saved');
         })
         .catch(() => {
-          if (mounted.current) setDraftStatus('error');
+          if (mounted.current && !closingRef.current && version === editVersion.current) setDraftStatus('error');
         });
     }, AUTOSAVE_DELAY_MS);
     return () => {
       if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     };
-  }, [to, cc, bcc, subject, body, staged, activeAccount, hasContent, sending, draftLoading, loadError, attaching, persistDraft]);
+  }, [to, cc, bcc, toInput, ccInput, bccInput, subject, body, staged, activeAccount, hasContent, sending, draftLoading, loadError, attaching, persistDraft]);
 
   // ---------------------------------------------------------------------------
   // Editing helpers
   // ---------------------------------------------------------------------------
 
   const touch = (): void => {
+    editVersion.current += 1;
+    setDraftStatus('idle');
     dirty.current = true;
+    setHasUnsaved(true);
   };
 
   const applyEdit = (result: EditResult): void => {
@@ -691,12 +734,15 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
   // ---------------------------------------------------------------------------
 
   const finish = (): void => {
+    if (offlineCloseTimer.current) clearTimeout(offlineCloseTimer.current);
     closed.current = true;
-    navigation.goBack();
+    dirty.current = false;
+    setHasUnsaved(false);
+    setLeaveApproved(true);
   };
 
   const send = async (override?: { skipSubjectCheck?: boolean }): Promise<void> => {
-    if (sending || attaching || draftLoading || loadError || closed.current) return;
+    if (sendingRef.current || sending || attaching || draftLoading || loadError || closed.current || closingRef.current) return;
     // Navigation can unmount this editor while the request is in flight. Only a change of
     // session invalidates the handoff; closing the editor itself must not lose Undo.
     const sendSession = captureSendSession();
@@ -740,8 +786,9 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
     setToInput('');
     setCcInput('');
     setBccInput('');
-    latest.current = { ...latest.current, to: finalTo, cc: finalCc, bcc: finalBcc };
+    latest.current = { ...latest.current, to: finalTo, cc: finalCc, bcc: finalBcc, toInput: '', ccInput: '', bccInput: '' };
     if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
+    sendingRef.current = true;
     setSending(true);
     setSendError(null);
     let outboxPayload: SendMailRequest | null = null;
@@ -753,7 +800,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
       // omitted for scheduled sends and when the undo window is off (0).
       const undoSeconds = undoSendParam(scheduledAt ? 0 : await readUndoSendSeconds(), scheduledAt);
       const attachments = attachmentPayload(latest.current.staged, params.fileIds);
-      const payload: SendMailRequest = {
+      const payload = withNewSendIdempotencyKey({
         accountId: activeAccount.accountId,
         to: finalTo,
         cc: finalCc.length > 0 ? finalCc : undefined,
@@ -768,7 +815,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         scheduledAt: scheduledAt ?? undefined,
         undoSendSeconds: undoSeconds,
         importance: importanceHigh ? 'high' : undefined,
-      };
+      });
       if (!isCurrentSendSession(sendSession)) return;
       outboxPayload = payload;
       const result = await sendMail(payload);
@@ -801,6 +848,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         draftIdRef.current = null;
         closed.current = true;
         dirty.current = false;
+        setHasUnsaved(false);
         if (mounted.current) {
           setSending(false);
           navigation.goBack();
@@ -809,6 +857,8 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
       }
 
       closed.current = true;
+      dirty.current = false;
+      setHasUnsaved(false);
       // Only a confirmed immediate delivery can delete its draft here. A response without
       // a job id cannot offer Undo; never claim a pending or scheduled email was sent.
       if (result.status === 'sent') void deleteServerDraft();
@@ -824,14 +874,15 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
       }, scheduled ? 3500 : 900);
     } catch (cause) {
       if (!mounted.current || !isCurrentSendSession(sendSession)) return;
-      setSending(false);
       if (outboxPayload && isOfflineError(cause)) {
         try {
           await enqueueOutboxItem(outboxPayload);
           if (!mounted.current || !isCurrentSendSession(sendSession)) return;
           closed.current = true;
           dirty.current = false;
+          setHasUnsaved(false);
           setSendError(null);
+          setSending(false);
           setQueuedOffline(true);
           void countOutbox()
             .then((count) => {
@@ -856,6 +907,9 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         }
       }
       setSendError(describeComposeError(cause, 'Could not send this email.'));
+    } finally {
+      sendingRef.current = false;
+      if (mounted.current && !closed.current) setSending(false);
     }
   };
 
@@ -898,32 +952,75 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
       finish();
       return;
     }
+    if (closingRef.current) return;
     if (!dirty.current) {
       finish();
       return;
     }
-    if (!hasContent) {
-      void deleteServerDraft().then(finish);
+    // Clearing an existing (or currently autosaving) draft is a destructive
+    // action too. Never delete it merely because the last field is empty.
+    if (!hasContent && !draftIdRef.current && !writesPending.current) {
+      finish();
       return;
     }
     setCloseSheetOpen(true);
   };
 
-  const saveDraftAndClose = (): void => {
+  const closeWith = async (action: 'save' | 'discard'): Promise<void> => {
+    if (closingRef.current || closed.current || sendingRef.current) return;
+    closingRef.current = true;
+    setClosing(true);
+    if (autosaveTimer.current) clearTimeout(autosaveTimer.current);
     setCloseSheetOpen(false);
-    setDraftStatus('saving');
-    persistDraft()
-      .then(finish)
-      .catch((cause) => {
-        setDraftStatus('error');
-        setSendError(`Draft not saved: ${errorMessage(cause)}`);
-      });
+    try {
+      if (action === 'save') {
+        setDraftStatus('saving');
+        await persistDraft();
+      } else {
+        await removeDraftStrict();
+      }
+      if (mounted.current) finish();
+    } catch (cause) {
+      if (!mounted.current) return;
+      closingRef.current = false;
+      setClosing(false);
+      pendingLeaveAction.current = null;
+      setDraftStatus('error');
+      const message = action === 'save' ? 'Draft not saved' : 'Could not discard draft';
+      setSendError(`${message}: ${errorMessage(cause)}`);
+    }
   };
 
-  const discardAndClose = (): void => {
+  const keepEditing = (): void => {
+    pendingLeaveAction.current = null;
     setCloseSheetOpen(false);
-    void deleteServerDraft().then(finish);
   };
+
+  // Android Back, the system back gesture and iOS modal swipe all remove this route.
+  // Route unsaved or in-flight closes through the same Save draft / Discard sheet as Close.
+  const preventRemoval = !leaveApproved && !closed.current && (hasUnsaved || sending || attaching);
+  usePreventRemove(preventRemoval, ({ data }) => {
+    if (closed.current) {
+      pendingLeaveAction.current = data?.action ?? pendingLeaveAction.current;
+      setLeaveApproved(true);
+      return;
+    }
+    if (sending || attaching || closingRef.current) return;
+    pendingLeaveAction.current = data?.action ?? null;
+    requestClose();
+  });
+
+  useEffect(() => {
+    if (!leaveApproved || leaveDispatched.current) return;
+    leaveDispatched.current = true;
+    const action = pendingLeaveAction.current;
+    pendingLeaveAction.current = null;
+    if (action && navigation.dispatch) {
+      navigation.dispatch(action);
+    } else {
+      navigation.goBack();
+    }
+  }, [leaveApproved, navigation]);
 
   // ---------------------------------------------------------------------------
   // Signature and available times
@@ -1083,7 +1180,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
 
   // Dimmed until a To address is valid (Apple Mail 23cc90b2); send() still names invalid ones.
   const hasRecipient = hasSendableRecipient(to, toInput, isValidEmail);
-  const canSend = !sending && !attaching && !toast && !!activeAccount && hasRecipient;
+  const canSend = !sending && !closing && !attaching && !toast && !!activeAccount && hasRecipient;
   const multipleAccounts = accounts.length > 1;
   const composeMode: ComposeMode = params.mode ?? (params.threadId || params.inReplyTo ? 'reply' : 'new');
   const title = composeTitle(subject, composeMode);
@@ -1104,6 +1201,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
   return (
     <rn.Animated.View
       ref={rootRef}
+      pointerEvents={closing || closed.current ? 'none' : 'auto'}
       style={[
         styles.screen,
         { paddingLeft: sideInsets.left, paddingRight: sideInsets.right, paddingBottom: keyboardPad },
@@ -1170,10 +1268,18 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
               setTo(values);
             }}
             input={toInput}
-            onInputChange={setToInput}
+            onInputChange={(text) => {
+              touch();
+              setToInput(text);
+            }}
             autoFocus={to.length === 0 && !params.threadId && !params.draftId}
             disabled={sending}
             suggest={suggestContacts}
+            inputRef={toInputRef}
+            onSubmitEditing={() => {
+              if (showCcBcc) ccInputRef.current?.focus();
+              else subjectInputRef.current?.focus();
+            }}
           />
         </View>
 
@@ -1189,9 +1295,14 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
                   setCc(values);
                 }}
                 input={ccInput}
-                onInputChange={setCcInput}
+                onInputChange={(text) => {
+                  touch();
+                  setCcInput(text);
+                }}
                 disabled={sending}
                 suggest={suggestContacts}
+                inputRef={ccInputRef}
+                onSubmitEditing={() => bccInputRef.current?.focus()}
               />
             </View>
             <View style={styles.addressRow}>
@@ -1203,9 +1314,14 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
                   setBcc(values);
                 }}
                 input={bccInput}
-                onInputChange={setBccInput}
+                onInputChange={(text) => {
+                  touch();
+                  setBccInput(text);
+                }}
                 disabled={sending}
                 suggest={suggestContacts}
+                inputRef={bccInputRef}
+                onSubmitEditing={() => subjectInputRef.current?.focus()}
               />
             </View>
             <View style={[styles.fromRow, styles.addressRow]}>
@@ -1257,6 +1373,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
 
         <View style={styles.subjectRow}>
           <TextInput
+            ref={subjectInputRef}
             value={subject}
             onChangeText={(text: string) => {
               touch();
@@ -1267,7 +1384,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
             style={styles.subjectInput}
             returnKeyType="next"
             onSubmitEditing={() => bodyInputRef.current?.focus()}
-            editable={!sending}
+            editable={!sending && !closing && !closed.current}
             accessibilityLabel="Subject"
           />
         </View>
@@ -1287,7 +1404,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
           multiline
           scrollEnabled={false}
           textAlignVertical="top"
-          editable={!sending}
+          editable={!sending && !closing && !closed.current}
           accessibilityLabel="Message body"
         />
 
@@ -1443,18 +1560,18 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         }}
       />
 
-      <ComposeSheet visible={closeSheetOpen} onClose={() => setCloseSheetOpen(false)} dismissLabel="Dismiss close menu">
-        <TouchableOpacity
+      <ComposeSheet visible={closeSheetOpen} onClose={keepEditing} dismissLabel="Dismiss close menu">
+        {hasContent ? <TouchableOpacity
           style={styles.menuRow}
-          onPress={saveDraftAndClose}
+          onPress={() => void closeWith('save')}
           accessibilityRole="button"
           accessibilityLabel="Save draft"
         >
           <Text style={styles.menuLabel}>Save draft</Text>
-        </TouchableOpacity>
+        </TouchableOpacity> : null}
         <TouchableOpacity
           style={styles.menuRow}
-          onPress={discardAndClose}
+          onPress={() => void closeWith('discard')}
           accessibilityRole="button"
           accessibilityLabel="Discard"
         >
@@ -1462,7 +1579,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
         </TouchableOpacity>
         <TouchableOpacity
           style={styles.menuRow}
-          onPress={() => setCloseSheetOpen(false)}
+          onPress={keepEditing}
           accessibilityRole="button"
           accessibilityLabel="Keep editing"
         >

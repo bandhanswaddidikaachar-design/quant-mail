@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Check, Trash2 } from 'lucide-react-native';
@@ -33,6 +33,19 @@ export function LabelsModal({ visible, onClose }: LabelsModalProps): React.React
   const [saving, setSaving] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const scrollRef = useRef<any>(null);
+  // Bumped only when the user opens the editor (New or a row tap), never while typing, so the list
+  // scrolls to the editor at the top once per open and not on every keystroke.
+  const [editorOpenCount, setEditorOpenCount] = useState(0);
+
+  const openDraft = (next: Draft) => {
+    setDraft(next);
+    setEditorOpenCount((count) => count + 1);
+  };
+
+  useEffect(() => {
+    if (editorOpenCount > 0) scrollRef.current?.scrollTo({ y: 0, animated: true });
+  }, [editorOpenCount]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -137,13 +150,15 @@ export function LabelsModal({ visible, onClose }: LabelsModalProps): React.React
               return (
                 <TouchableOpacity
                   key={color}
-                  style={[styles.swatch, { backgroundColor: color }, active && styles.swatchActive]}
+                  style={styles.swatchHit}
                   onPress={() => setDraft({ ...draft, color })}
                   accessibilityRole="radio"
                   accessibilityLabel={`Color ${color}`}
                   accessibilityState={{ selected: active }}
                 >
-                  {active ? <Check size={14} color="#FFFFFF" /> : null}
+                  <View style={[styles.swatch, { backgroundColor: color }, active && styles.swatchActive]}>
+                    {active ? <Check size={14} color="#FFFFFF" /> : null}
+                  </View>
                 </TouchableOpacity>
               );
             })}
@@ -179,10 +194,11 @@ export function LabelsModal({ visible, onClose }: LabelsModalProps): React.React
           title="Labels"
           onClose={onClose}
           actionLabel={draft ? undefined : 'New'}
-          onAction={draft ? undefined : () => setDraft({ ...EMPTY_DRAFT })}
+          onAction={draft ? undefined : () => openDraft({ ...EMPTY_DRAFT })}
           actionDisabled={!!loadError}
         />
         <ScrollView
+          ref={scrollRef}
           contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + spacing.xxl }]}
           keyboardShouldPersistTaps="handled"
         >
@@ -201,7 +217,7 @@ export function LabelsModal({ visible, onClose }: LabelsModalProps): React.React
                   label={label.name}
                   onPress={() => {
                     setActionError(null);
-                    setDraft({ id: label.id, name: label.name, color: label.color || LABEL_COLORS[0] });
+                    openDraft({ id: label.id, name: label.name, color: label.color || LABEL_COLORS[0] });
                   }}
                   disabled={busyId === label.id}
                   isLast={index === labels.length - 1}
@@ -209,9 +225,9 @@ export function LabelsModal({ visible, onClose }: LabelsModalProps): React.React
                     <TouchableOpacity
                       onPress={() => confirmDelete(label)}
                       disabled={busyId === label.id}
+                      style={styles.deleteButton}
                       accessibilityRole="button"
                       accessibilityLabel={`Delete ${label.name}`}
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     >
                       <Trash2 size={16} color={colors.danger} />
                     </TouchableOpacity>
@@ -231,7 +247,7 @@ const useStyles = makeStyles((c) => ({
   content: { padding: spacing.base },
   editor: { padding: spacing.md, gap: spacing.md },
   input: {
-    minHeight: 42,
+    minHeight: 44,
     borderWidth: 1,
     borderColor: c.border,
     borderRadius: radii.md,
@@ -240,11 +256,20 @@ const useStyles = makeStyles((c) => ({
     color: c.text,
     backgroundColor: c.background,
   },
-  swatchRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
+  swatchRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
+  swatchHit: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
   swatch: { width: 28, height: 28, borderRadius: radii.full, alignItems: 'center', justifyContent: 'center' },
   swatchActive: { borderWidth: 2, borderColor: c.text },
   editorActions: { flexDirection: 'row', gap: spacing.sm },
-  button: { flex: 1, minHeight: 40, borderRadius: radii.md, alignItems: 'center', justifyContent: 'center' },
+  button: { flex: 1, minHeight: 44, borderRadius: radii.md, alignItems: 'center', justifyContent: 'center' },
+  deleteButton: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginVertical: -spacing.sm,
+    marginRight: -spacing.md,
+  },
   secondaryButton: { borderWidth: 1, borderColor: c.border, backgroundColor: c.background },
   secondaryText: { color: c.text, fontSize: typography.fontSizes.sm, fontWeight: typography.fontWeights.semibold },
   primaryButton: { backgroundColor: c.accent },

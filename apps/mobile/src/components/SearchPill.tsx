@@ -44,6 +44,7 @@ export function SearchPill({
         placeholder={placeholder}
         placeholderTextColor={colors.muted}
         style={styles.input}
+        textAlignVertical="center"
         autoCapitalize="none"
         autoCorrect={false}
         returnKeyType="search"
@@ -82,7 +83,8 @@ const useStyles = makeStyles((colors) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
-    height: 48,
+    minHeight: 48,
+    paddingVertical: spacing.xxs,
     paddingLeft: spacing.md,
     paddingRight: spacing.xs,
     borderRadius: radii.full,
@@ -98,20 +100,23 @@ const useStyles = makeStyles((colors) => ({
   input: {
     flex: 1,
     minWidth: 0,
+    minHeight: 44,
     color: colors.text,
     fontSize: typography.fontSizes.base,
-    paddingVertical: 0,
+    paddingVertical: spacing.xxs,
     marginLeft: spacing.xs,
   },
   iconButton: {
     width: 44,
     height: 44,
+    flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',
   },
   trailing: {
     minWidth: 44,
     minHeight: 44,
+    flexShrink: 0,
     alignItems: 'center',
     justifyContent: 'center',
   },

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import { Modal, ScrollView, Text, TouchableOpacity, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Archive,
   Clock,
@@ -13,6 +14,7 @@ import {
   Tag,
   Filter,
   Settings,
+  X,
 } from 'lucide-react-native';
 import { makeStyles, ThemeColors, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
@@ -45,6 +47,8 @@ export interface FolderDrawerProps {
   listsError?: string | null;
   onRetryLists?: () => void;
 }
+
+const MIN_TOUCH_TARGET = 44;
 
 const FOLDER_ORDER: ReadonlyArray<Folder> = [
   'INBOX',
@@ -108,6 +112,7 @@ export function FolderDrawer({
 }: FolderDrawerProps): React.ReactNode {
   const { colors } = useTheme();
   const styles = useStyles();
+  const insets = useSafeAreaInsets();
   const translateX = useRef(new rn.Animated.Value(0)).current;
   const width = useMemo(() => Math.min(320, rn.Dimensions.get('window').width * 0.84), []);
 
@@ -151,6 +156,7 @@ export function FolderDrawer({
         accessibilityRole="button"
         accessibilityState={{ selected: active }}
         accessibilityLabel={`Switch to ${account.email}`}
+        accessibilityHint={onOpenSettings ? 'Long press to open Settings' : undefined}
         style={[styles.accountRow, active && styles.accountRowActive]}
       >
         <View style={[styles.avatar, { backgroundColor: avatarColor(account.email) }]}>
@@ -185,17 +191,33 @@ export function FolderDrawer({
         <TouchableOpacity
           style={styles.backdrop}
           activeOpacity={1}
-          accessibilityLabel="Close folder drawer"
+          accessible={false}
+          importantForAccessibility="no"
           onPress={close}
         />
-        <rn.Animated.View style={[styles.drawer, { width, transform: [{ translateX }] }]}>
+        <rn.Animated.View
+          accessibilityViewIsModal
+          onAccessibilityEscape={close}
+          style={[
+            styles.drawer,
+            {
+              width,
+              paddingTop: insets.top + spacing.md,
+              paddingLeft: insets.left,
+              paddingBottom: insets.bottom,
+              transform: [{ translateX }],
+            },
+          ]}
+        >
           <View style={styles.brandRow}>
-            <Text style={styles.brand}>QUANTMAIL</Text>
+            <Text style={styles.brand} accessibilityRole="header">
+              QUANTMAIL
+            </Text>
             <View style={styles.brandActions}>
               {onOpenSettings ? (
                 <TouchableOpacity
+                  style={styles.brandButton}
                   onPress={openSettings}
-                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                   accessibilityRole="button"
                   accessibilityLabel="Settings"
                 >
@@ -203,12 +225,12 @@ export function FolderDrawer({
                 </TouchableOpacity>
               ) : null}
               <TouchableOpacity
+                style={styles.brandButton}
                 onPress={close}
-                hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
                 accessibilityRole="button"
                 accessibilityLabel="Close drawer"
               >
-                <Text style={styles.close}>x</Text>
+                <X size={22} color={colors.textSecondary} />
               </TouchableOpacity>
             </View>
           </View>
@@ -341,6 +363,7 @@ export function FolderDrawer({
                 <Text style={styles.errorText}>{listsError}</Text>
                 {onRetryLists ? (
                   <TouchableOpacity
+                    style={styles.retryButton}
                     onPress={onRetryLists}
                     accessibilityRole="button"
                     accessibilityLabel="Retry loading labels and views"
@@ -453,7 +476,6 @@ const useStyles = makeStyles((colors) => ({
     backgroundColor: colors.background,
     borderRightWidth: 1,
     borderRightColor: colors.border,
-    paddingTop: spacing.quad,
   },
   brandRow: {
     flexDirection: 'row',
@@ -465,6 +487,7 @@ const useStyles = makeStyles((colors) => ({
     borderBottomColor: colors.borderSubtle,
   },
   brand: {
+    flexShrink: 1,
     color: colors.text,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.heavy,
@@ -475,15 +498,17 @@ const useStyles = makeStyles((colors) => ({
     alignItems: 'center',
     gap: spacing.base,
   },
+  brandButton: {
+    width: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: radii.full,
+  },
   footerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-  },
-  close: {
-    color: colors.textSecondary,
-    fontSize: typography.fontSizes.md,
-    fontWeight: typography.fontWeights.semibold,
   },
   scroll: {
     paddingHorizontal: spacing.sm,
@@ -653,6 +678,12 @@ const useStyles = makeStyles((colors) => ({
   errorText: {
     color: colors.danger,
     fontSize: typography.fontSizes.xs,
+  },
+  retryButton: {
+    minWidth: MIN_TOUCH_TARGET,
+    minHeight: MIN_TOUCH_TARGET,
+    justifyContent: 'center',
+    alignSelf: 'flex-start',
   },
   retry: {
     color: colors.accent,

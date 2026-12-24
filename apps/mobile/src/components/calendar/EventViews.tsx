@@ -20,6 +20,7 @@ import {
   occurrencesOnDay,
   startOfDay,
   tint,
+  workDayBand,
 } from './dates';
 
 export const HOUR_HEIGHT = 56;
@@ -54,9 +55,12 @@ const useStyles = makeStyles((c) => ({
   empty: { color: c.muted, fontSize: 14, paddingHorizontal: 16, paddingVertical: 18 },
   gridHeader: { flexDirection: 'row', paddingLeft: GUTTER, borderBottomWidth: 1, borderBottomColor: c.borderSubtle },
   gridHeadCell: { flex: 1, alignItems: 'center', paddingVertical: 6 },
+  gridHeadBtn: { flex: 1, minHeight: 44, alignItems: 'center', paddingVertical: 6 },
   gridHeadDow: { color: c.muted, fontSize: 12 },
   gridHeadNum: { color: c.text, fontSize: 18, fontWeight: '600' },
   gridHeadNumToday: { color: c.accent },
+  gridHeadSelected: { textDecorationLine: 'underline', color: c.accent },
+  workBand: { position: 'absolute', left: 0, right: 0, backgroundColor: c.surface, opacity: 0.7 },
   allDayRow: { flexDirection: 'row', borderBottomWidth: 1, borderBottomColor: c.borderSubtle, paddingVertical: 4 },
   allDayLabel: { width: GUTTER, color: c.muted, fontSize: 11, textAlign: 'right', paddingRight: 6, paddingTop: 4 },
   allDayCell: { flex: 1, paddingHorizontal: 1 },
@@ -188,7 +192,15 @@ export function DayList(props: { events: EventOccurrence[]; day: Date; onPress: 
 export function TimeGrid(props: {
   events: EventOccurrence[];
   start: Date;
-  days: 1 | 3;
+  days: number;
+  /** Explicit columns (used for Week / Work week with non-contiguous prefs.workDays). Overrides start/days. */
+  dayDates?: Date[];
+  /** Work days (0..6) and working-hour band (minutes since midnight) for shading work columns. */
+  workDays?: readonly number[];
+  workHours?: { startMin: number; endMin: number } | null;
+  /** Optional day selection from a column header (e.g. switching the Day anchor). */
+  onSelectDay?: (day: Date) => void;
+  selectedDay?: Date;
   onPressEvent: (event: EventOccurrence) => void;
   onPressSlot: (start: Date) => void;
   refreshControl: React.ReactElement;
@@ -209,19 +221,46 @@ export function TimeGrid(props: {
     return () => clearTimeout(t);
   }, []);
 
-  const days = Array.from({ length: props.days }, (_, i) => addDays(startOfDay(props.start), i));
+  const days = props.dayDates && props.dayDates.length > 0
+    ? props.dayDates.map((d) => startOfDay(d))
+    : Array.from({ length: Math.max(1, props.days) }, (_, i) => addDays(startOfDay(props.start), i));
   const hasAllDay = days.some((day) => occurrencesOnDay(props.events, day).some((e) => eventRange(e).allDay));
+  const showWorkDay = props.workHours != null || props.workDays != null;
 
   return (
     <View style={{ flex: 1 }}>
       <View style={styles.gridHeader}>
         {days.map((day) => {
           const today = isSameDay(day, now);
+          const selected = props.selectedDay ? isSameDay(day, props.selectedDay) : false;
+          const contents = (
+            <>
+              <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.gridHeadDow, today && styles.gridHeadNumToday]}>
+                {WEEKDAYS[day.getDay()]!.slice(0, days.length > 5 ? 1 : 3)}
+              </Text>
+              <Text numberOfLines={1} adjustsFontSizeToFit style={[styles.gridHeadNum, today && styles.gridHeadNumToday, selected && styles.gridHeadSelected]}>
+                {day.getDate()}
+              </Text>
+            </>
+          );
+          if (!props.onSelectDay) {
+            return (
+              <View key={day.toISOString()} style={styles.gridHeadCell}>
+                {contents}
+              </View>
+            );
+          }
           return (
-            <View key={day.toISOString()} style={styles.gridHeadCell}>
-              <Text style={[styles.gridHeadDow, today ? styles.gridHeadNumToday : null]}>{WEEKDAYS[day.getDay()]!.slice(0, 3)}</Text>
-              <Text style={[styles.gridHeadNum, today ? styles.gridHeadNumToday : null]}>{day.getDate()}</Text>
-            </View>
+            <TouchableOpacity
+              key={day.toISOString()}
+              style={styles.gridHeadBtn}
+              onPress={() => props.onSelectDay?.(day)}
+              accessibilityRole="button"
+              accessibilityLabel={`Select ${WEEKDAYS[day.getDay()]} ${day.getDate()}`}
+              accessibilityState={{ selected }}
+            >
+              {contents}
+            </TouchableOpacity>
           );
         })}
       </View>
@@ -264,8 +303,26 @@ export function TimeGrid(props: {
             const positioned = layoutDay(occurrencesOnDay(props.events, day), day);
             const isToday = isSameDay(day, now);
             const nowTop = ((now.getHours() * 60 + now.getMinutes()) / 60) * HOUR_HEIGHT;
+            const band = showWorkDay ? workDayBand(day, { workDays: props.workDays }) : null;
+            const bandStart = props.workHours ? props.workHours.startMin : band?.startMin ?? 0;
+            const bandEnd = props.workHours ? props.workHours.endMin : band?.endMin ?? 0;
+            const showBand = band != null && band.isWorkDay && bandEnd > bandStart;
+            const dayLabel = `${WEEKDAYS[day.getDay()]!.slice(0, 3)} ${day.getDate()}`;
+            const multiDay = days.length > 1;
             return (
               <View key={day.toISOString()} style={styles.dayCol}>
+                {showBand ? (
+                  <View
+                    pointerEvents="none"
+                    style={[
+                      styles.workBand,
+                      {
+                        top: (bandStart / 60) * HOUR_HEIGHT,
+                        height: ((bandEnd - bandStart) / 60) * HOUR_HEIGHT,
+                      },
+                    ]}
+                  />
+                ) : null}
                 {Array.from({ length: 24 }, (_, hour) => (
                   <TouchableOpacity
                     key={hour}
@@ -275,7 +332,7 @@ export function TimeGrid(props: {
                       const slot = new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, 0);
                       props.onPressSlot(slot);
                     }}
-                    accessibilityLabel={`New event at ${formatHourLabel(hour)}`}
+                    accessibilityLabel={multiDay ? `New event on ${dayLabel} at ${formatHourLabel(hour)}` : `New event at ${formatHourLabel(hour)}`}
                   />
                 ))}
                 {positioned.map((item) => {
@@ -285,11 +342,11 @@ export function TimeGrid(props: {
                     <TouchableOpacity
                       key={item.event.occurrenceId + item.event.occurrenceStart}
                       onPress={() => props.onPressEvent(item.event)}
-                      accessibilityLabel={item.event.title}
+                      accessibilityLabel={multiDay ? `${item.event.title || '(No title)'}, ${dayLabel}` : item.event.title}
                       style={[
                         styles.block,
                         {
-                          top: (item.startMin / 60) * HOUR_HEIGHT,
+                          top: Math.min((item.startMin / 60) * HOUR_HEIGHT, 24 * HOUR_HEIGHT - 20),
                           height: Math.max(20, ((item.endMin - item.startMin) / 60) * HOUR_HEIGHT - 1),
                           left: `${item.column * widthPct}%`,
                           width: `${widthPct}%`,

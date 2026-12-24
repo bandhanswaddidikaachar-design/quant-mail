@@ -61,17 +61,20 @@ export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.
 
   const canSubmit = !saving && current.length > 0 && next.length > 0 && confirm.length > 0;
 
+  /** Editing any field hides the previous error and success note, which no longer describe it. */
+  const edit = (set: (t: string) => void) => (t: string) => {
+    set(t);
+    setError(null);
+    setDone(null);
+  };
+
   return (
     <SubScreenShell title="Change password" onBack={onBack}>
-      {error ? <InlineState error={error} /> : null}
       <Text style={f.label}>Current password</Text>
       <TextInput
         style={f.input}
         value={current}
-        onChangeText={(t: string) => {
-          setCurrent(t);
-          setDone(null);
-        }}
+        onChangeText={edit(setCurrent)}
         secureTextEntry
         autoCapitalize="none"
         autoCorrect={false}
@@ -83,7 +86,7 @@ export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.
       <TextInput
         style={f.input}
         value={next}
-        onChangeText={setNext}
+        onChangeText={edit(setNext)}
         secureTextEntry
         autoCapitalize="none"
         autoCorrect={false}
@@ -96,7 +99,7 @@ export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.
       <TextInput
         style={f.input}
         value={confirm}
-        onChangeText={setConfirm}
+        onChangeText={edit(setConfirm)}
         secureTextEntry
         autoCapitalize="none"
         autoCorrect={false}
@@ -111,6 +114,8 @@ export function ChangePasswordScreen({ onBack }: { onBack: () => void }): React.
         </View>
         <ObsidianSwitch value={signOutOthers} onValueChange={setSignOutOthers} accessibilityLabel="Sign out of other devices" />
       </View>
+      {/* Next to the button, so it stays in view when the form is scrolled down with the keyboard up. */}
+      {error ? <InlineState error={error} /> : null}
       <TouchableOpacity
         style={[f.primaryButton, !canSubmit && f.primaryButtonDisabled]}
         onPress={submit}

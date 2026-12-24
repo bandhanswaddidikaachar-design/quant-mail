@@ -1197,6 +1197,16 @@
   .qs-switch[aria-checked='true']::after {
     transform: translateX(16px);
   }
+  /* The 44x28 pill stays as drawn. This transparent layer extends the tap area 8px up and down to
+     the 44px minimum. It belongs to the button, so a tap on it toggles the switch. */
+  .qs-switch::before {
+    content: '';
+    position: absolute;
+    top: -8px;
+    right: 0;
+    bottom: -8px;
+    left: 0;
+  }
   .qs-swatch {
     width: 44px;
     height: 44px;

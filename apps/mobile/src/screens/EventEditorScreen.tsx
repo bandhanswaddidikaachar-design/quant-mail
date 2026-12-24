@@ -4,6 +4,7 @@
  */
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { UNSTABLE_usePreventRemove } from '@react-navigation/native';
 import {
   ActivityIndicator,
   Alert,
@@ -32,6 +33,9 @@ import {
   updateEvent,
 } from '../lib/api-calendar';
 import { ContactSuggestion, suggestContacts } from '../lib/api-people';
+import { eventDraftSnapshot } from '../lib/event-editor-draft';
+import { liveSaveError } from '../lib/editor-save-error';
+import { readCachedPrefs } from '../lib/api-settings';
 import { Avatar } from '../components/people/Avatar';
 import { HeaderBar, HeaderTextButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
 import { PickerSheet } from '../components/calendar/MonthViews';
@@ -132,6 +136,7 @@ const useStyles = makeStyles((c) => ({
   slotHint: { color: c.muted, fontSize: 13, paddingHorizontal: 48, paddingBottom: 10 },
   meetUrl: { color: c.textSecondary, fontSize: 13, paddingHorizontal: 48, paddingBottom: 10 },
   error: { color: c.danger, fontSize: 14, paddingHorizontal: 16, paddingVertical: 10 },
+  errorBanner: { backgroundColor: c.dangerSubtle, borderBottomWidth: 1, borderBottomColor: c.danger },
   swatch: { width: 12, height: 12, borderRadius: 6, marginLeft: 8 },
 }));
 
@@ -173,10 +178,23 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const saveErrorSnapshotRef = useRef<string | null>(null);
+  const latestSnapshotRef = useRef('');
+  const [baseline, setBaseline] = useState<string | null>(null);
+  const [allowLeave, setAllowLeave] = useState(false);
+  const savingRef = useRef(false);
+  const allowLeaveRef = useRef(false);
+  const pendingActionRef = useRef<any>(null);
+  const prompting = useRef(false);
+  const dirtyRef = useRef(false);
 
   // Prefill from a detected event in an email (ThreadScreen). Existing events load their own values.
-  const [title, setTitle] = useState(!isEdit && typeof params.title === 'string' ? params.title.slice(0, 255) : '');
-  const [allDay, setAllDay] = useState(!isEdit && params.allDay === true);
+  const initialTitle = !isEdit && typeof params.title === 'string' ? params.title.slice(0, 255) : '';
+  const initialAllDay = !isEdit && params.allDay === true;
+  const initialDescription =
+    !isEdit && typeof params.description === 'string' ? params.description.slice(0, 20000) : '';
+  const [title, setTitle] = useState(initialTitle);
+  const [allDay, setAllDay] = useState(initialAllDay);
   const [start, setStart] = useState<Date>(initialStart);
   const [end, setEnd] = useState<Date>(initialEnd);
   const [recurrence, setRecurrence] = useState<Recurrence | null>(null);
@@ -186,9 +204,7 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
   const [reminder, setReminder] = useState<number | null>(15);
   const [showAs, setShowAs] = useState<ShowAs>('busy');
   const [calendarId, setCalendarId] = useState<string | undefined>(undefined);
-  const [description, setDescription] = useState(
-    !isEdit && typeof params.description === 'string' ? params.description.slice(0, 20000) : ''
-  );
+  const [description, setDescription] = useState(initialDescription);
   const [calendars, setCalendars] = useState<Calendar[]>([]);
 
   const [picker, setPicker] = useState<Picker>(null);
@@ -197,32 +213,84 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
   const [suggestions, setSuggestions] = useState<ContactSuggestion[]>([]);
   const [slots, setSlots] = useState<TimeSlot[] | null>(null);
   const [slotsLoading, setSlotsLoading] = useState(false);
-  const suggestTimer = useRef<any>(null);
+  const [weekStart, setWeekStart] = useState<number | undefined>(undefined);
 
   const load = async () => {
     setLoadError(null);
+    setBaseline(null);
+    allowLeaveRef.current = false;
+    setAllowLeave(false);
+    const blankCreateBaseline = (nextCalendarId?: string) =>
+      eventDraftSnapshot({
+        title: initialTitle,
+        allDay: initialAllDay,
+        start: initialStart,
+        end: initialEnd,
+        recurrence: null,
+        location: '',
+        attendees: [],
+        meetingUrl: null,
+        reminder: 15,
+        showAs: 'busy',
+        calendarId: nextCalendarId,
+        description: initialDescription,
+        personQuery: '',
+      });
+    // Seed the create baseline before awaiting calendars so early non-title edits are guarded.
+    if (!targetId) setBaseline(blankCreateBaseline());
     try {
       const cals = await listCalendars().catch(() => [] as Calendar[]);
       setCalendars(cals);
       if (!targetId) {
-        setCalendarId((cals.find((c) => c.isDefault) ?? cals[0])?.id);
+        const defaultCalendarId = (cals.find((c) => c.isDefault) ?? cals[0])?.id;
+        setCalendarId(defaultCalendarId);
+        setBaseline(blankCreateBaseline(defaultCalendarId));
         return;
       }
       setLoading(true);
       const event = await getEvent(targetId);
       const range = eventRange(event);
-      setTitle(event.title ?? '');
-      setAllDay(range.allDay);
-      setStart(range.start);
-      setEnd(range.allDay ? addDays(range.end, -1) : range.end);
-      setRecurrence(event.recurrence ?? null);
-      setLocation(event.location ?? '');
-      setAttendees(event.attendees ?? []);
-      setMeetingUrl(event.onlineMeetingUrl ?? null);
-      setReminder(event.reminderMinutes ?? null);
-      setShowAs(event.showAs ?? 'busy');
-      setCalendarId(event.calendarId);
-      setDescription(event.description ?? '');
+      const nextTitle = event.title ?? '';
+      const nextAllDay = range.allDay;
+      const nextStart = range.start;
+      const nextEnd = range.allDay ? addDays(range.end, -1) : range.end;
+      const nextRecurrence = event.recurrence ?? null;
+      const nextLocation = event.location ?? '';
+      const nextAttendees = event.attendees ?? [];
+      const nextMeetingUrl = event.onlineMeetingUrl ?? null;
+      const nextReminder = event.reminderMinutes ?? null;
+      const nextShowAs = event.showAs ?? 'busy';
+      const nextCalendarId = event.calendarId;
+      const nextDescription = event.description ?? '';
+      setTitle(nextTitle);
+      setAllDay(nextAllDay);
+      setStart(nextStart);
+      setEnd(nextEnd);
+      setRecurrence(nextRecurrence);
+      setLocation(nextLocation);
+      setAttendees(nextAttendees);
+      setMeetingUrl(nextMeetingUrl);
+      setReminder(nextReminder);
+      setShowAs(nextShowAs);
+      setCalendarId(nextCalendarId);
+      setDescription(nextDescription);
+      setBaseline(
+        eventDraftSnapshot({
+          title: nextTitle,
+          allDay: nextAllDay,
+          start: nextStart,
+          end: nextEnd,
+          recurrence: nextRecurrence,
+          location: nextLocation,
+          attendees: nextAttendees,
+          meetingUrl: nextMeetingUrl,
+          reminder: nextReminder,
+          showAs: nextShowAs,
+          calendarId: nextCalendarId,
+          description: nextDescription,
+          personQuery: '',
+        })
+      );
     } catch (e) {
       setLoadError(errorText(e));
     } finally {
@@ -231,28 +299,40 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
   };
 
   useEffect(() => {
+    let active = true;
     void load();
+    void readCachedPrefs().then((prefs) => {
+      if (active) setWeekStart(prefs.calendar?.weekStart);
+    }).catch(() => undefined);
+    return () => { active = false; };
   }, []);
 
-  // Attendee autocomplete (debounced).
+  // Ignore requests that resolve after a selection, a new query or dismissal.
   useEffect(() => {
-    if (suggestTimer.current) clearTimeout(suggestTimer.current);
     const q = personQuery.trim();
-    if (q.length < 1) {
-      setSuggestions([]);
-      return;
-    }
-    suggestTimer.current = setTimeout(() => {
+    setSuggestions([]);
+    if (!q) return;
+    let active = true;
+    const timer = setTimeout(() => {
       suggestContacts(q, 6)
-        .then((list) => setSuggestions(list.filter((s) => !attendees.some((a) => a.email === s.email))))
-        .catch(() => setSuggestions([]));
+        .then((list) => {
+          if (active) setSuggestions(list.filter((s) => !attendees.some((a) => a.email === s.email)));
+        })
+        .catch(() => undefined);
     }, 200);
-    return () => clearTimeout(suggestTimer.current);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
   }, [personQuery, attendees]);
 
   const addAttendee = (email: string, name?: string) => {
     const address = email.trim().toLowerCase();
-    if (!EMAIL_RE.test(address) || attendees.some((a) => a.email === address)) {
+    if (!EMAIL_RE.test(address)) {
+      if (address) Alert.alert('Check the email address', 'Choose a suggestion or enter a complete address.');
+      return;
+    }
+    if (attendees.some((a) => a.email.toLowerCase() === address)) {
       setPersonQuery('');
       return;
     }
@@ -290,12 +370,122 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
     }
   };
 
+  const currentSnapshot = eventDraftSnapshot({
+    title,
+    allDay,
+    start,
+    end,
+    recurrence,
+    location,
+    attendees,
+    meetingUrl,
+    reminder,
+    showAs,
+    calendarId,
+    description,
+    personQuery,
+  });
+  const hasUnsavedChanges = baseline !== null && !loading && !loadError && currentSnapshot !== baseline;
+  dirtyRef.current = hasUnsavedChanges;
+
+  // Errors are anchored to the snapshot that produced them: any edit clears them and reverting does not bring them back.
+  // Async failures may land after further edits, so anchor to the latest rendered snapshot instead of the closure's.
+  latestSnapshotRef.current = currentSnapshot;
+  const recordSaveError = (message: string) => {
+    saveErrorSnapshotRef.current = latestSnapshotRef.current;
+    setSaveError(message);
+  };
+  const clearSaveError = () => {
+    saveErrorSnapshotRef.current = null;
+    setSaveError(null);
+  };
+  const bannerError = liveSaveError({
+    error: saveError,
+    errorSnapshot: saveErrorSnapshotRef.current,
+    currentSnapshot,
+    saving,
+  });
+  useEffect(() => {
+    if (saveError && saveErrorSnapshotRef.current !== null && saveErrorSnapshotRef.current !== currentSnapshot) {
+      saveErrorSnapshotRef.current = null;
+      setSaveError(null);
+    }
+  }, [saveError, currentSnapshot]);
+
   const close = () => navigation?.goBack?.();
 
+  const finishLeave = (action?: any) => {
+    allowLeaveRef.current = true;
+    pendingActionRef.current = action ?? null;
+    setAllowLeave(true);
+  };
+
+  useEffect(() => {
+    if (!allowLeave || saving) return;
+    const action = pendingActionRef.current;
+    pendingActionRef.current = null;
+    if (action && typeof navigation?.dispatch === 'function') navigation.dispatch(action);
+    else close();
+  }, [allowLeave, saving, navigation]);
+
+  const confirmDiscard = (onDiscard: () => void) => {
+    if (prompting.current) return;
+    prompting.current = true;
+    Alert.alert(
+      'Discard changes?',
+      'Your changes to this event will be lost.',
+      [
+        {
+          text: 'Discard',
+          style: 'destructive',
+          onPress: () => {
+            prompting.current = false;
+            onDiscard();
+          },
+        },
+        {
+          text: 'Keep editing',
+          style: 'cancel',
+          onPress: () => {
+            prompting.current = false;
+          },
+        },
+      ],
+      {
+        cancelable: true,
+        onDismiss: () => {
+          prompting.current = false;
+        },
+      }
+    );
+  };
+
+  const requestClose = () => {
+    if (savingRef.current) return;
+    close();
+  };
+
+  // Guard Back, header X, Android hardware back and iOS modal swipe with the same
+  // changed-only prompt; clean forms close immediately without an alert.
+  UNSTABLE_usePreventRemove(!allowLeave && (hasUnsavedChanges || saving), ({ data }) => {
+    if (allowLeaveRef.current) return;
+    if (savingRef.current) return;
+    if (!dirtyRef.current) {
+      finishLeave(data?.action);
+      return;
+    }
+    confirmDiscard(() => finishLeave(data?.action));
+  });
+
   const save = async () => {
-    if (saving) return;
+    if (savingRef.current || allowLeaveRef.current) return;
+    if (personQuery.trim()) {
+      Alert.alert('Unfinished attendee', 'Add the attendee or clear the search field before saving.');
+      return;
+    }
+    savingRef.current = true;
     setSaving(true);
-    setSaveError(null);
+    clearSaveError();
     let timeZone: string | undefined;
     try {
       timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -321,23 +511,13 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
     try {
       if (targetId) await updateEvent(targetId, body, scope);
       else await createEvent(body);
-      close();
+      finishLeave();
     } catch (e) {
-      setSaveError(errorText(e));
+      recordSaveError(errorText(e));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
-  };
-
-  const confirmClose = () => {
-    if (!title.trim() && !isEdit) {
-      close();
-      return;
-    }
-    Alert.alert('Discard changes?', 'Your changes to this event will be lost.', [
-      { text: 'Discard', style: 'destructive', onPress: close },
-      { text: 'Keep editing', style: 'cancel' },
-    ]);
   };
 
   const Switch = rn.Switch;
@@ -346,7 +526,7 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
 
   const header = (
     <HeaderBar
-      onBack={confirmClose}
+      onBack={requestClose}
       backIcon={<IconX size={24} color={colors.text} />}
       title={isEdit ? 'Edit event' : 'New event'}
       right={
@@ -378,6 +558,11 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
   return (
     <View style={styles.root}>
       {header}
+      {bannerError ? (
+        <View style={styles.errorBanner} accessible accessibilityRole="alert" accessibilityLiveRegion="assertive">
+          <Text style={styles.error}>{bannerError}</Text>
+        </View>
+      ) : null}
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
           <TextInput
@@ -607,12 +792,12 @@ export function EventEditorScreen(props: { navigation?: any; route?: any }): Rea
             />
           </View>
 
-          {saveError ? <Text style={styles.error}>{saveError}</Text> : null}
         </ScrollView>
       </KeyboardAvoidingView>
 
       <PickerSheet
         visible={!!picker}
+        weekStart={weekStart}
         mode={picker?.mode ?? 'date'}
         title={picker ? `${picker.field === 'start' ? 'Start' : 'End'} ${picker.mode}` : undefined}
         value={picker?.field === 'end' ? end : start}

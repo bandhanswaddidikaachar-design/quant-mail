@@ -75,6 +75,12 @@ export interface AttachOptions {
   canInteract: { current: boolean };
   report: (hidden: boolean) => void;
   interrupt?: () => void;
+  /**
+   * False keeps the phone chrome (sticky header, folder chips, tab bar) in place while this pane scrolls:
+   * ownership, `canInteract` and lock handling stay the same, but a scroll never reports a hide. The
+   * Inbox list passes false. Defaults to true, which is the Wave 67 hide-on-scroll behaviour.
+   */
+  retractChrome?: boolean;
   env: OwnerEnv;
 }
 
@@ -83,6 +89,7 @@ export interface AttachOptions {
  * opens or closes, while this controller may still hold `hidden: true`). */
 export function attachMailScrollChrome(options: AttachOptions): { cleanup: () => void; shellShown: () => void } {
   const { pane, el, shell, app, locked, state, canInteract, report, interrupt, env } = options;
+  const retractChrome = options.retractChrome ?? true;
   const phone = env.matchMedia('(max-width: 767px)');
   let mode: ReturnType<typeof mailPaneMode> | undefined;
 
@@ -107,7 +114,7 @@ export function attachMailScrollChrome(options: AttachOptions): { cleanup: () =>
     // A lock or a zero height can clear without any mutation the observers see. Re-check before
     // trusting a non-active mode; desktop changes only through the media query listener.
     if (mode !== 'active' && mode !== 'desktop') syncOwner();
-    if (mode !== 'active' || !el.clientHeight) return;
+    if (mode !== 'active' || !el.clientHeight || !retractChrome) return;
     const prev = state.current;
     const next = stepScrollChrome(prev, el.scrollTop, { maxScrollTop: el.scrollHeight - el.clientHeight });
     state.current = next;

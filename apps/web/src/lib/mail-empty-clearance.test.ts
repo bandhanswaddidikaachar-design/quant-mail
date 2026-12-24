@@ -65,33 +65,31 @@ describe('Mail empty state rests above the pill row (phones)', () => {
   });
 
   /**
-   * At-rest geometry (coordinator #549): place the "Clear filters" button for a 578px and a 740px
-   * pane and check it ends above the pill band. Heights come from the real CSS; the header block
-   * height is an upper estimate from its rules.
+   * Budget against the 175px sticky header measured in the browser, plus an active
+   * filter strip when present. The live browser check also measures the actual button.
    */
-  it.each([578, 740])('at rest on a %ipx pane, "Clear filters" ends above the pill band', (pane) => {
+  it.each([[578, 175], [578, 227], [740, 227]] as const)('on a %ipx pane with a %ipx header the clear action ends above the pill', (pane, sticky) => {
     const globals = readFileSync(new URL('../app/globals.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
     const shell = readFileSync(new URL('../styles/shell.css', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
     const num = (css: string, re: RegExp) => Number(re.exec(css)?.[1]);
     const tabbar = num(shell, /--tabbar-h:\s*(\d+)px/);
-    const btnSm = num(globals, /\.btn\.sm \{\s*height:\s*(\d+)px/);
+    const btnSm = num(phone, /\.list-scroll > \.empty-state \.btn \{\s*min-height:\s*(\d+)px/);
+    expect(btnSm).toBeGreaterThanOrEqual(44);
     const gap = num(globals, /\.empty-state \{[^}]*gap:\s*(\d+)px/);
-    const art = num(mail, /\.empty-state:not\(\.empty-inbox\):not\(\.empty-quiet\) \.empty-art \{\s*width:\s*\d+px;\s*height:\s*(\d+)px/);
+    const art = num(phone, /\.list-scroll > \.empty-state \.empty-art \{\s*width:\s*\d+px;\s*height:\s*(\d+)px/);
     const pad = num(phone, /\.list-scroll > \.empty-state \{[^}]*padding-top:\s*(\d+)px/);
     const end = num(scroller, /padding-bottom:\s*(\d+)px/);
     for (const value of [tabbar, btnSm, gap, art, pad, end]) expect(Number.isFinite(value)).toBe(true);
 
     // The list scroller spans from below nothing (no phone top bar) to the tab bar top.
     const scrollerHeight = pane - tabbar;
-    // Upper estimate of the sticky block: header 48 + gap 8 + tabs 44 + chips 44 + paddings 14.
-    const sticky = 48 + 8 + 44 + 44 + 14;
-    // Empty state content: art + title line + two subtext lines + button with its 6px margin, gaps between.
-    const content = art + 20 + 2 * 17 + 6 + btnSm + 3 * gap;
+    // Include the icon's bottom margin, two rounded copy lines and the action's margin.
+    const content = art + 4 + 20 + 2 * 18 + 6 + btnSm + 3 * gap;
     const area = scrollerHeight - sticky - end;
     const top = sticky + Math.max(pad, (area - content) / 2);
     const buttonBottom = top + content;
     const pillTop = scrollerHeight - 16 - 52;
-    expect(area).toBeGreaterThan(content);
+    expect(area).toBeGreaterThanOrEqual(content + 2 * pad);
     expect(buttonBottom).toBeLessThan(pillTop);
   });
 });

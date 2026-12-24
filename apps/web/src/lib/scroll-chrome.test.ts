@@ -8,6 +8,7 @@ import {
   resetScrollChromeState,
   SCROLL_DELTA_HIDE_PX,
   SCROLL_DELTA_SHOW_PX,
+  SCROLL_LIMIT_TOLERANCE_PX,
   SCROLL_NOISE_PX,
   SCROLL_TOGGLE_COOLDOWN_MS,
   stepScrollChrome,
@@ -119,6 +120,39 @@ describe('stepScrollChrome', () => {
     // Clamp back to maxScrollTop does not produce a negative delta.
     const clamped = stepScrollChrome(bounced, 400, { maxScrollTop: 400, now: 1130 });
     expect(clamped.hidden).toBe(true);
+  });
+
+  it('hides on a fractional end-of-list sample (447.33 vs 447) but still absorbs real bounce', () => {
+    // W68 live mobile web: a 447.33px max scroll sample against the integer-rounded 447px max was
+    // classified as overscroll, so a large first scroll never hid the chrome.
+    const state = stepScrollChrome(createScrollChromeState(), 447.33, { maxScrollTop: 447, now: 1000 });
+    expect(state.hidden).toBe(true);
+    expect(state.lastY).toBe(447);
+
+    // Reversal reveals immediately from the clamped fractional end.
+    const revealed = stepScrollChrome(state, 400, { maxScrollTop: 447, now: 1060 });
+    expect(revealed.hidden).toBe(false);
+
+    // Control: the same offset inside a 448px max also hides.
+    const control = stepScrollChrome(createScrollChromeState(), 447.33, { maxScrollTop: 448, now: 1000 });
+    expect(control.hidden).toBe(true);
+    expect(control.lastY).toBe(447.33);
+
+    // Any overscroll beyond the subpixel tolerance is still an absorbed elastic bounce.
+    const beyond = SCROLL_LIMIT_TOLERANCE_PX + 0.01;
+    const bounced = stepScrollChrome(createScrollChromeState(), 447 + beyond, { maxScrollTop: 447, now: 1000 });
+    expect(bounced.hidden).toBe(false);
+    expect(bounced.accum).toBe(0);
+    expect(bounced.lastY).toBe(447);
+  });
+
+  it('keeps fractional-limit overshoot from overriding a lock or shrinking list', () => {
+    const hidden = stepScrollChrome(createScrollChromeState(), 447.33, { maxScrollTop: 447, now: 1000 });
+    expect(hidden.hidden).toBe(true);
+    const locked = stepScrollChrome(hidden, 447.33, { maxScrollTop: 447, lockedVisible: true, now: 1020 });
+    expect(locked).toMatchObject({ hidden: false, lastY: 447, accum: 0 });
+    const short = stepScrollChrome(hidden, 447.33, { maxScrollTop: 40, now: 1040 });
+    expect(short).toMatchObject({ hidden: false, lastY: 40, accum: 0 });
   });
 
   it('stays visible when container overflow is below minimum', () => {

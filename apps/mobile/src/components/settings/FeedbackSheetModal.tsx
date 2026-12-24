@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { KeyboardAvoidingView, Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Haptics from 'expo-haptics';
 import { makeStyles, useTheme } from '../../theme/ThemeProvider';
@@ -93,7 +93,10 @@ export function FeedbackSheetModal({
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <View style={[styles.container, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={[styles.container, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}
+      >
         <SheetHeader
           title="Send feedback"
           onClose={onClose}
@@ -105,6 +108,7 @@ export function FeedbackSheetModal({
         <ScrollView
           contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + spacing.xxl }]}
           keyboardShouldPersistTaps="handled"
+          keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
         >
           <Text style={styles.label}>What kind of feedback?</Text>
           <View style={styles.chipRow}>
@@ -153,7 +157,7 @@ export function FeedbackSheetModal({
             {senderEmail ? `, from ${senderEmail}` : ''}.
           </Text>
         </ScrollView>
-      </View>
+      </KeyboardAvoidingView>
     </Modal>
   );
 }

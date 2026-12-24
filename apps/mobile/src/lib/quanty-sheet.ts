@@ -8,7 +8,7 @@
 
 export type SheetSnap = 'closed' | 'half' | 'full';
 
-/** The sheet at half is this fraction of the window height. */
+/** Preferred half snap. Short phones need space for the header, scroll area and composer. */
 export const HALF_FRACTION = 0.5;
 /** Dragging below this fraction of the half height, when released slowly, closes the sheet. */
 export const CLOSE_BELOW_HALF_FRACTION = 0.6;
@@ -36,7 +36,10 @@ export function snapHeights(metrics: SheetMetrics): Record<SheetSnap, number> {
   const windowHeight = Math.max(MIN_WINDOW_HEIGHT, usable(metrics.windowHeight, MIN_WINDOW_HEIGHT));
   const insetTop = Number.isFinite(metrics.insetTop) && metrics.insetTop > 0 ? metrics.insetTop : 0;
   const full = Math.max(MIN_WINDOW_HEIGHT * HALF_FRACTION, windowHeight - insetTop - FULL_TOP_GAP);
-  const half = Math.min(full, Math.round(windowHeight * HALF_FRACTION));
+  // Leave a distinct expanded position even on short screens. On a 568dp phone a
+  // literal half (284dp) barely fits the fixed controls and can clip the input.
+  const minimumUsable = Math.min(384, full * 0.85);
+  const half = Math.min(full, Math.round(Math.max(minimumUsable, windowHeight * HALF_FRACTION)));
   return { closed: 0, half, full };
 }
 

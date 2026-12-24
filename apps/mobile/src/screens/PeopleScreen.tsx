@@ -29,6 +29,8 @@ import { ModuleSearchBar } from '../components/ModuleSearchBar';
 import { useModuleQuanty } from '../components/ModuleQuanty';
 import { UnifiedResults } from '../components/UnifiedResults';
 import { MODULE_SEARCH, NO_MAIL_FILTERS, type UnifiedTarget } from '../lib/unified-search';
+import { groupContacts, sortedContacts } from '../lib/contact-alphabet';
+import { listScopeKey, scoped, scopedValue, type Scoped } from '../lib/list-scope';
 
 type Filter = { kind: 'all' } | { kind: 'favorites' } | { kind: 'category'; name: string };
 
@@ -96,14 +98,8 @@ const useStyles = makeStyles((c) => ({
   addText: { color: c.accent, fontSize: 13, fontWeight: '600' },
 }));
 
-function sortKey(contact: Contact): string {
-  return (contact.displayName || contact.emails[0]?.address || '').trim().toLocaleLowerCase();
-}
-
-function letterOf(contact: Contact): string {
-  const first = sortKey(contact).charAt(0).toUpperCase();
-  return /[A-Z]/.test(first) ? first : '#';
-}
+type PeopleResult = { contacts: Contact[]; suggestions: ContactSuggestion[] };
+const NO_PEOPLE: PeopleResult = { contacts: [], suggestions: [] };
 
 function subtitle(contact: Contact): string {
   const job = [contact.jobTitle, contact.company].filter(Boolean).join(', ');
@@ -115,19 +111,25 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
   const { colors } = useTheme();
   const navigation = props.navigation;
 
-  const [contacts, setContacts] = useState<Contact[]>([]);
+  // Contacts and errors remember the search/filter that produced them, so a late or failed request for
+  // another filter never shows under the current filter chip (#927).
+  const [loaded, setLoaded] = useState<Scoped<PeopleResult>>(() => scoped<PeopleResult>(null, NO_PEOPLE));
+  const [errorState, setErrorState] = useState<Scoped<string | null>>(() => scoped<string | null>(null, null));
   const [categories, setCategories] = useState<ContactCategory[]>([]);
-  const [suggestions, setSuggestions] = useState<ContactSuggestion[]>([]);
   const [query, setQuery] = useState('');
   const [debounced, setDebounced] = useState('');
   const [filter, setFilter] = useState<Filter>({ kind: 'all' });
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [showFilter, setShowFilter] = useState(false);
   const requestId = useRef(0);
   const inFlight = useRef(false);
   const filterValue = filter.kind === 'all' ? 'all' : filter.kind === 'favorites' ? 'favorites' : `cat:${filter.name}`;
+  const scopeKey = useMemo(() => listScopeKey([debounced.trim(), filterValue]), [debounced, filterValue]);
+  const { contacts, suggestions } = useMemo(() => scopedValue(loaded, scopeKey, NO_PEOPLE), [loaded, scopeKey]);
+  const error = scopedValue(errorState, scopeKey, null);
+  // Between a filter change and its first response nothing is loaded for the new key: show a spinner.
+  const showLoading = loading || (loaded.key !== scopeKey && !error);
   const [searchFocused, setSearchFocused] = useState(false);
   const [searchCommit, setSearchCommit] = useState(0);
   const quanty = useModuleQuanty(navigation);
@@ -150,6 +152,7 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
       }
       inFlight.current = true;
       const id = (requestId.current += 1);
+      const key = scopeKey;
       if (mode === 'initial') setLoading(true);
       try {
         const [list, cats, sugg] = await Promise.all([
@@ -164,13 +167,12 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
             : Promise.resolve([] as ContactSuggestion[]),
         ]);
         if (id !== requestId.current) return;
-        setContacts(list);
+        setLoaded(scoped(key, { contacts: list, suggestions: sugg }));
         setCategories(cats);
-        setSuggestions(sugg);
-        setError(null);
+        setErrorState(scoped(key, null));
       } catch (e) {
         if (id !== requestId.current) return;
-        setError(errorText(e));
+        setErrorState(scoped(key, errorText(e)));
       } finally {
         if (id === requestId.current) {
           inFlight.current = false;
@@ -179,10 +181,11 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
         }
       }
     },
-    [debounced, filter]
+    [debounced, filter, scopeKey]
   );
 
   useEffect(() => {
+    // A key with no loaded results shows the spinner; a key that already has results refreshes quietly.
     void load(contacts.length === 0 ? 'initial' : 'silent');
   }, [load]);
 
@@ -190,19 +193,13 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
 
   const rows = useMemo<Row[]>(() => {
     const out: Row[] = [];
-    const sorted = [...contacts].sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
-    const favorites = sorted.filter((c) => c.favorite);
+    const favorites = sortedContacts(contacts).filter((c) => c.favorite);
     if (filter.kind === 'all' && !debounced.trim() && favorites.length > 0) {
       out.push({ type: 'favorites', key: 'favorites', contacts: favorites });
     }
-    let current = '';
-    for (const contact of sorted) {
-      const letter = letterOf(contact);
-      if (letter !== current) {
-        current = letter;
-        out.push({ type: 'header', key: `h-${letter}`, letter });
-      }
-      out.push({ type: 'contact', key: contact.id, contact });
+    for (const section of groupContacts(contacts)) {
+      out.push({ type: 'header', key: `h-${section.letter}`, letter: section.letter });
+      for (const contact of section.contacts) out.push({ type: 'contact', key: contact.id, contact });
     }
     if (suggestions.length > 0) out.push({ type: 'suggestions', key: 'suggestions', items: suggestions });
     return out;
@@ -284,7 +281,7 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
     );
   };
 
-  const empty = !loading && !error && contacts.length === 0 && suggestions.length === 0;
+  const empty = !showLoading && !error && contacts.length === 0 && suggestions.length === 0;
 
   return (
     <View style={styles.root}>
@@ -315,7 +312,7 @@ export function PeopleScreen(props: { navigation?: any; route?: any }): React.Re
         contentContainerStyle={{ flexGrow: 1, paddingBottom: 80 }}
         ListEmptyComponent={
           <StateView
-            loading={loading && contacts.length === 0}
+            loading={showLoading && contacts.length === 0}
             error={contacts.length === 0 ? error : null}
             onRetry={() => void load('initial')}
             empty={empty}

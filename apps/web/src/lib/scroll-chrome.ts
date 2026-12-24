@@ -3,6 +3,13 @@ export const SCROLL_DELTA_HIDE_PX = 18;
 export const SCROLL_DELTA_SHOW_PX = 12;
 export const SCROLL_MIN_OVERFLOW_PX = 180;
 export const SCROLL_NOISE_PX = 4;
+/**
+ * Fractional/subpixel-rounded `scrollTop` or max samples (e.g. a real 447.33px offset when the
+ * integer-rounded `scrollHeight - clientHeight` max is 447) are end-of-list clamping, not an
+ * elastic overscroll bounce. Stay well below the 6px bounce covered by the bounce tests, and let
+ * the normal delta/hysteresis/noise rules process the clamped movement.
+ */
+export const SCROLL_LIMIT_TOLERANCE_PX = 1;
 export const SCROLL_TOGGLE_COOLDOWN_MS = 180;
 /**
  * Space a hidden phone tab bar (56px) hands back to the scroller. The phone top bar no longer exists
@@ -166,7 +173,8 @@ export function resetScrollChromeState(
 /**
  * Hysteresis controller for retracting mobile top/bottom chrome on scroll.
  * - Stays visible near top or when locked (selection mode, search focus, overlays).
- * - Clamps negative iOS overscroll to 0 and ignores bottom-edge overscroll bounce.
+ * - Clamps negative iOS overscroll to 0 and ignores bottom-edge overscroll bounce, while
+ *   tolerating subpixel fractional overshoot of an integer rounded max scroll offset.
  * - Coalesces continuous small deltas but ignores isolated jitter.
  * - Reveals immediately on upward scroll, then enforces a short cooldown before
  *   hiding again so rapid direction flips cannot oscillate the top bar or tab bar.
@@ -194,10 +202,15 @@ export function stepScrollChrome(
   if (options?.lockedVisible || lastY <= topThreshold || limit + (hidden ? reclaim : 0) < minOverflow) {
     return resetScrollChromeState(state, lastY, now);
   }
-  if (rawScrollTop > limit || state.lastY > limit) {
-    // Ignore an elastic sample when the current anchor is already valid. Never
-    // interpret a reduced content height as movement in the opposite direction.
-    if (hidden && state.lastY <= limit && !state.accum && !state.pending) return state;
+  // A retracting tab bar can shrink the maximum one pixel per frame. Rebase
+  // even these tiny clamps: otherwise they coalesce into a false upward pan.
+  // Only the incoming DOM measurement can overshoot because of rounding.
+  if (state.lastY > limit) {
+    return { hidden, lastY, accum: 0, lastToggleAt };
+  }
+  if (rawScrollTop > limit + SCROLL_LIMIT_TOLERANCE_PX) {
+    // Ignore an elastic sample when the current anchor is already valid.
+    if (hidden && !state.accum && !state.pending) return state;
     return { hidden, lastY, accum: 0, lastToggleAt };
   }
 
@@ -216,7 +229,10 @@ export function stepScrollChrome(
   }
 
   if (hidden && reached) return resetScrollChromeState(state, lastY, now);
-  if (!hidden && reached && movement > 0 && (lastToggleAt === undefined || now - lastToggleAt >= cooldownMs)) {
+  // A single fling from the top to the end has no later sample to retry
+  // the hide. It cannot be a small direction flip caused by the bar itself.
+  const fullFling = state.lastY <= topThreshold && delta >= minOverflow && lastY >= limit - SCROLL_LIMIT_TOLERANCE_PX;
+  if (!hidden && reached && movement > 0 && (fullFling || lastToggleAt === undefined || now - lastToggleAt >= cooldownMs)) {
     return { hidden: true, lastY, accum: 0, lastToggleAt: now };
   }
   return { hidden, lastY, accum, lastToggleAt };

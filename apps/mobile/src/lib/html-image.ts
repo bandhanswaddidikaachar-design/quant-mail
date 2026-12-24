@@ -20,3 +20,11 @@ export function imageRatio(width: unknown, height: unknown): number | null {
 export function isTrackingPixel(width: unknown, height: unknown): boolean {
   return typeof width === 'number' && typeof height === 'number' && width > 0 && height > 0 && width <= 2 && height <= 2;
 }
+
+/** A newly fetched object must not inherit consent from a duplicate or missing message ID. */
+export function toggleImageConsent<T extends object>(current: ReadonlySet<T>, message: T): Set<T> {
+  const next = new Set(current);
+  if (next.has(message)) next.delete(message);
+  else next.add(message);
+  return next;
+}

@@ -1,11 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Modal, Platform, ScrollView, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Check, Moon, Settings, Sun } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
-import { ThemePref } from '../../lib/api-settings';
-import { ObsidianSwitch, SettingsRow, SettingsSection, SheetHeader } from './SettingsPrimitives';
+import { ThemePref, errorText } from '../../lib/api-settings';
+import { InlineState, ObsidianSwitch, SettingsRow, SettingsSection, SheetHeader } from './SettingsPrimitives';
 
 export const THEME_LABELS: Record<ThemePref, string> = {
   system: 'Use system setting',
@@ -25,11 +25,19 @@ export function ThemeModal({ visible, onClose }: ThemeModalProps): React.ReactNo
   const styles = useStyles();
   const { colors, prefs, scheme, setTheme, setHighContrast } = useTheme();
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-  const run = async (fn: () => Promise<void>) => {
+  useEffect(() => {
+    if (visible) setError(null);
+  }, [visible]);
+
+  const run = async (fn: () => Promise<void>, fallbackError: string) => {
     setBusy(true);
+    setError(null);
     try {
       await fn();
+    } catch (err) {
+      setError(errorText(err, fallbackError));
     } finally {
       setBusy(false);
     }
@@ -46,6 +54,7 @@ export function ThemeModal({ visible, onClose }: ThemeModalProps): React.ReactNo
       <View style={[styles.container, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
         <SheetHeader title="Appearance" onClose={onClose} actionLabel="Done" onAction={onClose} actionBusy={busy} />
         <ScrollView contentContainerStyle={[styles.content, { paddingBottom: insets.bottom + spacing.xxl }]}>
+          {error ? <InlineState error={error} /> : null}
           <View style={styles.preview} accessibilityLabel={`Preview of the ${scheme} theme`}>
             <View style={styles.previewLineStrong} />
             <View style={styles.previewLine} />
@@ -56,13 +65,13 @@ export function ThemeModal({ visible, onClose }: ThemeModalProps): React.ReactNo
             </Text>
           </View>
 
-          <SettingsSection title="Theme" footer="Synced to your QuantMail account across devices.">
+          <SettingsSection title="Theme" footer="Changes apply to your QuantMail account across devices.">
             {OPTIONS.map((option, index) => (
               <SettingsRow
                 key={option}
                 icon={iconFor(option)}
                 label={THEME_LABELS[option]}
-                onPress={() => run(() => setTheme(option))}
+                onPress={() => run(() => setTheme(option), 'Could not change the theme.')}
                 disabled={busy}
                 isLast={index === OPTIONS.length - 1}
                 rightElement={prefs.theme === option ? <Check size={18} color={colors.accent} /> : undefined}
@@ -77,7 +86,7 @@ export function ThemeModal({ visible, onClose }: ThemeModalProps): React.ReactNo
               rightElement={
                 <ObsidianSwitch
                   value={prefs.highContrast}
-                  onValueChange={(next) => run(() => setHighContrast(next))}
+                  onValueChange={(next) => run(() => setHighContrast(next), 'Could not change contrast.')}
                   disabled={busy}
                   accessibilityLabel="High contrast"
                 />

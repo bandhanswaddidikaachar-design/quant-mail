@@ -107,6 +107,19 @@ const useStyles = makeStyles((c) => ({
   rsvpLabel: { color: c.muted, fontSize: 12, paddingHorizontal: 20, paddingTop: 8 },
   description: { color: c.text, fontSize: 15, lineHeight: 22 },
   actionError: { color: c.danger, fontSize: 13, paddingHorizontal: 16, paddingTop: 8 },
+  titleCancelled: { textDecorationLine: 'line-through', color: c.textSecondary },
+  cancelledBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginHorizontal: 16,
+    marginBottom: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: c.danger,
+  },
+  cancelledText: { flex: 1, color: c.danger, fontSize: 14, fontWeight: '600', marginLeft: 8 },
 }));
 
 export function EventDetailScreen(props: { navigation?: any; route?: any }): React.ReactElement {
@@ -151,6 +164,9 @@ export function EventDetailScreen(props: { navigation?: any; route?: any }): Rea
   useEffect(() => onCalendarChanged(() => void load(false)), [load]);
 
   const goBack = () => navigation?.goBack?.();
+  // getEvent returns cancelled events unfiltered (only listEvents drops them), so an event opened by
+  // id (search, thread link) can be cancelled. It stays viewable and deletable but not editable or answerable.
+  const isCancelled = event?.status === 'cancelled';
   const isSeries = !!event && (!!event.recurrence || (eventId ?? '').includes(':'));
 
   const edit = (scope: EventScope) => {
@@ -230,9 +246,11 @@ export function EventDetailScreen(props: { navigation?: any; route?: any }): Rea
       right={
         event ? (
           <>
-            <HeaderIconButton label="Edit event" onPress={onEdit}>
-              <IconEdit size={20} color={colors.text} />
-            </HeaderIconButton>
+            {isCancelled ? null : (
+              <HeaderIconButton label="Edit event" onPress={onEdit}>
+                <IconEdit size={20} color={colors.text} />
+              </HeaderIconButton>
+            )}
             <HeaderIconButton label="Delete event" onPress={onDelete}>
               <IconTrash size={20} color={colors.danger} />
             </HeaderIconButton>
@@ -284,8 +302,15 @@ export function EventDetailScreen(props: { navigation?: any; route?: any }): Rea
       <ScrollView contentContainerStyle={styles.scroll}>
         <View style={styles.titleRow}>
           <View style={[styles.swatch, { backgroundColor: hex }]} />
-          <Text style={styles.title}>{event.title || '(No title)'}</Text>
+          <Text style={[styles.title, isCancelled ? styles.titleCancelled : null]}>{event.title || '(No title)'}</Text>
         </View>
+
+        {isCancelled ? (
+          <View style={styles.cancelledBanner} accessible accessibilityRole="alert" accessibilityLabel="This event was cancelled.">
+            <IconAlert size={18} color={colors.danger} />
+            <Text style={styles.cancelledText}>This event was cancelled.</Text>
+          </View>
+        ) : null}
 
         <View style={styles.row}>
           <View style={styles.rowIcon}>
@@ -311,7 +336,7 @@ export function EventDetailScreen(props: { navigation?: any; route?: any }): Rea
           </View>
         ) : null}
 
-        {event.onlineMeetingUrl ? (
+        {event.onlineMeetingUrl && !isCancelled ? (
           <View style={styles.row}>
             <View style={styles.rowIcon}>
               <IconVideo size={20} color={colors.muted} />
@@ -365,20 +390,22 @@ export function EventDetailScreen(props: { navigation?: any; route?: any }): Rea
               </View>
             </View>
             <Text style={styles.rsvpLabel}>Your response: {RESPONSE_LABEL[my] ?? 'No response'}</Text>
-            <View style={styles.rsvpRow}>
-              {rsvpOptions.map((option) => (
-                <TouchableOpacity
-                  key={option.key}
-                  style={[styles.rsvpBtn, my === option.key ? styles.rsvpBtnActive : null]}
-                  onPress={() => void onRespond(option.key)}
-                  disabled={busy}
-                  accessibilityLabel={option.label}
-                >
-                  {option.icon}
-                  <Text style={styles.rsvpText}>{option.label}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
+            {isCancelled ? null : (
+              <View style={styles.rsvpRow}>
+                {rsvpOptions.map((option) => (
+                  <TouchableOpacity
+                    key={option.key}
+                    style={[styles.rsvpBtn, my === option.key ? styles.rsvpBtnActive : null]}
+                    onPress={() => void onRespond(option.key)}
+                    disabled={busy}
+                    accessibilityLabel={option.label}
+                  >
+                    {option.icon}
+                    <Text style={styles.rsvpText}>{option.label}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            )}
           </>
         ) : null}
 

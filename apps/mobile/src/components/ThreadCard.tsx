@@ -25,6 +25,7 @@ import {
   threadSenderAddress,
   threadSenderName,
 } from '../lib/mail-utils';
+import { previewWithoutLinkQueries } from '../lib/snippet-links';
 import { FlagIcon, MailOpenIcon, PinIcon, PinOffIcon } from './mail-icons';
 import type { ThreadAction } from '../lib/swipe-core';
 import {
@@ -124,6 +125,61 @@ function recipientLabel(thread: Thread, senderAddress: string, fallback: string)
 
 function draftSnippet(body: string): string {
   return (body ?? '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+}
+
+const MAX_PREVIEW_CHARS = 120;
+
+/** Collapses whitespace and control characters so previews and spoken labels stay readable. */
+function cleanPreviewText(value: string | null | undefined): string {
+  return (value ?? '').replace(/[\u0000-\u001F\u007F]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+function subjectPreview(subject: string | null | undefined): string {
+  return cleanPreviewText(subject) || '(no subject)';
+}
+
+function snippetPreview(snippet: string | null | undefined, fallback: string): string {
+  // Link queries and fragments can carry magic-link tokens; drop them before truncating so neither
+  // the visible preview nor the spoken row label can expose a token or half of one.
+  const clean = previewWithoutLinkQueries(cleanPreviewText(snippet));
+  if (!clean) return fallback;
+  if (clean.length <= MAX_PREVIEW_CHARS) return clean;
+  return `${clean.slice(0, MAX_PREVIEW_CHARS - 1).trimEnd()}…`;
+}
+
+interface ThreadRowLabelInput {
+  selected: boolean;
+  unread: boolean;
+  flagged: boolean;
+  pinned: boolean;
+  riskLabel: string | null;
+  displayName: string;
+  subject: string;
+  snippet: string;
+  messageCount: number;
+  hasAttachment: boolean;
+  snoozed: boolean;
+  time: string;
+}
+
+/** Spoken row name: state first, then sender, subject, preview and visual metadata. */
+function threadRowAccessibilityLabel(input: ThreadRowLabelInput): string {
+  const parts: string[] = [];
+  if (input.selected) parts.push('Selected');
+  if (input.unread) parts.push('Unread');
+  if (input.flagged) parts.push('Flagged');
+  if (input.pinned) parts.push('Pinned');
+  if (input.riskLabel) parts.push(input.riskLabel);
+  parts.push(cleanPreviewText(input.displayName) || 'Unknown sender');
+  parts.push(subjectPreview(input.subject));
+  const snippet = snippetPreview(input.snippet, '');
+  if (snippet) parts.push(snippet);
+  if (input.messageCount > 1) parts.push(`${input.messageCount} messages`);
+  if (input.hasAttachment) parts.push('Has attachments');
+  if (input.snoozed) parts.push('Snoozed');
+  const time = cleanPreviewText(input.time);
+  if (time) parts.push(time);
+  return parts.join('. ');
 }
 
 function specFor(action: ThreadAction | null, thread: Thread, colors: ThemeColors): SwipeActionSpec | null {
@@ -406,6 +462,23 @@ export function ThreadCard({
     threadMessages(thread).some((message: Message) => (message.attachments?.length ?? 0) > 0);
   const snoozedAt = thread.folder === 'SNOOZED' && thread.snoozedUntil ? thread.snoozedUntil : null;
   const unread = thread.unread;
+  const riskLabel =
+    phishing === 'phishing' ? 'Phishing risk' : phishing === 'suspicious' ? 'Suspicious sender' : null;
+  const timeLabel = formatMailDate(snoozedAt ?? thread.lastMessageAt);
+  const rowLabel = threadRowAccessibilityLabel({
+    selected,
+    unread,
+    flagged: thread.flagged,
+    pinned: Boolean(thread.pinned),
+    riskLabel,
+    displayName,
+    subject: thread.subject,
+    snippet: thread.snippet,
+    messageCount: thread.messageCount,
+    hasAttachment,
+    snoozed: Boolean(snoozedAt),
+    time: timeLabel,
+  });
 
   const specs = (actions: ThreadAction | ThreadAction[] | null) =>
     usableSwipeActions(asList(actions), thread.folder)
@@ -436,7 +509,7 @@ export function ThreadCard({
         }}
         delayLongPress={260}
         accessibilityRole="button"
-        accessibilityLabel={`${selected ? 'Selected. ' : ''}${unread ? 'Unread. ' : ''}${thread.flagged ? 'Flagged. ' : ''}${thread.pinned ? 'Pinned. ' : ''}${displayName}. ${thread.subject}`}
+        accessibilityLabel={rowLabel}
         accessibilityHint={
           selectionMode
             ? 'Double tap to select or deselect.'
@@ -500,17 +573,32 @@ export function ThreadCard({
             ) : null}
             <View style={styles.flexSpacer} />
             {thread.pinned ? (
-              <View style={styles.inlineIcon} accessibilityLabel="Pinned">
+              <View
+                style={styles.inlineIcon}
+                accessible={false}
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+              >
                 <PinIcon size={12} color={colors.accent} />
               </View>
             ) : null}
             {risky ? (
-              <View style={styles.inlineIcon}>
+              <View
+                style={styles.inlineIcon}
+                accessible={false}
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+              >
                 <ShieldAlert size={13} color={riskColor} />
               </View>
             ) : null}
             {snoozedAt ? (
-              <View style={styles.inlineIcon}>
+              <View
+                style={styles.inlineIcon}
+                accessible={false}
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+              >
                 <Clock size={12} color={ORANGE} />
               </View>
             ) : null}
@@ -522,20 +610,25 @@ export function ThreadCard({
               ]}
               numberOfLines={1}
             >
-              {formatMailDate(snoozedAt ?? thread.lastMessageAt)}
+              {timeLabel}
             </Text>
           </View>
 
           <Text style={[styles.subject, unread && styles.subjectUnread]} numberOfLines={1}>
-            {thread.subject || '(no subject)'}
+            {subjectPreview(thread.subject)}
           </Text>
 
           <View style={styles.lineThree}>
-            <Text style={styles.snippet} numberOfLines={1}>
-              {thread.snippet || 'No preview text'}
+            <Text style={styles.snippet} numberOfLines={2}>
+              {snippetPreview(thread.snippet, 'No preview text')}
             </Text>
             {hasAttachment ? (
-              <View style={styles.inlineIcon} accessibilityLabel="Has attachments">
+              <View
+                style={styles.inlineIcon}
+                accessible={false}
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+              >
                 <Paperclip size={13} color={colors.muted} />
               </View>
             ) : null}
@@ -546,6 +639,7 @@ export function ThreadCard({
               style={styles.starToggle}
               accessibilityRole="button"
               accessibilityLabel={thread.flagged ? 'Remove flag' : 'Flag conversation'}
+              accessibilityState={{ disabled: selectionMode, selected: thread.flagged }}
             >
               <FlagIcon
                 size={15}
@@ -610,7 +704,7 @@ export function DraftRow({
         activeOpacity={0.85}
         onPress={() => onPress(draft)}
         accessibilityRole="button"
-        accessibilityLabel={`Draft to ${recipientText}. ${draft.subject || 'No subject'}`}
+        accessibilityLabel={`Draft to ${cleanPreviewText(recipientText) || 'No recipient'}. ${subjectPreview(draft.subject)}. ${snippetPreview(snippet, 'No content yet')}. ${cleanPreviewText(formatMailDate(draft.updatedAt))}`}
         accessibilityHint="Tap to continue editing, swipe to delete"
         accessibilityActions={[{ name: 'delete', label: 'Delete draft' }]}
         onAccessibilityAction={(event: any) => {
@@ -633,12 +727,12 @@ export function DraftRow({
             </Text>
           </View>
           <Text style={styles.subject} numberOfLines={1}>
-            {draft.subject || '(no subject)'}
+            {subjectPreview(draft.subject)}
           </Text>
           <View style={styles.lineThree}>
             <Text style={styles.draftTag}>Draft</Text>
-            <Text style={styles.snippet} numberOfLines={1}>
-              {snippet || 'No content yet'}
+            <Text style={styles.snippet} numberOfLines={2}>
+              {snippetPreview(snippet, 'No content yet')}
             </Text>
           </View>
         </View>

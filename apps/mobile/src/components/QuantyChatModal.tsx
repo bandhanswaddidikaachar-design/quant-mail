@@ -118,6 +118,10 @@ const THREAD_PROMPTS = [
   'Any OTP or deadline?',
 ];
 
+// The default half sheet leaves roughly 200dp for the body on a phone. Below this measured height
+// the welcome drops its decorative badge and uses a 2x2 prompt grid so intro and starters fit.
+const COMPACT_WELCOME_HEIGHT = 440;
+
 export function QuantyChatModal(props: QuantyChatModalProps): React.ReactNode {
   // Never reuse chat, approvals or pickers across opens, accounts or threads: a new key remounts the
   // session. The sheet itself unmounts when `visible` turns false, so it animates in on every open.
@@ -154,6 +158,8 @@ function QuantySession({
   const { turns, input, sending, error, stopped, copiedKey, expandedSources, lastPrompt } = state;
   // The sheet (QuantySheet) owns keyboard avoidance; the bottom inset is applied unless it is open.
   const [keyboardVisible, setKeyboardVisible] = useState(false);
+  // Measured body viewport height; the sheet's half snap can leave too little room for the full welcome.
+  const [bodyHeight, setBodyHeight] = useState(0);
   const [mcp, setMcp] = useState<McpStatus>(MCP_IDLE);
   const mcpChecked = useRef(false);
   const mcpInFlight = useRef(false);
@@ -353,9 +359,31 @@ function QuantySession({
   const mcpAction = mcpChipAction(mcp);
   const mcpDotStyle = mcp.state === 'reachable' ? styles.dotOk : mcp.state === 'checking' || mcp.state === 'idle' ? styles.dotWait : styles.dotWarn;
   const prompts = activeThread ? THREAD_PROMPTS : STARTER_PROMPTS;
+  const compactWelcome = !hasTurns && bodyHeight > 0 && bodyHeight < COMPACT_WELCOME_HEIGHT;
+
+  const shortcuts = (
+    <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
+      style={styles.shortcuts} contentContainerStyle={styles.shortcutRow}>
+      {SHORTCUTS.map(({ intent, label }) => (
+        <TouchableOpacity
+          key={intent}
+          style={styles.shortcut}
+          accessibilityRole="button"
+          accessibilityLabel={label}
+          accessibilityState={{ disabled: sending }}
+          disabled={sending}
+          onPress={() => void sendPrompt(input.trim() || label, intent)}
+        >
+          <Text style={styles.followUpText}>{label}</Text>
+        </TouchableOpacity>
+      ))}
+    </ScrollView>
+  );
 
   return (
     <View style={styles.container}>
+      {/* The sheet's own height already stops below the top safe-area inset (snapHeights in
+          lib/quanty-sheet.ts), so the header adds breathing room only and not pad.headerTop. */}
       <View style={[
         styles.header,
         { paddingTop: spacing.xs, paddingLeft: pad.side.left, paddingRight: pad.side.right },
@@ -391,64 +419,74 @@ function QuantySession({
         </TouchableOpacity>
       </View>
 
-      <View style={[styles.statusRow, { paddingLeft: pad.side.left, paddingRight: pad.side.right }]}>
-        {mcpAction === 'none' || mcp.state === 'idle' || mcp.state === 'checking' ? (
-          <View style={styles.statusChip} accessible accessibilityLabel={mcpAccessibilityLabel(mcp)} accessibilityLiveRegion="polite">
-            <View style={[styles.statusDot, mcpDotStyle]} />
-            <Text style={styles.statusText} numberOfLines={1}>{mcp.label || 'Checking connection\u2026'}</Text>
-          </View>
-        ) : (
-          <TouchableOpacity
-            style={[styles.statusChip, styles.statusChipTap]}
-            onPress={() => (mcpAction === 'retry' ? checkMcp(true) : onOpenSettings ? (onClose(), onOpenSettings()) : undefined)}
-            accessibilityRole="button"
-            accessibilityLabel={`${mcpAccessibilityLabel(mcp)}. ${mcpAction === 'retry' ? 'Tap to check again' : 'Tap to open settings'}`}
-          >
-            <View style={[styles.statusDot, mcpDotStyle]} />
-            <Text style={styles.statusText} numberOfLines={1}>{mcp.label}</Text>
-          </TouchableOpacity>
-        )}
-        {onOpenSettings ? (
-          <TouchableOpacity
-            style={styles.settingsLink}
-            onPress={() => { onClose(); onOpenSettings(); }}
-            accessibilityRole="link"
-            accessibilityLabel="Quanty and MCP settings"
-          >
-            <Settings size={15} color={colors.accent} />
-            <Text style={styles.settingsLinkText}>Quanty & MCP settings</Text>
-          </TouchableOpacity>
-        ) : null}
-      </View>
-
       <ScrollView
         ref={scrollRef}
         style={styles.body}
         contentContainerStyle={[
           styles.bodyContent,
           { paddingBottom: spacing.lg, paddingLeft: pad.side.left, paddingRight: pad.side.right },
+          compactWelcome && styles.bodyContentCompact,
         ]}
+        onLayout={(event: { nativeEvent: { layout: { height: number } } }) => {
+          const next = event.nativeEvent.layout.height;
+          if (!Number.isFinite(next)) return;
+          setBodyHeight((previous) => (Math.abs(previous - next) < 1 ? previous : next));
+        }}
         keyboardShouldPersistTaps="handled"
       >
-        {!hasTurns ? (
-          <View style={styles.welcome}>
-            <View style={styles.welcomeBadge}>
-              <Sparkles size={24} color={colors.brand} />
+        {/* Keep status reachable by scrolling rather than squeezing the chat and input. */}
+        <View style={styles.statusRow}>
+          {mcpAction === 'none' || mcp.state === 'idle' || mcp.state === 'checking' ? (
+            <View style={styles.statusChip} accessible accessibilityLabel={mcpAccessibilityLabel(mcp)} accessibilityLiveRegion="polite">
+              <View style={[styles.statusDot, mcpDotStyle]} />
+              <Text style={styles.statusText} numberOfLines={1}>{mcp.label || 'Checking connection\u2026'}</Text>
             </View>
+          ) : (
+            <TouchableOpacity
+              style={[styles.statusChip, styles.statusChipTap]}
+              onPress={() => (mcpAction === 'retry' ? checkMcp(true) : onOpenSettings ? (onClose(), onOpenSettings()) : undefined)}
+              accessibilityRole="button"
+              accessibilityLabel={`${mcpAccessibilityLabel(mcp)}. ${mcpAction === 'retry' ? 'Tap to check again' : 'Tap to open settings'}`}
+            >
+              <View style={[styles.statusDot, mcpDotStyle]} />
+              <Text style={styles.statusText} numberOfLines={1}>{mcp.label}</Text>
+            </TouchableOpacity>
+          )}
+          {onOpenSettings ? (
+            <TouchableOpacity
+              style={styles.settingsLink}
+              onPress={() => { onClose(); onOpenSettings(); }}
+              accessibilityRole="link"
+              accessibilityLabel="Quanty and MCP settings"
+            >
+              <Settings size={15} color={colors.accent} />
+              <Text style={styles.settingsLinkText} numberOfLines={2}>Quanty & MCP settings</Text>
+            </TouchableOpacity>
+          ) : null}
+        </View>
+        {!hasTurns ? (
+          <View style={[styles.welcome, compactWelcome && styles.welcomeCompact]}>
+            {compactWelcome ? null : (
+              <View style={styles.welcomeBadge}>
+                <Sparkles size={24} color={colors.brand} />
+              </View>
+            )}
             <Text style={styles.welcomeTitle}>Ask Quanty anything about your mail</Text>
             <Text style={styles.welcomeHint}>
               {activeThread
                 ? `Ask for a summary, action items, OTPs, or a reply draft for "${threadSubject || 'this thread'}".`
                 : 'Summarize threads, find unread items, copy OTPs, or draft emails in seconds.'}
             </Text>
-            <View style={styles.promptGrid}>
+            <View style={[styles.promptGrid, compactWelcome && styles.promptGridCompact]}>
               {prompts.map((prompt) => (
                 <TouchableOpacity
                   key={prompt}
-                  style={styles.promptChip}
+                  style={[styles.promptChip, compactWelcome && styles.promptChipCompact, sending && styles.disabled]}
                   onPress={() => void sendPrompt(prompt)}
+                  disabled={sending}
                   accessibilityRole="button"
                   accessibilityLabel={prompt}
+                  accessibilityState={{ disabled: sending }}
                 >
                   <Text style={styles.promptChipText}>{prompt}</Text>
                 </TouchableOpacity>
@@ -731,31 +769,17 @@ function QuantySession({
             ) : null}
           </View>
         ) : null}
+        {keyboardVisible ? shortcuts : null}
       </ScrollView>
 
       <View style={[
         styles.composerWrap,
         { paddingBottom: pad.composerBottom, paddingLeft: pad.side.left, paddingRight: pad.side.right },
       ]}>
-        <ScrollView horizontal showsHorizontalScrollIndicator={false} keyboardShouldPersistTaps="handled"
-          style={styles.shortcuts} contentContainerStyle={styles.shortcutRow}>
-          {SHORTCUTS.map(({ intent, label }) => (
-            <TouchableOpacity
-              key={intent}
-              style={styles.shortcut}
-              accessibilityRole="button"
-              accessibilityLabel={label}
-              accessibilityState={{ disabled: sending }}
-              disabled={sending}
-              onPress={() => void sendPrompt(input.trim() || label, intent)}
-            >
-              <Text style={styles.followUpText}>{label}</Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
+        {!keyboardVisible ? shortcuts : null}
         <View style={styles.inputRow}>
           <TextInput
-            style={styles.input}
+            style={[styles.input, keyboardVisible && { maxHeight: 76 }]}
             value={input}
             onChangeText={(value: string) => dispatch({ type: 'set-input', value })}
             placeholder={activeThread ? 'Ask about this thread...' : 'Ask Quanty about your mail...'}
@@ -865,13 +889,14 @@ const useStyles = makeStyles((colors) => ({
   dotWait: { backgroundColor: colors.muted },
   statusText: { flexShrink: 1, color: colors.textSecondary, fontSize: typography.fontSizes.xs },
   settingsLink: {
+    maxWidth: '58%',
     minHeight: 44,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
     paddingLeft: spacing.sm,
   },
-  settingsLinkText: { color: colors.accent, fontSize: typography.fontSizes.xs, fontWeight: typography.fontWeights.semibold },
+  settingsLinkText: { flexShrink: 1, color: colors.accent, fontSize: typography.fontSizes.xs, fontWeight: typography.fontWeights.semibold },
   disclaimer: {
     color: colors.muted,
     fontSize: typography.fontSizes.tiny,
@@ -895,10 +920,18 @@ const useStyles = makeStyles((colors) => ({
     padding: spacing.base,
     gap: spacing.md,
   },
+  bodyContentCompact: {
+    paddingTop: spacing.sm,
+    paddingBottom: spacing.sm,
+  },
   welcome: {
     alignItems: 'center',
     paddingTop: spacing.xl,
     gap: spacing.sm,
+  },
+  welcomeCompact: {
+    paddingTop: 0,
+    gap: spacing.xs,
   },
   welcomeBadge: {
     width: 52,
@@ -925,6 +958,12 @@ const useStyles = makeStyles((colors) => ({
     gap: spacing.sm,
     marginTop: spacing.md,
   },
+  promptGridCompact: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: spacing.sm,
+    marginTop: spacing.xs,
+  },
   promptChip: {
     minHeight: 44,
     justifyContent: 'center',
@@ -934,6 +973,12 @@ const useStyles = makeStyles((colors) => ({
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.surface,
+  },
+  promptChipCompact: {
+    flexGrow: 1,
+    flexBasis: '46%',
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.sm,
   },
   promptChipText: {
     color: colors.text,

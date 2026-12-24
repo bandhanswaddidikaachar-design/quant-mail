@@ -231,23 +231,42 @@ export function ThemeProvider({ children }: { children: React.ReactNode }): Reac
     };
   }, [applyRemote]);
 
+  // Writes to PUT /v1/prefs first, then mirrors the accepted value locally. A failed save
+  // rolls back the optimistic state/cache and rejects so the caller can show an error
+  // instead of leaving a local choice that looks synced.
   const persist = useCallback(async (patch: Partial<ThemePrefs>) => {
-    const merged: ThemePrefs = { ...prefsRef.current, ...patch };
+    const previous = prefsRef.current;
+    const merged: ThemePrefs = { ...previous, ...patch };
     prefsRef.current = merged;
     setPrefs(merged);
-    await writeCachedThemePrefs(merged);
     try {
       await savePrefs(patch);
+    } catch (err) {
+      prefsRef.current = previous;
+      setPrefs(previous);
+      try {
+        await writeCachedThemePrefs(previous);
+      } catch {
+        // Best-effort cache restore; the in-memory rollback above already happened.
+      }
+      throw err;
+    }
+    try {
+      await writeCachedThemePrefs(merged);
     } catch {
-      // Local mirror keeps the choice; the next successful PUT syncs it.
+      // The server accepted the change; the cache is only a local mirror.
     }
   }, []);
 
   const setTheme = useCallback((theme: ThemePref) => persist({ theme }), [persist]);
   const setHighContrast = useCallback(
     (enabled: boolean) => {
+      const previousExplicit = explicitHighContrast.current;
       explicitHighContrast.current = true;
-      return persist({ highContrast: enabled });
+      return persist({ highContrast: enabled }).catch((err) => {
+        explicitHighContrast.current = previousExplicit;
+        throw err;
+      });
     },
     [persist]
   );

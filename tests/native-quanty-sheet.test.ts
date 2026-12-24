@@ -27,6 +27,14 @@ describe('quanty sheet geometry', () => {
     expect(snapHeights({ windowHeight: 800, insetTop: Number.NaN }).full).toBe(792);
   });
 
+  it('leaves a usable scroll area between controls on a short phone', () => {
+    const short = snapHeights({ windowHeight: 568, insetTop: 24 });
+    expect(short.half).toBe(384);
+    expect(short.full).toBe(536);
+    expect(settleSnap({ height: short.half, velocityUp: 0, start: 'half' }, short)).toBe('half');
+    expect(settleSnap({ height: short.full, velocityUp: 0, start: 'half' }, short)).toBe('full');
+  });
+
   it('half never exceeds full on a short window with a keyboard open', () => {
     const short = snapHeights({ windowHeight: 360, insetTop: 24 });
     expect(short.half).toBeLessThanOrEqual(short.full);

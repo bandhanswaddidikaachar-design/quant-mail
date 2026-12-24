@@ -100,6 +100,10 @@ declare module '@react-navigation/native' {
   export const useNavigation: <T = any>() => T;
   export const useRoute: <T = any>() => T;
   export const useFocusEffect: (effect: () => void | (() => void)) => void;
+  export const UNSTABLE_usePreventRemove: (
+    preventRemove: boolean,
+    callback: (options: { data: { action: import('@react-navigation/routers').NavigationAction } }) => void,
+  ) => void;
   export const DefaultTheme: any;
   export const DarkTheme: any;
 }

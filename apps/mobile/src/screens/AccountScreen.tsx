@@ -341,7 +341,8 @@ export const AccountScreen: React.FC<AccountScreenProps> = ({
         {loading && accounts.length === 0 ? (
           <InlineState loading />
         ) : accounts.length === 0 ? (
-          <InlineState empty="No mailboxes connected. Add Gmail, Outlook or any IMAP address." />
+          // A failed load with nothing cached is an error (shown above with Try again), not an empty account list.
+          loadError ? null : <InlineState empty="No mailboxes connected. Add Gmail, Outlook or any IMAP address." />
         ) : (
           <>
             {primaryAccount ? (
@@ -494,6 +495,7 @@ const useStyles = makeStyles((c) => ({
     borderRadius: radii.md,
     paddingHorizontal: spacing.md,
     paddingVertical: spacing.xs,
+    minHeight: 44,
   },
   actionText: {
     color: c.textSecondary,

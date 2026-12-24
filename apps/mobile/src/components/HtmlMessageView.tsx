@@ -13,6 +13,7 @@ export interface HtmlMessageViewProps {
   text: string;
   allowRemoteImages: boolean;
   onBlockedImagesChange?: (count: number) => void;
+  renderImageControls?: (hidden: number) => React.ReactNode;
   onOpenLink?: (url: string) => void;
 }
 
@@ -395,6 +396,7 @@ export function HtmlMessageView({
   text,
   allowRemoteImages,
   onBlockedImagesChange,
+  renderImageControls,
   onOpenLink,
 }: HtmlMessageViewProps): React.ReactNode {
   const styles = useStyles();
@@ -409,7 +411,7 @@ export function HtmlMessageView({
       const folded: Block[] = split.quoted
         ? [{ kind: 'paragraph', quote: true, runs: [{ text: split.quoted, style: {} }] }]
         : [];
-      return { document: { blocks: [...blocks, ...folded], truncated: false }, blocked: 0, foldAt: split.quoted ? blocks.length : -1 };
+      return { document: { blocks: [...blocks, ...folded], truncated: false }, blocked: 0, hidden: 0, foldAt: split.quoted ? blocks.length : -1 };
     }
     const trackerScan = sanitizeMailHtml(source, { blockRemoteImages: false });
     const renderable = allowRemoteImages
@@ -422,7 +424,11 @@ export function HtmlMessageView({
         text: blockPlainText(block),
       })),
     );
-    return { document, blocked: trackerScan.blockedTrackersCount ?? trackerScan.blockedImages ?? 0, foldAt };
+    const blocked = trackerScan.blockedTrackersCount ?? trackerScan.blockedImages ?? 0;
+    // Only offer to load images that explicit consent can reveal. Tracking pixels
+    // remain blocked in both modes. Reuse this expanded message's two scans.
+    const hidden = Math.max(0, (renderable.blockedTrackersCount ?? 0) - blocked);
+    return { document, blocked, hidden, foldAt };
   }, [html, text, allowRemoteImages]);
 
   const blockedCallback = useRef<((count: number) => void) | undefined>(onBlockedImagesChange);
@@ -475,10 +481,11 @@ export function HtmlMessageView({
       );
     });
 
+  const controls = allowRemoteImages || prepared.hidden > 0 ? renderImageControls?.(prepared.hidden) : null;
   if (prepared.document.blocks.length === 0) {
     return (
       <View style={styles.container}>
-        <Text style={styles.empty}>This message has no displayable body.</Text>
+        {controls ?? <Text style={styles.empty}>This message has no displayable body.</Text>}
       </View>
     );
   }
@@ -540,6 +547,7 @@ export function HtmlMessageView({
 
   return (
     <View style={styles.container}>
+      {controls}
       {head.map((block, index) => renderBlock(block, index))}
       {folded.length > 0 ? (
         <>

@@ -5,6 +5,7 @@ import { Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useTheme } from '../../theme/ThemeProvider';
 import { InlineState } from '../../components/settings/SettingsPrimitives';
 import { CalendarPrefs, CalendarViewPref } from '../../lib/api-settings';
+import { DEFAULT_CALENDAR_PREFS, normalizeCalendarPrefs, toggleWorkDay } from '../../lib/calendar-views';
 import { SubScreenProps, SubScreenShell, saveErrorText, useFieldStyles } from './SubScreenShell';
 
 const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -17,28 +18,29 @@ const VIEWS: { key: CalendarViewPref; label: string }[] = [
 ];
 const CLOCK_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 
-export const DEFAULT_CALENDAR_PREFS: CalendarPrefs = {
-  weekStart: 0,
-  workDays: [1, 2, 3, 4, 5],
-  workStart: '09:00',
-  workEnd: '17:00',
-  defaultView: 'workweek',
-};
+export { DEFAULT_CALENDAR_PREFS };
 
 export function CalendarPrefsScreen({ prefs, onSave, onBack }: SubScreenProps): React.ReactNode {
   const f = useFieldStyles();
   const { colors } = useTheme();
-  const initial = { ...DEFAULT_CALENDAR_PREFS, ...(prefs.calendar ?? {}) };
+  const initial = { ...normalizeCalendarPrefs(prefs.calendar) };
   const [weekStart, setWeekStart] = useState(initial.weekStart);
-  const [view, setView] = useState<CalendarViewPref>(initial.defaultView);
+  const [view, setView] = useState<CalendarViewPref>(initial.defaultView ?? 'workweek');
   const [workDays, setWorkDays] = useState<number[]>(initial.workDays);
   const [workStart, setWorkStart] = useState(initial.workStart);
   const [workEnd, setWorkEnd] = useState(initial.workEnd);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const toggleDay = (d: number) =>
-    setWorkDays((prev) => (prev.includes(d) ? prev.filter((x) => x !== d) : [...prev, d].sort((a, b) => a - b)));
+  const toggleDay = (d: number) => {
+    const result = toggleWorkDay(workDays, d);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    setError((prev) => (prev === 'Keep at least one work day.' ? null : prev));
+    setWorkDays(result.workDays);
+  };
 
   const save = async () => {
     setError(null);
@@ -50,7 +52,15 @@ export function CalendarPrefsScreen({ prefs, onSave, onBack }: SubScreenProps): 
       setError('Work hours must end after they start.');
       return;
     }
-    const next: CalendarPrefs = { ...initial, weekStart, defaultView: view, workDays, workStart, workEnd };
+    const next: CalendarPrefs = {
+      ...(prefs.calendar && typeof prefs.calendar === 'object' ? prefs.calendar : {}),
+      ...initial,
+      weekStart,
+      defaultView: view,
+      workDays,
+      workStart,
+      workEnd,
+    };
     setSaving(true);
     try {
       await onSave({ calendar: next });

@@ -422,22 +422,27 @@ export function OnboardingScreen(): React.ReactNode {
     <PendingContext.Provider value={busy}>
     <KeyboardAvoidingView
       style={styles.root}
-      behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
     >
       <View style={[styles.topbar, { paddingTop: insets.top + spacing.xs }]}>
-        <TouchableOpacity
-          onPress={back}
-          disabled={!previous || busy}
-          accessibilityRole="button"
-          accessibilityLabel="Back"
-          style={[styles.iconBtn, !previous && styles.hidden]}
-        >
-          <ChevronLeft size={26} color={colors.text} />
-        </TouchableOpacity>
+        {previous ? (
+          <TouchableOpacity
+            onPress={back}
+            disabled={busy}
+            accessibilityRole="button"
+            accessibilityLabel="Back"
+            style={styles.iconBtn}
+          >
+            <ChevronLeft size={26} color={colors.text} />
+          </TouchableOpacity>
+        ) : (
+          <View style={styles.iconBtn} />
+        )}
         <TouchableOpacity
           onPress={() => setHelpOpen((open) => !open)}
           accessibilityRole="button"
           accessibilityLabel="Help"
+          accessibilityState={{ expanded: helpOpen }}
           style={styles.iconBtn}
         >
           <CircleHelp size={22} color={colors.text} />
@@ -447,6 +452,7 @@ export function OnboardingScreen(): React.ReactNode {
       <ScrollView
         contentContainerStyle={[styles.body, { paddingBottom: insets.bottom + spacing.xl }]}
         keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'on-drag'}
       >
         <View style={styles.brand}>
           <QuantMailMark size={32} />
@@ -557,6 +563,7 @@ export function OnboardingScreen(): React.ReactNode {
               textContentType="password"
               autoComplete="password"
               trailing={reveal}
+              returnKeyType="go"
               onSubmitEditing={() => void submitSigninPassword()}
             />
             <View style={styles.forgotRow}>
@@ -601,6 +608,7 @@ export function OnboardingScreen(): React.ReactNode {
               autoComplete="one-time-code"
               code
               autoFocus
+              returnKeyType="done"
               onSubmitEditing={() => void submitSigninTotp()}
             />
             <ErrorLine message={error} />
@@ -629,6 +637,7 @@ export function OnboardingScreen(): React.ReactNode {
               textContentType="username"
               autoComplete="username"
               clearable
+              returnKeyType="go"
               onSubmitEditing={() => void sendResetCode()}
             />
             <ErrorLine message={error} />
@@ -677,6 +686,7 @@ export function OnboardingScreen(): React.ReactNode {
               textContentType="newPassword"
               autoComplete="password-new"
               autoFocus={false}
+              returnKeyType="done"
               onSubmitEditing={() => void submitReset()}
             />
             <ErrorLine message={error} />
@@ -740,6 +750,7 @@ export function OnboardingScreen(): React.ReactNode {
               textContentType="emailAddress"
               autoComplete="email"
               clearable
+              returnKeyType="go"
               onSubmitEditing={() => void sendCode()}
             />
             <ErrorLine message={error} />
@@ -764,6 +775,7 @@ export function OnboardingScreen(): React.ReactNode {
               autoComplete="sms-otp"
               maxLength={6}
               code
+              returnKeyType="done"
               onSubmitEditing={() => void submitCode()}
             />
             <ErrorLine message={error} />
@@ -808,6 +820,7 @@ export function OnboardingScreen(): React.ReactNode {
               textContentType="familyName"
               autoComplete="name-family"
               autoFocus={false}
+              returnKeyType="done"
               onSubmitEditing={submitName}
             />
             <ErrorLine message={error} />
@@ -829,6 +842,7 @@ export function OnboardingScreen(): React.ReactNode {
               textContentType="newPassword"
               autoComplete="password-new"
               trailing={reveal}
+              returnKeyType="done"
               onSubmitEditing={() => void submitPassword()}
             />
             <Text style={styles.small}>At least {MIN_PASSWORD_LENGTH} characters.</Text>
@@ -879,9 +893,21 @@ interface FieldProps {
   /** Shows a clear button while the field has text (address fields only). */
   clearable?: boolean;
   onSubmitEditing?: () => void;
+  /** Keyboard return key label; defaults to "next" for multi-step forms. */
+  returnKeyType?: string;
 }
 
-function Field({ label, suffix, trailing, code, clearable, autoCapitalize = 'none', autoFocus = true, ...input }: FieldProps) {
+function Field({
+  label,
+  suffix,
+  trailing,
+  code,
+  clearable,
+  autoCapitalize = 'none',
+  autoFocus = true,
+  returnKeyType = 'next',
+  ...input
+}: FieldProps) {
   const styles = useStyles();
   const { colors } = useTheme();
   const locked = useContext(PendingContext);
@@ -898,7 +924,7 @@ function Field({ label, suffix, trailing, code, clearable, autoCapitalize = 'non
           autoCorrect={false}
           spellCheck={false}
           autoFocus={autoFocus}
-          returnKeyType="next"
+          returnKeyType={returnKeyType}
           placeholderTextColor={colors.muted}
           selectionColor={colors.accent}
           onFocus={() => setFocused(true)}
@@ -1016,7 +1042,7 @@ function Secondary({
       accessibilityRole="button"
       accessibilityState={{ disabled: off, busy }}
       activeOpacity={0.7}
-      style={[styles.secondary, styles.secondaryRow, disabled && styles.primaryOff]}
+      style={[styles.secondary, styles.secondaryRow, off && styles.primaryOff]}
     >
       {busy ? <ActivityIndicator size="small" color={colors.text} /> : null}
       <Text style={styles.secondaryText}>{label}</Text>
@@ -1037,7 +1063,6 @@ const useStyles = makeStyles((c) => ({
     paddingHorizontal: spacing.sm,
   },
   iconBtn: { width: TOUCH, height: TOUCH, alignItems: 'center', justifyContent: 'center' },
-  hidden: { opacity: 0 },
   body: {
     flexGrow: 1,
     paddingHorizontal: spacing.xl,

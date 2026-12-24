@@ -125,10 +125,10 @@ import {
   createChromeVisibilityState,
   forceChromeShown,
   isChromeStale,
-  reportChromeHidden,
   syncChromeSuppression,
   type ChromeVisibilityState,
 } from '@/lib/scroll-chrome';
+import { KEYBOARD_CHROME_FOCUS_SELECTOR, keyboardChromeFocusHoldsVisible, reportChromeHiddenWithFocus } from '@/lib/chrome-focus';
 import { useDialogFocus } from '@/lib/use-dialog-focus';
 import { useDrawerModal } from '@/lib/use-drawer-modal';
 import { pickActionMessage, type MessageAction } from '@/lib/thread-reader';
@@ -464,7 +464,11 @@ export default function MailApp() {
   }, [view, folderKey, readerOpen, selectedId, forceShowChrome]);
 
   const reportChrome = useCallback((hidden: boolean) => {
-    setChrome((current) => reportChromeHidden(current, hidden));
+    // A hide event while keyboard-visible focus sits on a phone chrome control keeps that focused
+    // button visible and bumps the epoch so the controller rebases. Pointer focus never holds.
+    // Read the live DOM once here, at event time, not inside React's replayable updater.
+    const holdFocus = hidden && keyboardChromeFocusHoldsVisible(document.activeElement);
+    setChrome((current) => reportChromeHiddenWithFocus(current, hidden, holdFocus));
   }, []);
   const handleSuiteChromeHidden = useCallback(
     (hidden: boolean) => {
@@ -2307,6 +2311,13 @@ export default function MailApp() {
       data-module={view}
       data-reader-open={readerOpen ? 'true' : undefined}
       data-chrome-hidden={chromeAttr}
+      onFocusCapture={(event) => {
+        // Offscreen mobile controls are still in the keyboard tab order. Reveal the
+        // whole group when focus enters it and rebase the pane's scroll controller.
+        if (chromeAttr && event.target.closest(KEYBOARD_CHROME_FOCUS_SELECTOR)) {
+          forceShowChrome();
+        }
+      }}
     >
       <TopBar
         module={view}

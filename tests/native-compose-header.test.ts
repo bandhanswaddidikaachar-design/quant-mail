@@ -51,6 +51,7 @@ describe('send availability', () => {
 
   it('splits pending text like RecipientField does', () => {
     expect(pendingAddresses('a@x.io; b@x.io , c@x.io\n')).toEqual(['a@x.io', 'b@x.io', 'c@x.io']);
+    expect(pendingAddresses('"Doe, Jane" <jane@x.io>, Sam <sam@x.io>')).toEqual(['jane@x.io', 'sam@x.io']);
     expect(pendingAddresses(undefined)).toEqual([]);
   });
 });

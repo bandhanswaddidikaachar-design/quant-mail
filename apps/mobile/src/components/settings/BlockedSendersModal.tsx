@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { Alert, Modal, Platform, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Plus } from 'lucide-react-native';
 import { makeStyles, useTheme } from '../../theme/ThemeProvider';
@@ -90,6 +90,19 @@ export function BlockedSendersModal({ visible, onClose }: BlockedSendersModalPro
     }
   };
 
+  const confirmUnblock = (address: string) => {
+    Alert.alert('Unblock sender?', `Remove ${address} from your blocked senders? Spam filtering still applies.`, [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Unblock',
+        style: 'destructive',
+        onPress: () => {
+          void remove(address);
+        },
+      },
+    ]);
+  };
+
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       <View style={[styles.container, { paddingTop: Platform.OS === 'android' ? insets.top : 0 }]}>
@@ -146,11 +159,11 @@ export function BlockedSendersModal({ visible, onClose }: BlockedSendersModalPro
                   disabled={busyAddress === sender.address}
                   rightElement={
                     <TouchableOpacity
-                      onPress={() => remove(sender.address)}
+                      onPress={() => confirmUnblock(sender.address)}
                       disabled={busyAddress === sender.address}
+                      style={styles.unblockButton}
                       accessibilityRole="button"
                       accessibilityLabel={`Unblock ${sender.address}`}
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     >
                       <Text style={styles.unblockText}>{busyAddress === sender.address ? 'Removing...' : 'Unblock'}</Text>
                     </TouchableOpacity>
@@ -171,7 +184,7 @@ const useStyles = makeStyles((c) => ({
   addRow: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.md },
   input: {
     flex: 1,
-    minHeight: 40,
+    minHeight: 44,
     borderWidth: 1,
     borderColor: c.border,
     borderRadius: radii.md,
@@ -181,13 +194,20 @@ const useStyles = makeStyles((c) => ({
     backgroundColor: c.background,
   },
   addButton: {
-    width: 40,
-    height: 40,
+    width: 44,
+    height: 44,
     borderRadius: radii.md,
     backgroundColor: c.accent,
     alignItems: 'center',
     justifyContent: 'center',
   },
   disabled: { opacity: 0.5 },
+  unblockButton: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginVertical: -spacing.sm,
+  },
   unblockText: { color: c.accent, fontSize: typography.fontSizes.sm, fontWeight: typography.fontWeights.semibold },
 }));

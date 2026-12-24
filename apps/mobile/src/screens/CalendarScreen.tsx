@@ -1,10 +1,11 @@
 /**
- * QuantMail Mobile - Calendar tab: Agenda (default), Day, 3 Day and Month views.
+ * QuantMail Mobile - Calendar tab: Agenda, Day, 3 Day, Week, Work week and Month views.
  * Contract: $TEMP/kilo/qm-engines-contract.md.
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshControl, ScrollView, Text, TouchableOpacity, View } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import {
   EventOccurrence,
@@ -14,9 +15,22 @@ import {
 } from '../lib/api-calendar';
 import { Avatar } from '../components/people/Avatar';
 import { useTabScrollChrome } from '../lib/scroll-chrome';
+import { rn } from '../lib/mail-utils';
 import { HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
 import { ModuleSearchBar } from '../components/ModuleSearchBar';
 import { useModuleQuanty } from '../components/ModuleQuanty';
+import { fetchPrefs, readCachedPrefs, type CalendarPrefs } from '../lib/api-settings';
+import {
+  CALENDAR_VIEW_OPTIONS,
+  DEFAULT_CALENDAR_PREFS,
+  calendarWindow,
+  normalizeCalendarPrefs,
+  shiftDate,
+  timedColumns,
+  viewFromPref,
+  workHoursFor,
+  type CalendarViewMode,
+} from '../lib/calendar-views';
 import { UnifiedResults } from '../components/UnifiedResults';
 import { calendarRequestQuery, calendarSearchArg, MODULE_SEARCH, NO_MAIL_FILTERS, type UnifiedTarget } from '../lib/unified-search';
 import {
@@ -34,24 +48,22 @@ import { DotsByDay, MonthGrid, PickerSheet, WeekStrip } from '../components/cale
 import {
   MONTHS,
   addDays,
-  addMonths,
   calendarColorHex,
   dateKey,
   eventRange,
   isSameDay,
-  monthGridStart,
   parseDateKey,
   startOfDay,
 } from '../components/calendar/dates';
 
-type ViewMode = 'agenda' | 'day' | 'threeDay' | 'month';
+type ViewMode = CalendarViewMode;
 
 const AGENDA_DAYS = 30;
 
 const useStyles = makeStyles((c) => ({
   root: { flex: 1, backgroundColor: c.background },
-  titleBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 10, height: 40 },
-  title: { color: c.text, fontSize: 20, fontWeight: '700' },
+  titleBtn: { flex: 1, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 6, minHeight: 44, paddingVertical: 4 },
+  title: { color: c.text, fontSize: 20, fontWeight: '700', flexShrink: 1 },
   handle: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -84,10 +96,23 @@ function defaultStart(day: Date): Date {
 export function CalendarScreen(props: { navigation?: any; route?: any }): React.ReactElement {
   const styles = useStyles();
   const { colors } = useTheme();
+  const narrow = rn.Dimensions.get('window').width < 360;
   const navigation = props.navigation;
 
   const [selected, setSelected] = useState<Date>(() => parseRouteDate(props.route?.params?.date) ?? startOfDay(new Date()));
   const [view, setView] = useState<ViewMode>('agenda');
+  const [calPrefs, setCalPrefs] = useState<CalendarPrefs>(() => ({ ...DEFAULT_CALENDAR_PREFS }));
+  const appliedDefaultView = useRef<CalendarPrefs['defaultView'] | null>(null);
+  const viewPicked = useRef(false);
+  const applyCalendarPrefs = useCallback((raw?: Partial<CalendarPrefs> | null) => {
+    const next = normalizeCalendarPrefs(raw);
+    setCalPrefs(next);
+    // Take the saved default view when it changes (at focus), but never overwrite a view the user chose.
+    if (appliedDefaultView.current !== next.defaultView) {
+      appliedDefaultView.current = next.defaultView;
+      if (!viewPicked.current) setView(viewFromPref(next.defaultView));
+    }
+  }, []);
   const [expanded, setExpanded] = useState(false);
   const [events, setEvents] = useState<EventOccurrence[]>([]);
   const [hiddenCalendars, setHiddenCalendars] = useState<string[]>([]);
@@ -126,11 +151,34 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
     if (parsed) setSelected(parsed);
   }, [routeDate]);
 
-  const gridStart = monthGridStart(selected);
-  const windowStart = gridStart;
-  const monthEnd = addDays(gridStart, 42);
-  const agendaEnd = addDays(startOfDay(selected), AGENDA_DAYS + 1);
-  const windowEnd = monthEnd.getTime() > agendaEnd.getTime() ? monthEnd : agendaEnd;
+  useFocusEffect(
+    useCallback(() => {
+      let alive = true;
+      viewPicked.current = false;
+      void (async () => {
+        try {
+          const cached = await readCachedPrefs();
+          if (alive) applyCalendarPrefs(cached.calendar);
+        } catch {
+          // Cached prefs are best-effort; remote prefs below still apply.
+        }
+        try {
+          const remote = await fetchPrefs();
+          if (alive) applyCalendarPrefs(remote.calendar);
+        } catch {
+          // Offline: keep the cached calendar prefs.
+        }
+      })();
+      return () => {
+        alive = false;
+      };
+    }, [applyCalendarPrefs])
+  );
+
+  const timedColumnsForView = timedColumns(view, selected, calPrefs);
+  const calendarRange = calendarWindow(selected, calPrefs, AGENDA_DAYS);
+  const windowStart = calendarRange.start;
+  const windowEnd = calendarRange.end;
   const startIso = windowStart.toISOString();
   const endIso = windowEnd.toISOString();
   const rangeKey = `${startIso}/${endIso}/${eventQ ?? ''}`;
@@ -227,10 +275,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
   );
 
   const step = (direction: 1 | -1) => {
-    if (view === 'month') setSelected(addMonths(selected, direction));
-    else if (view === 'day') setSelected(addDays(selected, direction));
-    else if (view === 'threeDay') setSelected(addDays(selected, 3 * direction));
-    else setSelected(addDays(selected, 7 * direction));
+    setSelected((prev) => shiftDate(view, prev, direction));
   };
 
   const today = new Date();
@@ -244,19 +289,50 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
   const topPicker = (
     <View>
       {showMonthGrid ? (
-        <MonthGrid month={selected} selected={selected} dots={dots} onSelect={setSelected} />
+        <MonthGrid month={selected} selected={selected} dots={dots} weekStart={calPrefs.weekStart} onSelect={setSelected} />
       ) : (
-        <WeekStrip selected={selected} dots={dots} onSelect={setSelected} />
+        <WeekStrip selected={selected} dots={dots} weekStart={calPrefs.weekStart} onSelect={setSelected} />
       )}
       {view !== 'month' ? (
         <TouchableOpacity
           style={styles.handle}
           onPress={() => setExpanded(!expanded)}
+          accessibilityRole="button"
           accessibilityLabel={expanded ? 'Collapse month' : 'Expand month'}
+          hitSlop={{ top: 10, bottom: 10, left: 40, right: 40 }}
         >
           {expanded ? <IconUp size={18} color={colors.muted} /> : <IconDown size={18} color={colors.muted} />}
         </TouchableOpacity>
       ) : null}
+    </View>
+  );
+
+  const workHours = workHoursFor(calPrefs);
+  const timedBody = (
+    <View style={styles.body}>
+      {topPicker}
+      <TimeGrid
+        key={`${view}-${dateKey(selected)}`}
+        events={visibleEvents}
+        start={selected}
+        days={view === 'day' ? 1 : 3}
+        dayDates={timedColumnsForView}
+        workDays={calPrefs.workDays}
+        workHours={workHours}
+        onSelectDay={(day) => {
+          const next = startOfDay(day);
+          setSelected(next);
+          if (view !== 'day') {
+            viewPicked.current = true;
+            setView('day');
+          }
+        }}
+        selectedDay={selected}
+        onPressEvent={openEvent}
+        onPressSlot={newEvent}
+        refreshControl={refreshControl}
+        scrollHandlers={scrollHandlers}
+      />
     </View>
   );
 
@@ -312,21 +388,9 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
       </View>
     );
   } else if (view === 'day' || view === 'threeDay') {
-    content = (
-      <View style={styles.body}>
-        {topPicker}
-        <TimeGrid
-          key={`${view}-${dateKey(selected)}`}
-          events={visibleEvents}
-          start={selected}
-          days={view === 'day' ? 1 : 3}
-          onPressEvent={openEvent}
-          onPressSlot={newEvent}
-          refreshControl={refreshControl}
-          scrollHandlers={scrollHandlers}
-        />
-      </View>
-    );
+    content = timedBody;
+  } else if (view === 'week' || view === 'workweek') {
+    content = timedBody;
   } else if (view === 'month') {
     content = (
       <ScrollView style={styles.body} refreshControl={refreshControl} keyboardShouldPersistTaps="handled" {...scrollHandlers}>
@@ -349,13 +413,18 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
 
   return (
     <View style={styles.root}>
-      <HeaderBar left={<Avatar name="Me" seed="me" size={32} />}>
+      <HeaderBar left={narrow ? undefined : <Avatar name="Me" seed="me" size={32} />}>
         <TouchableOpacity
           style={styles.titleBtn}
           onPress={() => setShowPicker(true)}
+          accessibilityRole="button"
           accessibilityLabel={`${title}, choose date`}
         >
-          <Text style={styles.title} numberOfLines={1}>
+          <Text
+            style={[styles.title, { fontSize: narrow ? 17 : 20 }]}
+            numberOfLines={2}
+            maxFontSizeMultiplier={1.3}
+          >
             {title}
           </Text>
           <View style={{ marginLeft: 4 }}>
@@ -406,6 +475,7 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         mode="date"
         title="Go to date"
         value={selected}
+        weekStart={calPrefs.weekStart}
         onChange={(next) => setSelected(startOfDay(next))}
         onClose={() => setShowPicker(false)}
       />
@@ -413,13 +483,21 @@ export function CalendarScreen(props: { navigation?: any; route?: any }): React.
         visible={showViews}
         title="View"
         selected={view}
-        options={[
-          { value: 'agenda', label: 'Agenda', icon: <IconList size={20} color={colors.text} /> },
-          { value: 'day', label: 'Day', icon: <IconCalendar size={20} color={colors.text} /> },
-          { value: 'threeDay', label: '3 Day', icon: <IconColumns size={20} color={colors.text} /> },
-          { value: 'month', label: 'Month', icon: <IconCalendarDays size={20} color={colors.text} /> },
-        ]}
-        onSelect={setView}
+        options={CALENDAR_VIEW_OPTIONS.map((option) => ({
+          value: option.value,
+          label: option.label,
+          icon: option.value === 'agenda'
+            ? <IconList size={20} color={colors.text} />
+            : option.value === 'month'
+              ? <IconCalendarDays size={20} color={colors.text} />
+              : option.value === 'day'
+                ? <IconCalendar size={20} color={colors.text} />
+                : <IconColumns size={20} color={colors.text} />,
+        }))}
+        onSelect={(next) => {
+          viewPicked.current = true;
+          setView(next);
+        }}
         onClose={() => setShowViews(false)}
       />
       {quanty.sheet}

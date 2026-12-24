@@ -3,7 +3,7 @@
  * All-day events are stored as UTC-midnight dates (end exclusive) and mapped to local calendar days here.
  */
 
-import type { CalendarColor, EventOccurrence, Recurrence } from '../../lib/api-calendar';
+import type { CalendarColor, EventOccurrence, Recurrence } from '../../lib/calendar-types';
 
 export const MONTHS = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -12,6 +12,23 @@ export const MONTHS = [
 export const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 export const WEEKDAY_LETTERS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 export const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** Valid week-start day (0 = Sunday, 1 = Monday, 6 = Saturday). Falls back to Sunday. */
+export function normalizeWeekStart(weekStart: number | undefined): number {
+  if (typeof weekStart !== 'number' || !Number.isInteger(weekStart) || weekStart < 0 || weekStart > 6) return 0;
+  return weekStart;
+}
+
+/** Day-of-week order (0..6) for a week that starts on `weekStart`. */
+export function weekdayOrder(weekStart = 0): number[] {
+  const start = normalizeWeekStart(weekStart);
+  return Array.from({ length: 7 }, (_, i) => (start + i) % 7);
+}
+
+/** Single-letter weekday headers matching `weekdayOrder(weekStart)`. */
+export function weekdayLetters(weekStart = 0): string[] {
+  return weekdayOrder(weekStart).map((d) => WEEKDAY_LETTERS[d]!);
+}
 
 export function startOfDay(date: Date): Date {
   return new Date(date.getFullYear(), date.getMonth(), date.getDate());
@@ -31,18 +48,20 @@ export function isSameDay(a: Date, b: Date): boolean {
   return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
 }
 
-export function startOfWeek(date: Date): Date {
+export function startOfWeek(date: Date, weekStart = 0): Date {
   const day = startOfDay(date);
-  return addDays(day, -day.getDay());
+  const start = normalizeWeekStart(weekStart);
+  const offset = (day.getDay() - start + 7) % 7;
+  return addDays(day, -offset);
 }
 
 /** First day shown by a six-row month grid for the month containing `date`. */
-export function monthGridStart(date: Date): Date {
-  return startOfWeek(new Date(date.getFullYear(), date.getMonth(), 1));
+export function monthGridStart(date: Date, weekStart = 0): Date {
+  return startOfWeek(new Date(date.getFullYear(), date.getMonth(), 1), weekStart);
 }
 
-export function monthGridDays(date: Date): Date[] {
-  const start = monthGridStart(date);
+export function monthGridDays(date: Date, weekStart = 0): Date[] {
+  const start = monthGridStart(date, weekStart);
   const days: Date[] = [];
   for (let i = 0; i < 42; i += 1) days.push(addDays(start, i));
   return days;
@@ -62,8 +81,59 @@ export function formatHourLabel(hour: number): string {
   return `${h12} ${suffix}`;
 }
 
+/** Accessible label for a 12-hour picker row (singular only for 1). */
+export function formatPickerHourLabel(hour: number): string {
+  return `${hour} ${hour === 1 ? 'hour' : 'hours'}`;
+}
+
+/** Accessible label for a minute picker row (singular only for 1). */
+export function formatPickerMinuteLabel(minute: number): string {
+  return `${minute} ${minute === 1 ? 'minute' : 'minutes'}`;
+}
+
+export const DEFAULT_WORK_DAYS: readonly number[] = [1, 2, 3, 4, 5];
+export const DEFAULT_WORK_START_MIN = 9 * 60;
+export const DEFAULT_WORK_END_MIN = 17 * 60;
+
+/** Parses 24-hour `HH:MM` into minutes since midnight, or returns `fallback`. */
+export function parseClockMinutes(value: string | undefined | null, fallback: number): number {
+  if (typeof value !== 'string') return fallback;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) return fallback;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours > 23 || minutes > 59) return fallback;
+  return hours * 60 + minutes;
+}
+
+export interface WorkHoursPrefs {
+  workDays?: readonly number[];
+  workStart?: string;
+  workEnd?: string;
+}
+
+export interface WorkDayBand {
+  /** Whether this calendar day is one of the user's work days. */
+  isWorkDay: boolean;
+  /** Minutes since midnight, clamped to the day (0..1440). */
+  startMin: number;
+  endMin: number;
+}
+
+/** Work-day membership and working-hour band for shading a time-grid column. */
+export function workDayBand(date: Date, prefs: WorkHoursPrefs = {}): WorkDayBand {
+  const workDays = prefs.workDays ?? DEFAULT_WORK_DAYS;
+  return { isWorkDay: workDays.includes(date.getDay()), ...workHoursFor(prefs) };
+}
+
+export function workHoursFor(prefs: WorkHoursPrefs): { startMin: number; endMin: number } {
+  const startMin = parseClockMinutes(prefs.workStart, DEFAULT_WORK_START_MIN);
+  const endMin = parseClockMinutes(prefs.workEnd, DEFAULT_WORK_END_MIN);
+  return endMin > startMin ? { startMin, endMin } : { startMin: DEFAULT_WORK_START_MIN, endMin: DEFAULT_WORK_END_MIN };
+}
+
 export function formatDayLong(date: Date): string {
-  return `${WEEKDAYS[date.getDay()]}, ${MONTHS[date.getMonth()].slice(0, 3)} ${date.getDate()}`;
+  return `${WEEKDAYS[date.getDay()]}, ${MONTHS[date.getMonth()]?.slice(0, 3)} ${date.getDate()}`;
 }
 
 export function formatDayFull(date: Date): string {
@@ -71,14 +141,14 @@ export function formatDayFull(date: Date): string {
 }
 
 export function formatDateShort(date: Date): string {
-  return `${WEEKDAYS[date.getDay()].slice(0, 3)}, ${MONTHS[date.getMonth()].slice(0, 3)} ${date.getDate()}, ${date.getFullYear()}`;
+  return `${WEEKDAYS[date.getDay()]?.slice(0, 3)}, ${MONTHS[date.getMonth()]?.slice(0, 3)} ${date.getDate()}, ${date.getFullYear()}`;
 }
 
 export function formatAgendaDay(date: Date, today: Date = new Date()): string {
   const diff = Math.round((startOfDay(date).getTime() - startOfDay(today).getTime()) / DAY_MS);
   const base = formatDayLong(date);
-  if (diff === 0) return `Today, ${MONTHS[date.getMonth()].slice(0, 3)} ${date.getDate()}`;
-  if (diff === 1) return `Tomorrow, ${MONTHS[date.getMonth()].slice(0, 3)} ${date.getDate()}`;
+  if (diff === 0) return `Today, ${MONTHS[date.getMonth()]?.slice(0, 3)} ${date.getDate()}`;
+  if (diff === 1) return `Tomorrow, ${MONTHS[date.getMonth()]?.slice(0, 3)} ${date.getDate()}`;
   return base;
 }
 
@@ -141,7 +211,7 @@ export function eventRange(event: {
 
 export function occurrencesOnDay(events: EventOccurrence[], day: Date): EventOccurrence[] {
   const from = startOfDay(day).getTime();
-  const to = from + DAY_MS;
+  const to = addDays(startOfDay(day), 1).getTime();
   return events
     .filter((event) => {
       const range = eventRange(event);
@@ -166,7 +236,7 @@ export function eventTimeLabel(event: {
   if (range.allDay) {
     const last = addDays(range.end, -1);
     if (isSameDay(range.start, last)) return 'All day';
-    return `${MONTHS[range.start.getMonth()].slice(0, 3)} ${range.start.getDate()} - ${MONTHS[last.getMonth()].slice(0, 3)} ${last.getDate()}`;
+    return `${MONTHS[range.start.getMonth()]?.slice(0, 3)} ${range.start.getDate()} - ${MONTHS[last.getMonth()]?.slice(0, 3)} ${last.getDate()}`;
   }
   return `${formatTime(range.start)} - ${formatTime(range.end)}`;
 }
@@ -211,15 +281,22 @@ export interface PositionedEvent {
 }
 
 export function layoutDay(events: EventOccurrence[], day: Date): PositionedEvent[] {
-  const dayStart = startOfDay(day).getTime();
+  const dayStartDate = startOfDay(day);
+  const dayStart = dayStartDate.getTime();
+  const dayEnd = addDays(dayStartDate, 1).getTime();
+  const minutesOfDay = (d: Date) => d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60;
   const items = events
     .map((event) => {
       const range = eventRange(event);
       if (range.allDay) return null;
-      const startMin = Math.max(0, (range.start.getTime() - dayStart) / 60000);
-      const endMin = Math.min(24 * 60, (range.end.getTime() - dayStart) / 60000);
-      if (endMin <= startMin) return null;
-      return { event, startMin, endMin: Math.max(endMin, startMin + 20), column: 0, columns: 1 };
+      const startMs = range.start.getTime();
+      const endMs = range.end.getTime();
+      if (!(endMs > startMs) || startMs >= dayEnd || endMs <= dayStart) return null;
+      const startMin = startMs <= dayStart ? 0 : minutesOfDay(range.start);
+      const wallEnd = endMs >= dayEnd ? 24 * 60 : minutesOfDay(range.end);
+      // A valid event can appear to run backwards during the repeated DST hour.
+      const endMin = wallEnd > startMin ? wallEnd : startMin + (endMs - startMs) / 60000;
+      return { event, startMin, endMin: Math.min(1440, Math.max(endMin, startMin + 20)), column: 0, columns: 1 };
     })
     .filter((item): item is PositionedEvent => item !== null)
     .sort((a, b) => a.startMin - b.startMin || b.endMin - a.endMin);

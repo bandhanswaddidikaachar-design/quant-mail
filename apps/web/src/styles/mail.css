@@ -470,8 +470,7 @@
     padding: 10px 12px 4px;
   }
 
-  /* One search entry on phones: the top-bar icon opens the workspace search sheet.
-     An active query shows as a chip under the title instead of a second input. */
+  /* The suite owns phone search. A standalone list can still show a query chip. */
   .list-scroll-intro > .search {
     display: none;
   }
@@ -528,23 +527,18 @@
 
   .focus-filter-sticky {
     padding: 7px 10px;
-    transition: transform 180ms cubic-bezier(.2, .8, .2, 1);
+    transition: transform 180ms cubic-bezier(.2, .8, .2, 1), opacity 160ms ease;
   }
 
   .list[data-chrome-hidden='true'] .focus-filter-sticky:not(:focus-within) {
     transform: translateY(-100%);
+    opacity: 0;
     pointer-events: none;
   }
 
-  /* Phone mail header (Wave 66): avatar, "Title v" + account, refresh, then quick-view chips.
-     It sits in the sticky .focus-filter-sticky block, so it rides the existing scroll translate
-     (the data-chrome-hidden rule just above) and needs no reclaim. The list title row hides here;
-     this header holds the page heading. */
-  .list-scroll-intro .list-title-row {
-    display: none;
-  }
-
-  .list-scroll-intro:not(:has(> :not(.list-title-row):not(.search))) {
+  /* The sticky phone header owns title and refresh. Hide the entire desktop
+     intro even when a query is active: the shell also styles its title row. */
+  .list-scroll-intro[data-phone-header='true'] {
     display: none;
   }
 
@@ -690,8 +684,31 @@
 
   .qm-suite[data-module='mail'] .list-scroll > .empty-state {
     flex: 1 0 auto;
-    padding-top: 24px;
-    padding-bottom: 24px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    overflow-wrap: anywhere;
+  }
+
+  .qm-suite[data-module='mail'] .list-scroll > .empty-state .empty-art {
+    width: 48px;
+    height: 48px;
+    border-radius: 14px;
+  }
+
+  .qm-suite[data-module='mail'] .list-scroll > .empty-state .empty-art svg {
+    max-width: 100%;
+    max-height: 100%;
+  }
+
+  .qm-suite[data-module='mail'] .list-scroll > .empty-state .btn {
+    min-height: 44px;
+  }
+
+  /* With little height (landscape, keyboard or text zoom), the empty message
+     must be able to scroll past the header instead of underneath it. */
+  .qm-suite[data-module='mail'] .list-scroll:has(> .empty-state) > .focus-filter-sticky {
+    position: static;
+    flex: none;
   }
 
   /* One pager per width: the in-scroller copy on phones, the fixed footer elsewhere. */
@@ -706,22 +723,8 @@
     padding: 10px 12px;
   }
 
-  /* Keep the scrollport and its overflow constant across chrome transitions. */
-  .qm-suite[data-module='mail'] .qm-tabbar,
-  .qm-suite[data-module='mail'] .qm-fab {
-    transition-property: transform;
-    will-change: transform;
-  }
-
-  .qm-suite[data-module='mail'][data-chrome-hidden='true'] .qm-tabbar,
-  .qm-suite[data-module='mail'][data-chrome-hidden='true'] .qm-fab,
-  .qm-suite[data-module='mail'][data-chrome-hidden='true'] .qm-fab .qm-fab-label {
-    opacity: 1;
-  }
-
-  .qm-suite[data-module='mail'][data-chrome-hidden='true'] .qm-fab {
-    transform: translateY(calc(100% + var(--tabbar-h) + 24px + env(safe-area-inset-bottom, 0px)));
-  }
+  /* Shell owns hidden tab bar/FAB motion and reclaim: the tab bar gives its height back via
+     margin-bottom while fading out, and the FAB slides/fades once with the scale-down. */
 
   .focus-filter-bar .focus-tabs {
     width: auto;
@@ -1109,6 +1112,12 @@
   background: var(--danger-soft);
   color: var(--danger);
   font-size: 12px;
+}
+
+@media (max-width: 767px) and (max-height: 540px) {
+  .qm-suite[data-module='mail'] .list-scroll > .empty-state .empty-art {
+    display: none;
+  }
 }
 
 @media (max-width: 560px) {
@@ -2194,9 +2203,14 @@
   }
 }
 
-/* Phone mail header is phone-only; wider screens keep the top bar and the list title row. */
+/* Phone mail header is phone-only; wider screens keep the top bar and the list title row.
+   The Quick views chips are a sibling of .mail-phone-head and are styled only inside the
+   max-width: 767px block, so without this they render as raw unstyled buttons on desktop. Desktop
+   already has the folder tree and the Filter button (Unread, Flagged) for the same views. display:none
+   also removes them from the tab order and the accessibility tree. */
 @media (min-width: 768px) {
   .mail-phone-head,
+  .mail-phone-chips,
   .list-foot-inline {
     display: none;
   }

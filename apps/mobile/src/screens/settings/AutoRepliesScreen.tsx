@@ -1,11 +1,19 @@
 /** Automatic replies (Outlook iOS 099): toggle, time range, messages and audience -> prefs.autoReply. */
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { useTheme } from '../../theme/ThemeProvider';
 import { InlineState, ObsidianSwitch, SettingsRow, SettingsSection } from '../../components/settings/SettingsPrimitives';
-import { AutoReplyAudience, AutoReplyPrefs } from '../../lib/api-settings';
+import { AutoReplyAudience } from '../../lib/api-settings';
+import {
+  autoReplyFormDirty,
+  autoReplyFormFromPrefs,
+  AutoReplyForm,
+  externalMessageUnused,
+  validateAutoReplyForm,
+} from '../../lib/auto-reply-form';
 import { SubScreenProps, SubScreenShell, saveErrorText, useFieldStyles } from './SubScreenShell';
+import { RegisterBackGuard, useUnsavedBackGuard } from './useUnsavedBackGuard';
 
 const AUDIENCES: { key: AutoReplyAudience; label: string }[] = [
   { key: 'none', label: 'No one outside' },
@@ -14,88 +22,81 @@ const AUDIENCES: { key: AutoReplyAudience; label: string }[] = [
 ];
 
 const MESSAGE_MAX = 10000;
-const DATE_TIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?$/;
 
-function pad(n: number): string {
-  return String(n).padStart(2, '0');
+export interface AutoRepliesScreenProps extends SubScreenProps {
+  /** Lets SettingsScreen run the unsaved-changes guard before Android hardware Back closes the page. */
+  registerBackGuard?: RegisterBackGuard;
 }
 
-/** ISO string -> "YYYY-MM-DD HH:MM" in local time for editing. */
-function toLocalText(iso?: string | null): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-/** "YYYY-MM-DD[ HH:MM]" (local) -> ISO, or null when empty, or undefined when invalid. */
-function fromLocalText(text: string): string | null | undefined {
-  const t = text.trim();
-  if (!t) return null;
-  const m = DATE_TIME_RE.exec(t);
-  if (!m) return undefined;
-  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4] ?? 0), Number(m[5] ?? 0));
-  if (Number.isNaN(d.getTime())) return undefined;
-  return d.toISOString();
-}
-
-export function AutoRepliesScreen({ prefs, onSave, onBack }: SubScreenProps): React.ReactNode {
+export function AutoRepliesScreen({ prefs, onSave, onBack, registerBackGuard }: AutoRepliesScreenProps): React.ReactNode {
   const f = useFieldStyles();
   const { colors } = useTheme();
-  const current = prefs.autoReply;
-  const [enabled, setEnabled] = useState(current?.enabled === true);
-  const [useRange, setUseRange] = useState(Boolean(current?.start || current?.end));
-  const [startText, setStartText] = useState(toLocalText(current?.start));
-  const [endText, setEndText] = useState(toLocalText(current?.end));
-  const [internalMessage, setInternalMessage] = useState(current?.internalMessage ?? '');
-  const [externalMessage, setExternalMessage] = useState(current?.externalMessage ?? '');
-  const [audience, setAudience] = useState<AutoReplyAudience>(current?.externalAudience ?? 'none');
+  // Baseline captured once at open; a successful save closes the page.
+  const [initial] = useState(() => autoReplyFormFromPrefs(prefs.autoReply));
+  const [enabled, setEnabled] = useState(initial.enabled);
+  const [useRange, setUseRange] = useState(initial.useRange);
+  const [startText, setStartText] = useState(initial.startText);
+  const [endText, setEndText] = useState(initial.endText);
+  const [internalMessage, setInternalMessage] = useState(initial.internalMessage);
+  const [externalMessage, setExternalMessage] = useState(initial.externalMessage);
+  const [audience, setAudience] = useState<AutoReplyAudience>(initial.audience);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const form: AutoReplyForm = { enabled, useRange, startText, endText, internalMessage, externalMessage, audience };
+  const dirty = autoReplyFormDirty(initial, form);
+  const outsideUnused = externalMessageUnused(audience);
+
+  // Latest form for saves started from the discard prompt, and a synchronous double-save lock.
+  const formRef = useRef(form);
+  formRef.current = form;
+  const savingRef = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   const save = async () => {
+    if (savingRef.current) return;
     setError(null);
-    let start: string | null = null;
-    let end: string | null = null;
-    if (useRange) {
-      const s = fromLocalText(startText);
-      const e = fromLocalText(endText);
-      if (s === undefined || e === undefined) {
-        setError('Enter dates as YYYY-MM-DD or YYYY-MM-DD HH:MM.');
-        return;
-      }
-      if (s && e && new Date(e).getTime() <= new Date(s).getTime()) {
-        setError('The end time must be after the start time.');
-        return;
-      }
-      start = s;
-      end = e;
-    }
-    if (enabled && !internalMessage.trim() && !externalMessage.trim()) {
-      setError('Write a reply message before turning automatic replies on.');
+    const result = validateAutoReplyForm(formRef.current);
+    if (!result.ok) {
+      setError(result.error);
       return;
     }
-    const next: AutoReplyPrefs = {
-      enabled,
-      start,
-      end,
-      internalMessage,
-      externalMessage,
-      externalAudience: audience,
-    };
+    savingRef.current = true;
     setSaving(true);
     try {
-      await onSave({ autoReply: next });
-      onBack();
+      await onSave({ autoReply: result.value });
+      if (mounted.current) onBack();
     } catch (err) {
-      setError(saveErrorText(err));
+      if (mounted.current) setError(saveErrorText(err));
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mounted.current) setSaving(false);
     }
   };
 
+  const requestBack = useUnsavedBackGuard({
+    dirty,
+    savingRef,
+    onBack,
+    onSave: save,
+    message: 'Your automatic reply changes have not been saved.',
+    registerBackGuard,
+  });
+
   return (
-    <SubScreenShell title="Automatic replies" onBack={onBack} onDone={save} doneBusy={saving} doneDisabled={saving}>
+    <SubScreenShell
+      title="Automatic replies"
+      onBack={requestBack}
+      onDone={save}
+      doneBusy={saving}
+      doneDisabled={saving || !dirty}
+    >
       {error ? <InlineState error={error} /> : null}
 
       <SettingsSection footer="QuantMail replies at most once to each sender every 4 days.">
@@ -126,6 +127,7 @@ export function AutoRepliesScreen({ prefs, onSave, onBack }: SubScreenProps): Re
             placeholderTextColor={colors.muted}
             autoCapitalize="none"
             autoCorrect={false}
+            editable={!saving}
             accessibilityLabel="Start time"
           />
           <Text style={f.label}>Ends</Text>
@@ -137,28 +139,11 @@ export function AutoRepliesScreen({ prefs, onSave, onBack }: SubScreenProps): Re
             placeholderTextColor={colors.muted}
             autoCapitalize="none"
             autoCorrect={false}
+            editable={!saving}
             accessibilityLabel="End time"
           />
         </View>
       ) : null}
-
-      <Text style={f.label}>Reply to everyone with</Text>
-      <View style={f.chipRow}>
-        {AUDIENCES.map((a) => {
-          const on = a.key === audience;
-          return (
-            <TouchableOpacity
-              key={a.key}
-              style={[f.chip, on && f.chipOn]}
-              onPress={() => setAudience(a.key)}
-              accessibilityRole="radio"
-              accessibilityState={{ selected: on }}
-            >
-              <Text style={[f.chipText, on && f.chipTextOn]}>{a.label}</Text>
-            </TouchableOpacity>
-          );
-        })}
-      </View>
 
       <Text style={f.label}>Message for people in my organization</Text>
       <TextInput
@@ -168,8 +153,30 @@ export function AutoRepliesScreen({ prefs, onSave, onBack }: SubScreenProps): Re
         placeholder="I am away right now."
         placeholderTextColor={colors.muted}
         multiline
+        editable={!saving}
         accessibilityLabel="Internal reply message"
       />
+
+      <Text style={f.label} accessibilityRole="header">
+        Send replies outside my organization to
+      </Text>
+      <View style={f.chipRow} accessibilityRole="radiogroup">
+        {AUDIENCES.map((a) => {
+          const on = a.key === audience;
+          return (
+            <TouchableOpacity
+              key={a.key}
+              style={[f.chip, on && f.chipOn]}
+              onPress={() => setAudience(a.key)}
+              disabled={saving}
+              accessibilityRole="radio"
+              accessibilityState={{ selected: on, disabled: saving }}
+            >
+              <Text style={[f.chipText, on && f.chipTextOn]}>{a.label}</Text>
+            </TouchableOpacity>
+          );
+        })}
+      </View>
 
       <Text style={f.label}>Message for everyone else</Text>
       <TextInput
@@ -179,8 +186,15 @@ export function AutoRepliesScreen({ prefs, onSave, onBack }: SubScreenProps): Re
         placeholder="Thanks for your email. I will reply when I am back."
         placeholderTextColor={colors.muted}
         multiline
+        editable={!saving}
         accessibilityLabel="External reply message"
+        accessibilityHint={outsideUnused ? 'Not sent while No one outside is selected.' : undefined}
       />
+      {outsideUnused ? (
+        <Text style={f.help}>
+          Not sent while &quot;No one outside&quot; is selected. Your text is kept for when you choose who gets it.
+        </Text>
+      ) : null}
     </SubScreenShell>
   );
 }

@@ -15,6 +15,7 @@ import { apiClient } from '../lib/api-client';
 import { storage } from '../lib/storage';
 import { avatarColor, formatMailDate, initialsFor } from '../lib/mail-utils';
 import { addRecent, parseRecents, removeRecent } from '../lib/search-core';
+import { previewWithoutLinkQueries } from '../lib/snippet-links';
 import {
   EMPTY_UNIFIED,
   eventTarget,
@@ -271,7 +272,7 @@ export function UnifiedResults({
                       ) : null}
                       {mail.snippet ? (
                         <Text style={styles.rowMeta} numberOfLines={1}>
-                          {mail.snippet}
+                          {previewWithoutLinkQueries(mail.snippet)}
                         </Text>
                       ) : null}
                     </View>

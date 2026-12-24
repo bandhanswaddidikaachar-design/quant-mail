@@ -112,7 +112,38 @@ describe('tab bar source guards', () => {
   it('opens the sheet from the Apps tab without navigating, and Quanty through the real Mail route', () => {
     expect(screen('Apps')).toContain('event.preventDefault()');
     expect(screen('Apps')).toContain('appsTabPress(appsOpen)');
+    expect(screen('Apps')).not.toContain("navigate('Apps')");
     expect(tabs).toContain("navigate('Mail', { openQuanty: true })");
+    expect(tabs).toContain("onOpenSettings={() => tabNavigation.current?.navigate('Settings')}");
+    expect(tabs).toContain('backBehavior="history"');
+  });
+
+  it('has an explicit 44pt close control, scrollable rows and reduced-motion modal animation', () => {
+    expect(sheet).toContain("const CloseIcon = icon('X')");
+    expect(sheet).toContain('accessibilityLabel="Close apps"');
+    expect(sheet).toContain('width: MIN_TOUCH_TARGET');
+    expect(sheet).toContain('height: MIN_TOUCH_TARGET');
+    expect(sheet).toContain('onAccessibilityEscape={onClose}');
+    expect(sheet).toContain('onRequestClose={onClose}');
+    expect(sheet).toContain('AccessibilityInfo.isReduceMotionEnabled()');
+    expect(sheet).toContain("animationType={reduceMotion ? 'none' : 'slide'}");
+    expect(sheet).toMatch(/<ScrollView[\s\S]*QUANT_APPS\.map[\s\S]*onOpenSettings\?[\s\S]*<\/ScrollView>/);
+    expect(sheet).toContain('flexShrink: 1');
+    expect(sheet).toContain('numberOfLines={2}');
+  });
+
+  it('keeps Settings as the last row and wires it to the real Settings route', () => {
+    const appsIndex = sheet.indexOf('QUANT_APPS.map');
+    const addIndex = sheet.indexOf('ADD_APP_PLACEHOLDER.label');
+    const settingsIndex = sheet.indexOf('accessibilityLabel="Settings"');
+    expect(appsIndex).toBeGreaterThan(0);
+    expect(addIndex).toBeGreaterThan(appsIndex);
+    expect(settingsIndex).toBeGreaterThan(addIndex);
+    const settingsRow = sheet.slice(sheet.lastIndexOf('<TouchableOpacity', settingsIndex));
+    expect(settingsRow).toContain('onOpenSettings?.()');
+    expect(settingsRow).toContain('disabled={!onOpenSettings || opening !== null}');
+    expect(sheet).toContain('onOpenSettings?: () => void');
+    expect(sheet).toContain('accessibilityHint="Open settings"');
   });
 
   it('opens external apps only through the allowlist and the existing opener', () => {
@@ -123,5 +154,34 @@ describe('tab bar source guards', () => {
     expect(sheet).toContain('useSafeAreaInsets()');
     expect(sheet).toMatch(/minHeight: MIN_TOUCH_TARGET/);
     expect(sheet).not.toMatch(/theme\/colors/);
+  });
+});
+
+describe('tab history Back preserves the current tab', () => {
+  it('returns from Settings to the tab that opened it', async () => {
+    const { createRequire } = await import('node:module');
+    const require = createRequire(import.meta.url);
+    const TabRouter = require('@react-navigation/routers/lib/commonjs/TabRouter.js').default;
+    const router = TabRouter({ backBehavior: 'history' });
+    const routeNames = ['Mail', 'Calendar', 'People', 'Files', 'Search', 'Apps', 'Settings'];
+    let state = router.getInitialState({ routeNames, routeParamList: {} });
+    state = router.getStateForAction(state, { type: 'NAVIGATE', payload: { name: 'Calendar' } }, { routeParamList: {}, routeGetIdList: {} });
+    state = router.getStateForAction(state, { type: 'NAVIGATE', payload: { name: 'Settings' } }, { routeParamList: {}, routeGetIdList: {} });
+    expect(state.routes[state.index].name).toBe('Settings');
+    const back = router.getStateForAction(state, { type: 'GO_BACK' }, { routeParamList: {}, routeGetIdList: {} });
+    expect(back.routes[back.index].name).toBe('Calendar');
+  });
+
+  it('depends on backBehavior=history for that behavior', async () => {
+    const { createRequire } = await import('node:module');
+    const require = createRequire(import.meta.url);
+    const TabRouter = require('@react-navigation/routers/lib/commonjs/TabRouter.js').default;
+    const router = TabRouter({ backBehavior: 'firstRoute' });
+    const routeNames = ['Mail', 'Calendar', 'Settings'];
+    let state = router.getInitialState({ routeNames, routeParamList: {} });
+    state = router.getStateForAction(state, { type: 'NAVIGATE', payload: { name: 'Calendar' } }, { routeParamList: {}, routeGetIdList: {} });
+    state = router.getStateForAction(state, { type: 'NAVIGATE', payload: { name: 'Settings' } }, { routeParamList: {}, routeGetIdList: {} });
+    const back = router.getStateForAction(state, { type: 'GO_BACK' }, { routeParamList: {}, routeGetIdList: {} });
+    expect(back.routes[back.index].name).toBe('Mail');
   });
 });

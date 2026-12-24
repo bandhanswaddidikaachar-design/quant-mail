@@ -6,9 +6,11 @@
  */
 
 import React, { useCallback, useState } from 'react';
+import { createPageBackGate } from '../lib/settings-unsaved';
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   Modal,
   Platform,
   RefreshControl,
@@ -25,6 +27,7 @@ import {
   Bell,
   Calendar,
   Check,
+  ChevronLeft,
   CircleHelp,
   Clock,
   FileText,
@@ -88,6 +91,7 @@ import { LabelsModal } from '../components/settings/LabelsModal';
 import { BlockedSendersModal } from '../components/settings/BlockedSendersModal';
 import { APP_VERSION_LABEL, FeedbackSheetModal } from '../components/settings/FeedbackSheetModal';
 import { AddAccountModal } from '../components/settings/AddAccountModal';
+import { UndoSendModal } from '../components/settings/UndoSendModal';
 import { AccountScreen } from './AccountScreen';
 import { SignatureScreen } from './settings/SignatureScreen';
 import { AutoRepliesScreen } from './settings/AutoRepliesScreen';
@@ -96,7 +100,14 @@ import { AppearanceScreen } from './settings/AppearanceScreen';
 import { ChangePasswordScreen } from './settings/ChangePasswordScreen';
 import { SecurityScreen } from './settings/SecurityScreen';
 import { saveErrorText } from './settings/SubScreenShell';
-import { matchesSettingsQuery, settingsResultSummary } from '../lib/settings-search';
+import {
+  SETTINGS_ROW_KEYWORDS,
+  matchesSettingsQuery,
+  settingsBackAction,
+  settingsResultSummary,
+  settingsSubmitMatch,
+} from '../lib/settings-search';
+import { normalizeUndoSendSeconds, undoSendOptionLabel } from '../lib/undo-send-options';
 
 /** Sub-screens rendered inside this screen (the navigator has no routes for them). */
 type PageName = 'signature' | 'autoReply' | 'calendar' | 'appearance' | 'password' | 'security' | null;
@@ -106,6 +117,7 @@ type SheetName =
   | 'theme'
   | 'notifications'
   | 'labels'
+  | 'undoSend'
   | 'blocked'
   | 'feedback'
   | 'addAccount'
@@ -127,10 +139,9 @@ const NOTIFICATION_MODE_LABELS: Record<NotificationMode, string> = {
   none: 'None',
 };
 
-// The prefs validator accepts 0..30. 0 means "off": Compose omits undoSendSeconds, because the send
-// endpoint only accepts integers 1..60 (see undoSendParam in api-compose.ts).
-const UNDO_SEND_OPTIONS = [0, 5, 10, 20, 30];
-const DEFAULT_UNDO_SECONDS = 5;
+// Undo send durations are shared with web (0/5/10/20/30/45/60 plus a valid stored value).
+// 0 means "off": Compose omits undoSendSeconds, because the send endpoint only accepts
+// integers 1..60 (see undoSendParam in api-compose.ts); the prefs validator accepts 0..60.
 const THEME_SHORT: Record<string, string> = { system: 'System', light: 'Light', dark: 'Dark' };
 const CALENDAR_VIEW_LABELS: Record<string, string> = { day: 'Day', workweek: 'Work week', week: 'Week', month: 'Month' };
 const DENSITY_LABELS: Record<string, string> = { comfortable: 'Comfortable', cozy: 'Cozy', compact: 'Compact' };
@@ -148,10 +159,6 @@ function accountSubtitle(account: Account): string {
   const status = account.needsReauth ? 'Needs reconnect' : account.status === 'ERROR' ? 'Sync error'
     : account.status === 'PAUSED' ? 'Disconnected' : account.status === 'SYNCING' ? 'Syncing' : '';
   return [provider, status, account.provider === 'QUANT_MOX' ? '' : syncSummary(account)].filter(Boolean).join(' · ');
-}
-
-function undoLabel(seconds: number): string {
-  return seconds === 0 ? 'Off' : `${seconds} seconds`;
 }
 
 function hostOf(url: string): string {
@@ -270,7 +277,7 @@ export const SettingsScreen: React.FC = () => {
 
   const activeAccount = accounts.find((a) => a.accountId === activeAccountId) ?? accounts[0] ?? null;
   const notificationPrefs = normalizeNotificationPrefs(prefs.notifications);
-  const undoSeconds = typeof prefs.undoSendSeconds === 'number' ? prefs.undoSendSeconds : DEFAULT_UNDO_SECONDS;
+  const undoSeconds = normalizeUndoSendSeconds(prefs.undoSendSeconds);
   const displayName = profile?.displayName || activeAccount?.displayName || 'QuantMail';
   // user.email is the recovery address; the mailbox address is the account (or handle@quantmail.in).
   const primaryEmail =
@@ -351,24 +358,34 @@ export const SettingsScreen: React.FC = () => {
 
   const closePage = () => setPage(null);
 
+  // A sub-screen with an unsaved draft (Signature) registers a guard here so hardware Back asks
+  // before setPage(null) unmounts it. Pages without a guard close exactly as before.
+  const [pageBackGate] = useState(createPageBackGate);
+
+  // Android hardware Back closes an in-place Settings sub-screen before leaving Settings.
+  // Subscribe only while Settings is the focused tab so other tabs don't consume Back.
+  useFocusEffect(
+    useCallback(() => {
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (settingsBackAction(page !== null) !== 'close-page') return false;
+        pageBackGate.request(() => setPage(null));
+        return true;
+      });
+      return () => sub.remove();
+    }, [page, pageBackGate]),
+  );
+
+  const openManifest = () => {
+    setSheet('manifest');
+    if (!mcpLoading) void loadMcp();
+  };
+
   /**
    * Settings search: a row shows when every word of the query appears in its section title or one
    * of its keywords (lib/settings-search.ts), so "notifications sound" finds Notifications.
    */
   const q = query.trim().toLowerCase();
   const show = (...keywords: string[]) => matchesSettingsQuery(query, keywords);
-
-  const pickUndoSend = () => {
-    Alert.alert('Undo send', 'How long QuantMail holds a message before sending it.', [
-      ...UNDO_SEND_OPTIONS.map((seconds) => ({
-        text: seconds === undoSeconds ? `${undoLabel(seconds)} (current)` : undoLabel(seconds),
-        onPress: () => {
-          if (seconds !== undoSeconds) updatePref('undoSend', { undoSendSeconds: seconds });
-        },
-      })),
-      { text: 'Cancel', style: 'cancel' as const },
-    ]);
-  };
 
   // --------------------------------------------------------------------------
   // Support, export, sign out
@@ -475,8 +492,8 @@ export const SettingsScreen: React.FC = () => {
   const iconColor = colors.textSecondary;
 
   const pageProps = { prefs, onSave: savePage, onBack: closePage };
-  if (page === 'signature') return <SignatureScreen {...pageProps} />;
-  if (page === 'autoReply') return <AutoRepliesScreen {...pageProps} />;
+  if (page === 'signature') return <SignatureScreen {...pageProps} registerBackGuard={pageBackGate.register} />;
+  if (page === 'autoReply') return <AutoRepliesScreen {...pageProps} registerBackGuard={pageBackGate.register} />;
   if (page === 'calendar') return <CalendarPrefsScreen {...pageProps} />;
   if (page === 'appearance') return <AppearanceScreen {...pageProps} />;
   if (page === 'password') return <ChangePasswordScreen onBack={closePage} />;
@@ -485,11 +502,21 @@ export const SettingsScreen: React.FC = () => {
   interface Item {
     id: string;
     keys: string[];
+    /** Runs when keyboard submit resolves to exactly this navigation row. */
+    onActivate?: () => void;
     render: (isLast: boolean) => React.ReactNode;
+  }
+
+  interface SubmitMatch {
+    id: string;
+    keywords: string[];
+    navigable: boolean;
+    activate?: () => void;
   }
 
   /** Rows visible for the current search, counted while the groups render. */
   let resultCount = 0;
+  const submitMatches: SubmitMatch[] = [];
 
   /** A grouped card whose rows are filtered by the settings search query. */
   const group = (
@@ -501,6 +528,14 @@ export const SettingsScreen: React.FC = () => {
   ): React.ReactNode => {
     const visible = items.filter((it) => show(title ?? '', ...it.keys));
     resultCount += visible.length;
+    for (const it of visible) {
+      submitMatches.push({
+        id: it.id,
+        keywords: [title ?? '', ...it.keys],
+        navigable: Boolean(it.onActivate),
+        activate: it.onActivate,
+      });
+    }
     if (visible.length === 0) return null;
     return (
       <SettingsSection key={id} title={title} description={q ? undefined : description} footer={q ? undefined : footer}>
@@ -549,7 +584,8 @@ export const SettingsScreen: React.FC = () => {
     ),
     {
       id: 'addAccount',
-      keys: ['add account', 'gmail', 'imap', 'connect'],
+      keys: [...SETTINGS_ROW_KEYWORDS.addAccount],
+      onActivate: () => setSheet('addAccount'),
       render: (isLast) => (
         <SettingsRow
           icon={<UserPlus size={18} color={iconColor} />}
@@ -563,7 +599,8 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'manageAccounts',
-      keys: ['manage accounts', 'disconnect', 'sync'],
+      keys: [...SETTINGS_ROW_KEYWORDS.manageAccounts],
+      onActivate: () => setSheet('accounts'),
       render: (isLast) => (
         <SettingsRow
           icon={<Users size={18} color={iconColor} />}
@@ -579,18 +616,21 @@ export const SettingsScreen: React.FC = () => {
 
   const quantyItems: Item[] = [
     {
-      id: 'quantyChat', keys: ['ask quanty', 'chat', 'assistant'],
+      id: 'quantyChat',
+      keys: [...SETTINGS_ROW_KEYWORDS.quantyChat],
+      onActivate: () => navigation.navigate('Mail', { openQuanty: true }),
       render: (isLast) => (
         <SettingsRow icon={<Sparkles size={18} color={iconColor} />} label="Open Quanty chat"
           onPress={() => navigation.navigate('Mail', { openQuanty: true })} showChevron isLast={isLast} />
       ),
     },
     {
-      id: 'manifest', keys: ['mcp', 'manifest', 'tools', 'pending approvals'],
+      id: 'manifest', keys: [...SETTINGS_ROW_KEYWORDS.manifest],
+      onActivate: openManifest,
       render: (isLast) => (
         <SettingsRow icon={<Server size={18} color={iconColor} />} label="MCP manifest"
           subtitle={`Pending approvals: ${mcpLoading ? 'Checking…' : pending ?? 'Unavailable'} · Read-only`}
-          onPress={() => { setSheet('manifest'); if (!mcpLoading) void loadMcp(); }} showChevron isLast={isLast} />
+          onPress={openManifest} showChevron isLast={isLast} />
       ),
     },
   ];
@@ -598,7 +638,8 @@ export const SettingsScreen: React.FC = () => {
   const mailItems: Item[] = [
     {
       id: 'notifications',
-      keys: ['notifications', 'alerts', 'push', 'sound'],
+      keys: [...SETTINGS_ROW_KEYWORDS.notifications],
+      onActivate: () => setSheet('notifications'),
       render: (isLast) => (
         <SettingsRow
           icon={<Bell size={18} color={iconColor} />}
@@ -612,7 +653,8 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'signature',
-      keys: ['signature'],
+      keys: [...SETTINGS_ROW_KEYWORDS.signature],
+      onActivate: () => setPage('signature'),
       render: (isLast) => (
         <SettingsRow
           icon={<SquarePen size={18} color={iconColor} />}
@@ -626,7 +668,8 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'swipe',
-      keys: ['swipe options', 'swipe actions', 'gestures'],
+      keys: [...SETTINGS_ROW_KEYWORDS.swipe],
+      onActivate: () => setSheet('swipe'),
       render: (isLast) => (
         <SettingsRow
           icon={<Sliders size={18} color={iconColor} />}
@@ -640,7 +683,7 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'focused',
-      keys: ['focused inbox', 'focused', 'other'],
+      keys: [...SETTINGS_ROW_KEYWORDS.focused],
       render: (isLast) => (
         <SettingsRow
           icon={<Inbox size={18} color={iconColor} />}
@@ -659,7 +702,7 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'thread',
-      keys: ['organize by thread', 'conversation view', 'threads'],
+      keys: [...SETTINGS_ROW_KEYWORDS.thread],
       render: (isLast) => (
         <SettingsRow
           icon={<Mail size={18} color={iconColor} />}
@@ -678,7 +721,8 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'autoReply',
-      keys: ['automatic replies', 'out of office', 'vacation', 'away'],
+      keys: [...SETTINGS_ROW_KEYWORDS.autoReply],
+      onActivate: () => setPage('autoReply'),
       render: (isLast) => (
         <SettingsRow
           icon={<Clock size={18} color={iconColor} />}
@@ -692,13 +736,16 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'undo',
-      keys: ['undo send', 'delay'],
+      keys: [...SETTINGS_ROW_KEYWORDS.undo],
+      onActivate: () => {
+        if (savingPref !== 'undoSend') setSheet('undoSend');
+      },
       render: (isLast) => (
         <SettingsRow
           icon={<Clock size={18} color={iconColor} />}
           label="Undo send"
-          value={undoLabel(undoSeconds)}
-          onPress={pickUndoSend}
+          value={undoSendOptionLabel(undoSeconds)}
+          onPress={() => setSheet('undoSend')}
           disabled={savingPref === 'undoSend'}
           showChevron
           isLast={isLast}
@@ -707,7 +754,7 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'hideSignatures',
-      keys: ['hide signatures', 'signatures in threads'],
+      keys: [...SETTINGS_ROW_KEYWORDS.hideSignatures],
       render: (isLast) => (
         <SettingsRow
           icon={<FileText size={18} color={iconColor} />}
@@ -726,7 +773,8 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'labels',
-      keys: ['labels', 'folders', 'categories'],
+      keys: [...SETTINGS_ROW_KEYWORDS.labels],
+      onActivate: () => setSheet('labels'),
       render: (isLast) => (
         <SettingsRow
           icon={<Tag size={18} color={iconColor} />}
@@ -742,7 +790,8 @@ export const SettingsScreen: React.FC = () => {
   const calendarItems: Item[] = [
     {
       id: 'calendar',
-      keys: ['calendar', 'week start', 'default view', 'work hours', 'work days'],
+      keys: [...SETTINGS_ROW_KEYWORDS.calendar],
+      onActivate: () => setPage('calendar'),
       render: (isLast) => (
         <SettingsRow
           icon={<Calendar size={18} color={iconColor} />}
@@ -760,7 +809,8 @@ export const SettingsScreen: React.FC = () => {
   const displayItems: Item[] = [
     {
       id: 'appearance',
-      keys: ['appearance', 'theme', 'dark mode', 'light', 'density', 'cozy', 'compact', 'contrast'],
+      keys: [...SETTINGS_ROW_KEYWORDS.appearance],
+      onActivate: () => setPage('appearance'),
       render: (isLast) => (
         <SettingsRow
           icon={<Moon size={18} color={iconColor} />}
@@ -777,7 +827,8 @@ export const SettingsScreen: React.FC = () => {
   const privacyItems: Item[] = [
     {
       id: 'security',
-      keys: ['security', 'sessions', 'devices', 'sign out everywhere', 'passkeys', 'passkey'],
+      keys: [...SETTINGS_ROW_KEYWORDS.security],
+      onActivate: () => setPage('security'),
       render: (isLast) => (
         <SettingsRow
           icon={<ShieldCheck size={18} color={iconColor} />}
@@ -791,7 +842,8 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'password',
-      keys: ['change password', 'password', 'security'],
+      keys: [...SETTINGS_ROW_KEYWORDS.password],
+      onActivate: () => setPage('password'),
       render: (isLast) => (
         <SettingsRow
           icon={<Key size={18} color={iconColor} />}
@@ -804,7 +856,8 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'blocked',
-      keys: ['blocked senders', 'block', 'spam'],
+      keys: [...SETTINGS_ROW_KEYWORDS.blocked],
+      onActivate: () => setSheet('blocked'),
       render: (isLast) => (
         <SettingsRow
           icon={<Shield size={18} color={iconColor} />}
@@ -817,7 +870,7 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'export',
-      keys: ['export my data', 'download', 'backup'],
+      keys: [...SETTINGS_ROW_KEYWORDS.exportData],
       render: (isLast) => (
         <SettingsRow
           icon={<FileText size={18} color={iconColor} />}
@@ -835,7 +888,8 @@ export const SettingsScreen: React.FC = () => {
   const helpItems: Item[] = [
     {
       id: 'feedback',
-      keys: ['help', 'feedback', 'support', 'report a problem'],
+      keys: [...SETTINGS_ROW_KEYWORDS.feedback],
+      onActivate: () => setSheet('feedback'),
       render: (isLast) => (
         <SettingsRow
           icon={<CircleHelp size={18} color={iconColor} />}
@@ -851,7 +905,8 @@ export const SettingsScreen: React.FC = () => {
   const aboutItems: Item[] = [
     {
       id: 'server',
-      keys: ['server', 'endpoint', 'api'],
+      keys: [...SETTINGS_ROW_KEYWORDS.server],
+      onActivate: openServerSheet,
       render: (isLast) => (
         <SettingsRow
           icon={<Server size={18} color={iconColor} />}
@@ -865,7 +920,7 @@ export const SettingsScreen: React.FC = () => {
     },
     {
       id: 'version',
-      keys: ['about', 'version'],
+      keys: [...SETTINGS_ROW_KEYWORDS.version],
       render: (isLast) => (
         <SettingsRow icon={<Info size={18} color={iconColor} />} label="About QuantMail" value={APP_VERSION_LABEL} isLast={isLast} />
       ),
@@ -885,6 +940,13 @@ export const SettingsScreen: React.FC = () => {
   const signOutVisible = show('sign out', 'log out', 'logout');
   const searchSummary = settingsResultSummary(query, resultCount + (signOutVisible && q !== '' ? 1 : 0));
 
+  const handleSearchSubmit = () => {
+    const targetId = signOutVisible ? null : settingsSubmitMatch(query, submitMatches);
+    const target = targetId ? submitMatches.find((entry) => entry.id === targetId) : undefined;
+    rn.Keyboard?.dismiss?.();
+    if (target?.activate) target.activate();
+  };
+
   return (
     <View style={[styles.container, { paddingTop: insets.top }]}>
       <ScrollView
@@ -894,9 +956,19 @@ export const SettingsScreen: React.FC = () => {
           <RefreshControl refreshing={refreshing} onRefresh={() => { void load('refresh'); void loadMcp(); }} tintColor={colors.muted} />
         }
       >
-        <Text style={styles.title} accessibilityRole="header">
-          Settings
-        </Text>
+        <View style={styles.headerRow}>
+          <TouchableOpacity
+            style={styles.backButton}
+            onPress={() => navigation.canGoBack() ? navigation.goBack() : navigation.navigate('Mail')}
+            accessibilityRole="button"
+            accessibilityLabel="Back from Settings"
+          >
+            <ChevronLeft size={24} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={[styles.title, { color: colors.text }]} accessibilityRole="header">
+            Settings
+          </Text>
+        </View>
 
         <View style={styles.searchBox}>
           <Search size={16} color={colors.muted} />
@@ -909,7 +981,9 @@ export const SettingsScreen: React.FC = () => {
             autoCapitalize="none"
             autoCorrect={false}
             returnKeyType="search"
+            onSubmitEditing={handleSearchSubmit}
             accessibilityLabel="Search settings"
+            accessibilityHint="Type to filter settings. Search opens the setting when exactly one match is shown."
           />
           {query ? (
             <TouchableOpacity
@@ -1006,6 +1080,14 @@ export const SettingsScreen: React.FC = () => {
         onChanged={(next) => setPrefs((p) => ({ ...p, notifications: next }))}
       />
       <LabelsModal visible={sheet === 'labels'} onClose={closeSheet} />
+      <UndoSendModal
+        visible={sheet === 'undoSend'}
+        current={undoSeconds}
+        onClose={closeSheet}
+        onSelect={(seconds) => {
+          void updatePref('undoSend', { undoSendSeconds: seconds });
+        }}
+      />
       <BlockedSendersModal visible={sheet === 'blocked'} onClose={closeSheet} />
       <FeedbackSheetModal
         visible={sheet === 'feedback'}
@@ -1128,13 +1210,26 @@ const useStyles = makeStyles((c) => ({
   content: {
     paddingHorizontal: spacing.base,
   },
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: spacing.md,
+    marginBottom: spacing.lg,
+  },
+  backButton: {
+    width: 44,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginRight: spacing.xs,
+    marginLeft: -spacing.sm,
+  },
   title: {
+    flex: 1,
     fontSize: typography.fontSizes.display,
     lineHeight: typography.lineHeights.display,
     fontWeight: typography.fontWeights.bold,
     color: c.text,
-    marginTop: spacing.md,
-    marginBottom: spacing.lg,
   },
   profileCard: {
     flexDirection: 'row',

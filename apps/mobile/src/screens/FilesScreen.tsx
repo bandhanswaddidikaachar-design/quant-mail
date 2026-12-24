@@ -3,10 +3,12 @@
  * Contract: $TEMP/kilo/qm-engines-contract.md.
  */
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, FlatList, RefreshControl, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
+import { radii, spacing } from '../theme/spacing';
 import { FileItem, FileKind, FileQuery, listFiles } from '../lib/api-files';
+import { appendUnique, listScopeKey, scoped, scopedValue, type Scoped } from '../lib/list-scope';
 import { Avatar } from '../components/people/Avatar';
 import { useTabScrollChrome } from '../lib/scroll-chrome';
 import { HeaderBar, HeaderIconButton, OptionSheet, StateView, errorText } from '../components/calendar/common';
@@ -30,6 +32,7 @@ const CHIPS: { value: Chip; label: string }[] = [
 ];
 
 const PAGE = 50;
+const NO_RESULTS: { files: FileItem[]; total: number } = { files: [], total: 0 };
 
 const useStyles = makeStyles((c) => ({
   root: { flex: 1, backgroundColor: c.background },
@@ -45,18 +48,22 @@ const useStyles = makeStyles((c) => ({
     height: 44,
   },
   searchInput: { flex: 1, color: c.text, fontSize: 16, marginLeft: 8, paddingVertical: 0 },
-  chips: { paddingHorizontal: 12, paddingVertical: 10 },
+  chips: { paddingHorizontal: spacing.md, paddingVertical: spacing.xs, alignItems: 'center' },
   chip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 44,
     paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 16,
+    paddingVertical: 8,
+    borderRadius: radii.full,
     borderWidth: 1,
     borderColor: c.border,
     marginHorizontal: 4,
   },
   chipActive: { backgroundColor: c.accent, borderColor: c.accent },
   chipText: { color: c.text, fontSize: 14 },
-  chipTextActive: { color: '#FFFFFF', fontWeight: '600' },
+  chipTextActive: { color: c.onBrand, fontWeight: '600' },
   row: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -84,12 +91,16 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
   const [debounced, setDebounced] = useState('');
   const [chip, setChip] = useState<Chip>('all');
   const [sort, setSort] = useState<SortKey>('date');
-  const [files, setFiles] = useState<FileItem[]>([]);
-  const [total, setTotal] = useState(0);
+  // Results and errors remember which search/type/sort produced them, so a late or failed request for
+  // another query can never show under the current chip (#926).
+  const [loaded, setLoaded] = useState<Scoped<{ files: FileItem[]; total: number }>>(() =>
+    scoped<{ files: FileItem[]; total: number }>(null, { files: [], total: 0 })
+  );
+  const [errorState, setErrorState] = useState<Scoped<string | null>>(() => scoped<string | null>(null, null));
+  const [moreFailed, setMoreFailed] = useState<Scoped<boolean>>(() => scoped(null, false));
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [showSort, setShowSort] = useState(false);
   const requestId = useRef(0);
   const inFlight = useRef(false);
@@ -106,6 +117,14 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
     const t = setTimeout(() => setDebounced(query), 300);
     return () => clearTimeout(t);
   }, [query]);
+
+  const scopeKey = useMemo(() => listScopeKey([debounced.trim(), chip, sort]), [debounced, chip, sort]);
+  const files = useMemo(() => scopedValue(loaded, scopeKey, NO_RESULTS).files, [loaded, scopeKey]);
+  const total = scopedValue(loaded, scopeKey, NO_RESULTS).total;
+  const error = scopedValue(errorState, scopeKey, null);
+  const loadMoreFailed = scopedValue(moreFailed, scopeKey, false);
+  // Between a filter change and its first response nothing is loaded for the new key: show a spinner.
+  const showLoading = loading || (loaded.key !== scopeKey && !error);
 
   const baseQuery = useCallback(
     (): FileQuery => ({
@@ -125,16 +144,17 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
       }
       inFlight.current = true;
       const id = (requestId.current += 1);
+      const key = scopeKey;
       if (mode === 'initial') setLoading(true);
       try {
         const res = await listFiles({ ...baseQuery(), offset: 0 });
         if (id !== requestId.current) return;
-        setFiles(res.files);
-        setTotal(res.total);
-        setError(null);
+        setLoaded(scoped(key, { files: res.files, total: res.total }));
+        setErrorState(scoped(key, null));
+        setMoreFailed(scoped(key, false));
       } catch (e) {
         if (id !== requestId.current) return;
-        setError(errorText(e));
+        setErrorState(scoped(key, errorText(e)));
       } finally {
         if (id === requestId.current) {
           inFlight.current = false;
@@ -143,25 +163,29 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
         }
       }
     },
-    [baseQuery]
+    [baseQuery, scopeKey]
   );
 
   useEffect(() => {
     void load('initial');
   }, [load]);
 
-  const loadMore = async () => {
-    if (loadingMore || loading || refreshing || files.length >= total) return;
+  const loadMore = async (manual = false) => {
+    if (loadingMore || showLoading || refreshing || files.length >= total) return;
+    // After a failure the list sits at the end, so scrolling cannot retry; only the footer button does.
+    if (loadMoreFailed && !manual) return;
     const id = requestId.current;
+    const key = scopeKey;
     setLoadingMore(true);
+    setMoreFailed(scoped(key, false));
     try {
       const res = await listFiles({ ...baseQuery(), offset: files.length });
       if (id !== requestId.current) return;
-      const seen = new Set(files.map((f) => f.id));
-      setFiles([...files, ...res.files.filter((f) => !seen.has(f.id))]);
-      setTotal(res.total);
+      setLoaded((prev) =>
+        prev.key === key ? scoped(key, { files: appendUnique(prev.value.files, res.files), total: res.total }) : prev
+      );
     } catch {
-      // Keep the loaded page; the next scroll retries.
+      if (id === requestId.current) setMoreFailed(scoped(key, true));
     } finally {
       setLoadingMore(false);
     }
@@ -213,6 +237,8 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
                 key={c.value}
                 style={[styles.chip, active ? styles.chipActive : null]}
                 onPress={() => setChip(c.value)}
+                accessibilityRole="button"
+                accessibilityState={{ selected: active }}
                 accessibilityLabel={c.label}
               >
                 <Text style={[styles.chipText, active ? styles.chipTextActive : null]}>{c.label}</Text>
@@ -223,8 +249,12 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
       </View>
 
       {error && files.length > 0 ? (
-        <TouchableOpacity onPress={() => void load('refresh')} accessibilityRole="button">
-          <Text style={{ padding: 12, color: colors.danger }}>Could not refresh. Tap to retry.</Text>
+        <TouchableOpacity
+          onPress={() => void load('refresh')}
+          style={{ minHeight: 44, justifyContent: 'center' }}
+          accessibilityRole="button"
+        >
+          <Text style={{ paddingHorizontal: 12, paddingVertical: 12, color: colors.danger }}>Could not refresh. Tap to retry.</Text>
         </TouchableOpacity>
       ) : null}
       <FlatList
@@ -233,10 +263,10 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
         contentContainerStyle={{ flexGrow: 1, paddingBottom: 80 }}
         ListEmptyComponent={
           <StateView
-            loading={loading}
+            loading={showLoading}
             error={error}
             onRetry={() => void load('initial')}
-            empty={!loading && !error}
+            empty={!showLoading && !error}
             emptyIcon={<IconPaperclip size={40} color={colors.muted} />}
             emptyTitle={filtered ? 'No matching files' : 'No files yet'}
             emptyHint={filtered ? 'Try a different search or type.' : 'Attachments you send and receive appear here.'}
@@ -270,6 +300,17 @@ export function FilesScreen(props: { navigation?: any; route?: any }): React.Rea
             <View style={{ padding: 16 }}>
               <ActivityIndicator color={colors.accent} />
             </View>
+          ) : loadMoreFailed ? (
+            <TouchableOpacity
+              onPress={() => void loadMore(true)}
+              style={{ minHeight: 44, justifyContent: 'center' }}
+              accessibilityRole="button"
+              accessibilityLabel="Could not load more files. Tap to retry."
+            >
+              <Text style={{ paddingHorizontal: 16, paddingVertical: 12, color: colors.danger }}>
+                Could not load more files. Tap to retry.
+              </Text>
+            </TouchableOpacity>
           ) : (
             <View style={{ height: 32 }} />
           )

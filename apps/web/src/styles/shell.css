@@ -1211,7 +1211,7 @@
     transition: margin-bottom 220ms cubic-bezier(.2, .8, .2, 1), opacity 180ms ease;
     will-change: margin-bottom, opacity;
   }
-  /* mail.css pins the mail tab bar to a transform-only transition. */
+  /* Keep the tab bar's margin-bottom/opacity transition on every module, including Mail. */
   .qm-suite[data-module] .qm-tabbar {
     transition-property: margin-bottom, opacity;
     will-change: margin-bottom, opacity;
@@ -1257,7 +1257,7 @@
     display: none;
   }
   .qm-suite[data-chrome-hidden='true'] .qm-fab {
-    transform: translateY(calc(var(--tabbar-h) + 24px + env(safe-area-inset-bottom, 0px))) scale(0.94);
+    transform: translateY(calc(100% + var(--tabbar-h) + 24px + env(safe-area-inset-bottom, 0px))) scale(0.94);
     opacity: 0;
     pointer-events: none;
   }

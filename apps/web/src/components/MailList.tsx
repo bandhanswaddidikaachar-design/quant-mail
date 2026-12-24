@@ -62,6 +62,7 @@ import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { dateGroupHeaders } from '@/lib/date-groups';
 import { compactCount, nextRowIndex, rovingTabIndex, tabKeyTarget } from '@/lib/list-focus';
 import { searchChipClearLabel, searchChipText } from '@/lib/search-chip';
+import { previewWithoutLinkQueries } from '@/lib/snippet-links';
 import type { MailChipId } from '@/lib/mail-header';
 import { snoozeUndoGroups } from '@/lib/snooze-undo';
 import { undoGroupsFor } from '@/lib/mail-undo';
@@ -409,6 +410,9 @@ export function useMailScrollChrome(
       canInteract,
       report: (hidden) => reportRef.current?.(hidden),
       interrupt,
+      // The Inbox list keeps its header, folder chips and tab bar while it scrolls. Only the reader
+      // still retracts the chrome.
+      retractChrome: pane === 'reader',
       env: {
         matchMedia: (query) => window.matchMedia(query),
         createObserver: (callback) => new MutationObserver(callback),
@@ -493,6 +497,12 @@ export default function MailList({
   const filterSheetWasOpenRef = useRef(false);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const previousQuery = useRef(query);
+  useLayoutEffect(() => {
+    // A new search should start at the first match, not the old inbox's offset.
+    if (previousQuery.current !== query && listScrollRef.current) listScrollRef.current.scrollTop = 0;
+    previousQuery.current = query;
+  }, [query]);
   const longPressTimerRef = useRef<number | null>(null);
   const prevSelectedIdRef = useRef<string | null>(selectedId);
   const gestureRef = useRef<MailGesture | null>(null);
@@ -1840,7 +1850,7 @@ export default function MailList({
 
         {selectionCount === 0 ? (
           <>
-            <div className="list-scroll-intro">
+            <div className="list-scroll-intro" data-phone-header={phoneHeader ? 'true' : undefined}>
               <div className="list-title-row">
                 <h1 className="list-title">{title}</h1>
                 <span className="list-count">
@@ -1883,9 +1893,8 @@ export default function MailList({
                   </button>
                 ) : null}
               </div>
-              {/* Phones keep one search entry (the top-bar icon). The list input is hidden there,
-                  so an active query shows as this chip. */}
-              {searchChipText(query) ? (
+              {/* The suite's phone pill already shows and clears the applied query. */}
+              {!phoneHeader && searchChipText(query) ? (
                 <div className="search-chip" role="status">
                   <Search size={13} aria-hidden />
                   <span className="search-chip-text">Results for “{searchChipText(query)}”</span>
@@ -2291,7 +2300,7 @@ export default function MailList({
                       </span>
                     </div>
 
-                    <p className="thread-snippet">{thread.snippet || 'No preview available.'}</p>
+                    <p className="thread-snippet">{previewWithoutLinkQueries(thread.snippet) || 'No preview available.'}</p>
 
                     <div className="thread-bottom">
                       <span className="cat-chip" title={`Category: ${category.label}`}>

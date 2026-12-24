@@ -441,7 +441,12 @@ const useStyles = makeStyles((c) => ({
     color: c.muted,
   },
   iconButton: {
-    padding: spacing.xs,
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginVertical: -spacing.sm,
+    marginRight: -spacing.sm,
   },
   errorText: {
     fontSize: typography.fontSizes.xs,

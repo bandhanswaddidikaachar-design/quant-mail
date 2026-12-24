@@ -53,7 +53,14 @@ describe('phone chrome gives its space back when hidden', () => {
 
   it('wires the stale-scroller safety net into the shell', () => {
     const app = read('../MailApp.tsx');
-    expect(app).toContain("import {\n  chromeAttribute,\n  chromeSuppressed,\n  createChromeVisibilityState,\n  forceChromeShown,\n  isChromeStale,\n  reportChromeHidden,\n  syncChromeSuppression,\n  type ChromeVisibilityState,\n} from '@/lib/scroll-chrome';");
+    const scrollChromeImports = [...app.matchAll(/import\s*\{([\s\S]*?)\}\s*from\s*'@\/lib\/scroll-chrome';/g)].map((match) => match[1] ?? '');
+    expect(scrollChromeImports).toHaveLength(1);
+    for (const name of ['chromeAttribute', 'chromeSuppressed', 'createChromeVisibilityState', 'forceChromeShown', 'isChromeStale', 'syncChromeSuppression', 'ChromeVisibilityState']) {
+      expect(scrollChromeImports[0]).toContain(name);
+    }
+    // Reports now route through chrome-focus; keep the legacy helper out of the shell import.
+    expect(scrollChromeImports[0]).not.toMatch(/\breportChromeHidden\b/);
+    expect(app).toMatch(/import\s*\{[^}]*reportChromeHiddenWithFocus[^}]*\}\s*from\s*'@\/lib\/chrome-focus';/);
     expect(app).toContain('isChromeStale(lastScrollerRef.current, true)');
     expect(app).toContain("document.addEventListener('scroll', remember, true)");
   });

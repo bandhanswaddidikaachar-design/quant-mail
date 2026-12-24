@@ -18,6 +18,7 @@ import { Clock, Mail, Paperclip, Search, X, XCircle } from 'lucide-react-native'
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { radii, spacing, typography } from '../theme/spacing';
 import { storage } from '../lib/storage';
+import { previewWithoutLinkQueries } from '../lib/snippet-links';
 import { avatarColor, formatMailDate, initialsFor, threadSenderName } from '../lib/mail-utils';
 import { ContactSuggestion, errorText, searchContacts, SearchThread } from '../lib/api-settings';
 import { apiClient } from '../lib/api-client';
@@ -148,6 +149,9 @@ export const SearchScreen: React.FC = () => {
   const refresh = () => {
     if (pending.current) return;
     pending.current = true;
+    // The effect clears the error banner as soon as it reruns; without this the list would sit
+    // blank (status stays 'error', which renders no loading state) until the retry resolves.
+    if (status === 'error') setStatus('loading');
     setRefreshing(true);
     setRetryToken((n) => n + 1);
   };
@@ -370,7 +374,7 @@ export const SearchScreen: React.FC = () => {
             numberOfLines={1}
           />
           <Highlighted
-            text={thread.snippet}
+            text={previewWithoutLinkQueries(thread.snippet)}
             needle={debouncedQuery}
             style={styles.snippetText}
             highlightStyle={styles.highlight}

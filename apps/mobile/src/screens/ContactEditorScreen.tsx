@@ -4,7 +4,8 @@
  * Contract: $TEMP/kilo/qm-engines-contract.md.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { UNSTABLE_usePreventRemove } from '@react-navigation/native';
 import {
   ActivityIndicator,
   Alert,
@@ -19,6 +20,8 @@ import {
 import * as ImagePicker from 'expo-image-picker';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
 import { rn } from '../lib/mail-utils';
+import { contactDraftSnapshot } from '../lib/contact-presentation';
+import { liveSaveError } from '../lib/editor-save-error';
 import {
   Contact,
   ContactAddress,
@@ -114,6 +117,7 @@ const useStyles = makeStyles((c) => ({
   catDot: { width: 8, height: 8, borderRadius: 4, marginRight: 6 },
   catText: { color: c.text, fontSize: 13 },
   error: { color: c.danger, fontSize: 14, paddingHorizontal: 16, paddingVertical: 10 },
+  errorBanner: { backgroundColor: c.dangerSubtle, borderBottomWidth: 1, borderBottomColor: c.danger },
 }));
 
 interface AddressDraft extends ContactAddress {}
@@ -149,7 +153,17 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
   const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const saveErrorSnapshotRef = useRef<string | null>(null);
+  const latestSnapshotRef = useRef('');
   const [original, setOriginal] = useState<Contact | null>(null);
+  const [baseline, setBaseline] = useState<string | null>(null);
+  const [allowLeave, setAllowLeave] = useState(false);
+  const savingRef = useRef(false);
+  const allowLeaveRef = useRef(false);
+  const pendingActionRef = useRef<any>(null);
+  const prompting = useRef(false);
+  const dirtyRef = useRef(false);
+  const pendingCategoriesRef = useRef<Array<{ name: string; color: string }>>([]);
 
   const [givenName, setGivenName] = useState('');
   const [surname, setSurname] = useState('');
@@ -177,16 +191,27 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
 
   const load = async () => {
     setLoadError(null);
+    setBaseline(null);
+    allowLeaveRef.current = false;
+    setAllowLeave(false);
+    pendingCategoriesRef.current = [];
     listCategories()
       .then(setAllCategories)
       .catch(() => undefined);
     if (!contactId) {
-      if (typeof params.email === 'string' && params.email) setEmails([{ type: 'work', address: params.email }]);
+      let initialGiven = '';
+      let initialSurname = '';
+      let initialEmails: ContactEmail[] = [{ type: 'work', address: '' }];
+      if (typeof params.email === 'string' && params.email) initialEmails = [{ type: 'work', address: params.email }];
       if (typeof params.name === 'string' && params.name.trim()) {
         const parts = params.name.trim().split(/\s+/);
-        setGivenName(parts[0] ?? '');
-        setSurname(parts.slice(1).join(' '));
+        initialGiven = parts[0] ?? '';
+        initialSurname = parts.slice(1).join(' ');
       }
+      setEmails(initialEmails);
+      setGivenName(initialGiven);
+      setSurname(initialSurname);
+      setBaseline(contactDraftSnapshot({ givenName: initialGiven, surname: initialSurname, emails: initialEmails }));
       return;
     }
     setLoading(true);
@@ -200,20 +225,42 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
         given = parts[0] ?? '';
         sur = parts.slice(1).join(' ');
       }
+      const initialEmails: ContactEmail[] = c.emails.length ? c.emails : [{ type: 'work', address: '' }];
+      const initialPhones: ContactPhone[] = c.phones.length ? c.phones : [{ type: 'mobile', number: '' }];
+      const initialAddress = c.addresses[0] ? { ...emptyAddress(), ...c.addresses[0] } : null;
+      const parsedBirthday = parseBirthday(c.birthday);
       setGivenName(given);
       setSurname(sur);
       setNickname(c.nickname ?? '');
       setCompany(c.company ?? '');
       setJobTitle(c.jobTitle ?? '');
       setDepartment(c.department ?? '');
-      setEmails(c.emails.length ? c.emails : [{ type: 'work', address: '' }]);
-      setPhones(c.phones.length ? c.phones : [{ type: 'mobile', number: '' }]);
-      setAddress(c.addresses[0] ? { ...emptyAddress(), ...c.addresses[0] } : null);
-      setBirthday(parseBirthday(c.birthday));
+      setEmails(initialEmails);
+      setPhones(initialPhones);
+      setAddress(initialAddress);
+      setBirthday(parsedBirthday);
       setWebsite(c.website ?? '');
       setNotes(c.notes ?? '');
       setCategories(c.categories ?? []);
       setFavorite(!!c.favorite);
+      setBaseline(
+        contactDraftSnapshot({
+          givenName: given,
+          surname: sur,
+          nickname: c.nickname,
+          company: c.company,
+          jobTitle: c.jobTitle,
+          department: c.department,
+          emails: initialEmails,
+          phones: initialPhones,
+          address: initialAddress,
+          birthday: parsedBirthday ? birthdayKey(parsedBirthday) : '',
+          website: c.website,
+          notes: c.notes,
+          categories: c.categories ?? [],
+          favorite: !!c.favorite,
+        })
+      );
     } catch (e) {
       setLoadError(errorText(e));
     } finally {
@@ -225,13 +272,124 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
     void load();
   }, []);
 
+  const currentSnapshot = contactDraftSnapshot({
+    givenName,
+    surname,
+    nickname,
+    company,
+    jobTitle,
+    department,
+    emails,
+    phones,
+    address,
+    birthday: birthday ? birthdayKey(birthday) : '',
+    website,
+    notes,
+    categories,
+    newCategory,
+    favorite,
+    photo: pendingPhoto ? 'pending' : removePhoto && original?.hasPhoto ? 'remove' : null,
+  });
+  const hasUnsavedChanges = baseline !== null && !loading && !loadError && !saving && currentSnapshot !== baseline;
+  dirtyRef.current = hasUnsavedChanges;
+
+  // Errors are anchored to the snapshot that produced them: any edit clears them and reverting does not bring them back.
+  // Async failures may land after further edits, so anchor to the latest rendered snapshot instead of the closure's.
+  latestSnapshotRef.current = currentSnapshot;
+  const recordSaveError = (message: string) => {
+    saveErrorSnapshotRef.current = latestSnapshotRef.current;
+    setSaveError(message);
+  };
+  const clearSaveError = () => {
+    saveErrorSnapshotRef.current = null;
+    setSaveError(null);
+  };
+  const bannerError = liveSaveError({
+    error: saveError,
+    errorSnapshot: saveErrorSnapshotRef.current,
+    currentSnapshot,
+    saving,
+  });
+  useEffect(() => {
+    if (saveError && saveErrorSnapshotRef.current !== null && saveErrorSnapshotRef.current !== currentSnapshot) {
+      saveErrorSnapshotRef.current = null;
+      setSaveError(null);
+    }
+  }, [saveError, currentSnapshot]);
+
   const close = () => navigation?.goBack?.();
+
+  const confirmDiscard = (onDiscard: () => void) => {
+    if (prompting.current) return;
+    prompting.current = true;
+    Alert.alert(
+      'Discard changes?',
+      'Your changes to this contact will be lost.',
+      [
+        {
+          text: 'Discard',
+          style: 'destructive',
+          onPress: () => {
+            prompting.current = false;
+            onDiscard();
+          },
+        },
+        {
+          text: 'Keep editing',
+          style: 'cancel',
+          onPress: () => {
+            prompting.current = false;
+          },
+        },
+      ],
+      {
+        cancelable: true,
+        onDismiss: () => {
+          prompting.current = false;
+        },
+      }
+    );
+  };
+
+  const requestClose = () => {
+    if (savingRef.current) return;
+    close();
+  };
+
+  const finishLeave = (action?: any) => {
+    pendingActionRef.current = action ?? null;
+    allowLeaveRef.current = true;
+    setAllowLeave(true);
+  };
+
+  // Android Back, the system back gesture and iOS modal swipe all remove this route.
+  // Clean forms close immediately; changed or saving forms use the same prompt as header X.
+  UNSTABLE_usePreventRemove(!allowLeave && (hasUnsavedChanges || saving), ({ data }) => {
+    if (allowLeaveRef.current) {
+      finishLeave(data?.action);
+      return;
+    }
+    if (savingRef.current) return;
+    if (!dirtyRef.current) {
+      finishLeave(data?.action);
+      return;
+    }
+    confirmDiscard(() => finishLeave(data?.action));
+  });
+
+  useEffect(() => {
+    if (!allowLeave) return;
+    const action = pendingActionRef.current;
+    pendingActionRef.current = null;
+    if (action && typeof navigation?.dispatch === 'function') navigation.dispatch(action);
+    else close();
+  }, [allowLeave, navigation]);
 
   const pickPhoto = async () => {
     try {
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!permission.granted) {
-        setSaveError('Allow photo access to add a contact photo.');
+        recordSaveError('Allow photo access to add a contact photo.');
         return;
       }
       const result = await ImagePicker.launchImageLibraryAsync({
@@ -245,15 +403,15 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
       const asset = result.assets[0];
       const bytes = Math.floor((asset.base64!.length * 3) / 4);
       if (bytes > MAX_PHOTO_BYTES) {
-        setSaveError('That photo is larger than 512 KB. Choose a smaller one.');
+        recordSaveError('That photo is larger than 512 KB. Choose a smaller one.');
         return;
       }
       const mime = asset.mimeType && /^image\/(png|jpeg|webp)$/.test(asset.mimeType) ? asset.mimeType : 'image/jpeg';
       setPendingPhoto(`data:${mime};base64,${asset.base64}`);
       setRemovePhoto(false);
-      setSaveError(null);
+      clearSaveError();
     } catch (e) {
-      setSaveError(errorText(e));
+      recordSaveError(errorText(e));
     }
   };
 
@@ -261,34 +419,51 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
     setCategories(categories.includes(name) ? categories.filter((c) => c !== name) : [...categories, name]);
   };
 
-  const addCategory = async () => {
+  const addCategory = () => {
     const name = newCategory.trim();
     if (!name) return;
-    if (!allCategories.some((c) => c.name.toLowerCase() === name.toLowerCase())) {
-      const color = CATEGORY_COLORS[allCategories.length % CATEGORY_COLORS.length]!;
-      try {
-        await createCategory(name, color);
-      } catch {
-        // The category is still stored on the contact even if the shared list is unavailable.
-      }
+    const known = allCategories.some((c) => c.name.toLowerCase() === name.toLowerCase());
+    const pending = pendingCategoriesRef.current.some((c) => c.name.toLowerCase() === name.toLowerCase());
+    if (!known && !pending) {
+      const color = CATEGORY_COLORS[(allCategories.length + pendingCategoriesRef.current.length) % CATEGORY_COLORS.length]!;
+      pendingCategoriesRef.current = [...pendingCategoriesRef.current, { name, color }];
       setAllCategories([...allCategories, { name, color, count: 0 }]);
     }
     if (!categories.includes(name)) setCategories([...categories, name]);
     setNewCategory('');
   };
 
+  // New category names stay local until Save succeeds, so Discard never writes to the server.
+  const flushPendingCategories = async (selected: string[]) => {
+    const pending = pendingCategoriesRef.current;
+    pendingCategoriesRef.current = [];
+    const selectedNames = new Set(selected);
+    for (const category of pending) {
+      if (!selectedNames.has(category.name)) continue;
+      try {
+        await createCategory(category.name, category.color);
+      } catch {
+        // The category is still stored on the contact even if the shared list is unavailable.
+      }
+    }
+  };
+
   const save = async () => {
-    if (saving) return;
+    if (savingRef.current || allowLeaveRef.current) return;
+    if (newCategory.trim()) {
+      Alert.alert('Unfinished category', 'Add the new category or clear its name before saving.');
+      return;
+    }
     const cleanEmails = emails.map((e) => ({ ...e, address: e.address.trim() })).filter((e) => e.address);
     const cleanPhones = phones.map((p) => ({ ...p, number: p.number.trim() })).filter((p) => p.number);
     const bad = cleanEmails.find((e) => !EMAIL_RE.test(e.address));
     if (bad) {
-      setSaveError(`"${bad.address}" is not a valid email address.`);
+      recordSaveError(`"${bad.address}" is not a valid email address.`);
       return;
     }
     const fullName = [givenName.trim(), surname.trim()].filter(Boolean).join(' ');
     if (!fullName && !company.trim() && cleanEmails.length === 0 && cleanPhones.length === 0) {
-      setSaveError('Add a name, email or phone number.');
+      recordSaveError('Add a name, email or phone number.');
       return;
     }
     const cleanAddress =
@@ -323,38 +498,41 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
     if (fullName) body.displayName = fullName;
     else if (isEdit && original && !original.givenName && !original.surname) body.displayName = null;
 
+    savingRef.current = true;
     setSaving(true);
-    setSaveError(null);
+    clearSaveError();
     try {
       const saved = contactId ? await updateContact(contactId, body) : await createContact(body);
+      await flushPendingCategories(categories);
       try {
         if (pendingPhoto) await uploadContactPhoto(saved.id, pendingPhoto);
         else if (removePhoto && original?.hasPhoto) await deleteContactPhoto(saved.id);
       } catch (e) {
+        savingRef.current = false;
         setSaving(false);
         Alert.alert('Photo not saved', `The contact was saved, but the photo could not be updated. ${errorText(e)}`, [
-          { text: 'OK', onPress: close },
+          {
+            text: 'OK',
+            onPress: () => {
+              finishLeave();
+            },
+          },
         ]);
         return;
       }
-      close();
+      // The contact is saved: do not trigger the unsaved-changes prompt on close.
+      finishLeave();
     } catch (e) {
-      setSaveError(errorText(e));
+      recordSaveError(errorText(e));
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
-  const confirmClose = () => {
-    Alert.alert('Discard changes?', 'Your changes to this contact will be lost.', [
-      { text: 'Discard', style: 'destructive', onPress: close },
-      { text: 'Keep editing', style: 'cancel' },
-    ]);
-  };
-
   const header = (
     <HeaderBar
-      onBack={confirmClose}
+      onBack={requestClose}
       backIcon={<IconX size={24} color={colors.text} />}
       title={isEdit ? 'Edit contact' : 'New contact'}
       right={
@@ -415,6 +593,11 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
   return (
     <View style={styles.root}>
       {header}
+      {bannerError ? (
+        <View style={styles.errorBanner} accessible accessibilityRole="alert" accessibilityLiveRegion="assertive">
+          <Text style={styles.error}>{bannerError}</Text>
+        </View>
+      ) : null}
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
         <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">
           <View style={styles.photoWrap}>
@@ -661,7 +844,6 @@ export function ContactEditorScreen(props: { navigation?: any; route?: any }): R
             </View>
           </View>
 
-          {saveError ? <Text style={styles.error}>{saveError}</Text> : null}
         </ScrollView>
       </KeyboardAvoidingView>
 

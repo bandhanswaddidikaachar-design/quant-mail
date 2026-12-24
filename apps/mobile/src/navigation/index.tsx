@@ -59,6 +59,7 @@ import { storage } from '../lib/storage';
 import { registerPushNotifications } from '../lib/push';
 import { ScrollChromeProvider, useScrollChrome } from '../lib/scroll-chrome';
 import { rn } from '../lib/mail-utils';
+import { previewWithoutLinkQueries } from '../lib/snippet-links';
 import { AddAccountModal } from '../components/settings/AddAccountModal';
 import { OnboardingScreen } from '../screens/OnboardingScreen';
 import { InboxScreen } from '../screens/InboxScreen';
@@ -221,7 +222,7 @@ export function MailScreen() {
         </Text>
 
         <Text style={styles.snippetText} numberOfLines={2}>
-          {item.snippet}
+          {previewWithoutLinkQueries(item.snippet)}
         </Text>
 
         <View style={styles.threadFooter}>
@@ -529,7 +530,7 @@ export function SearchScreen() {
                 {item.subject}
               </Text>
               <Text style={styles.snippetText} numberOfLines={2}>
-                {item.snippet}
+                {previewWithoutLinkQueries(item.snippet)}
               </Text>
             </TouchableOpacity>
           )}
@@ -926,9 +927,11 @@ function MainTabNavigatorInner() {
   const { setChromeHidden } = useScrollChrome();
   const [appsOpen, setAppsOpen] = useState(false);
   const tabNavigation = React.useRef<any>(null);
+  // Apps opens over the current tab; history Back from Settings returns to that tab.
   return (
     <>
     <Tab.Navigator
+      backBehavior="history"
       tabBar={(props: any) => <AnimatedTabBar {...props} />}
       screenListeners={{
         focus: () => setChromeHidden(false),
@@ -1041,6 +1044,8 @@ function MainTabNavigatorInner() {
       onClose={() => setAppsOpen(false)}
       // Same real entry Settings uses (SettingsScreen.tsx "Quanty" row): Mail opens QuantyChatModal.
       onOpenQuanty={() => tabNavigation.current?.navigate('Mail', { openQuanty: true })}
+      // Opens the existing hidden Settings tab over the current tab; history Back returns to it.
+      onOpenSettings={() => tabNavigation.current?.navigate('Settings')}
     />
     </>
   );

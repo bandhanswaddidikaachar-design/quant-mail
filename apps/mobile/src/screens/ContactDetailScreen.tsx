@@ -3,10 +3,19 @@
  * Contract: $TEMP/kilo/qm-engines-contract.md.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, ScrollView, Text, TouchableOpacity, View } from 'react-native';
 import { makeStyles, useTheme } from '../theme/ThemeProvider';
-import { openExternalUrl } from '../lib/mail-utils';
+import { openExternalUrl, rn } from '../lib/mail-utils';
+import { dialerUrl } from '../lib/dial-url';
+import {
+  favoriteActionState,
+  isContactForRoute,
+  mergeContactRefresh,
+  rollbackContactFavorite,
+  setContactFavorite,
+  shouldPreserveLocalFavorite,
+} from '../lib/contact-presentation';
 import { Contact, deleteContact, getContact, onPeopleChanged, updateContact } from '../lib/api-people';
 import { Avatar } from '../components/people/Avatar';
 import { HeaderBar, HeaderIconButton, StateView, errorText } from '../components/calendar/common';
@@ -66,6 +75,7 @@ const useStyles = makeStyles((c) => ({
   catDot: { width: 8, height: 8, borderRadius: 4, marginRight: 6 },
   catText: { color: c.text, fontSize: 13 },
   error: { color: c.danger, fontSize: 14, paddingHorizontal: 16, paddingTop: 10, textAlign: 'center' },
+  headerIconBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center', borderRadius: 22 },
 }));
 
 function formatBirthday(value: string): string {
@@ -88,26 +98,78 @@ export function ContactDetailScreen(props: { navigation?: any; route?: any }): R
   const navigation = props.navigation;
   const contactId: string | undefined = props.route?.params?.contactId;
 
-  const [contact, setContact] = useState<Contact | null>(null);
+  const [loadedContact, setContact] = useState<Contact | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [errorState, setErrorState] = useState<{ contactId: string | undefined; message: string } | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [favoriteBusy, setFavoriteBusy] = useState(false);
+  const favoriteInFlightRef = useRef(false);
+  const favoriteRequestRef = useRef(0);
+  const loadRequestRef = useRef(0);
+  const mountedRef = useRef(true);
+  const routeContactIdRef = useRef<string | undefined>(contactId);
+  routeContactIdRef.current = contactId;
+
+  // Derive route identity during render so a previous contact is never exposed while a new id loads or fails.
+  const contact = isContactForRoute(loadedContact, contactId) ? loadedContact : null;
+  const error = errorState && errorState.contactId === contactId ? errorState.message : null;
+  const loadingForRoute = loading || (!contact && !error);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    // Invalidate every load and favorite callback from the previous route, including a missing id.
+    loadRequestRef.current += 1;
+    favoriteRequestRef.current += 1;
+    favoriteInFlightRef.current = false;
+    setContact(null);
+    setErrorState(null);
+    setActionError(null);
+    setFavoriteBusy(false);
+    setLoading(!!contactId);
+    return () => {
+      loadRequestRef.current += 1;
+    };
+  }, [contactId]);
 
   const load = useCallback(
     async (initial: boolean) => {
+      if (routeContactIdRef.current !== contactId) return;
+      const request = (loadRequestRef.current += 1);
       if (!contactId) {
-        setError('This contact could not be found.');
+        if (!mountedRef.current || request !== loadRequestRef.current || routeContactIdRef.current !== contactId) return;
+        setContact(null);
+        setActionError(null);
+        setErrorState({ contactId, message: 'This contact could not be found.' });
         setLoading(false);
         return;
       }
+      const favoritePendingAtStart = favoriteInFlightRef.current;
+      const favoriteGenerationAtStart = favoriteRequestRef.current;
       if (initial) setLoading(true);
       try {
-        setContact(await getContact(contactId));
-        setError(null);
+        const fresh = await getContact(contactId);
+        if (!mountedRef.current || request !== loadRequestRef.current || routeContactIdRef.current !== contactId) return;
+        const preserveFavorite = shouldPreserveLocalFavorite(
+          favoritePendingAtStart,
+          favoriteGenerationAtStart,
+          favoriteRequestRef.current,
+          favoriteInFlightRef.current
+        );
+        setContact((current) => mergeContactRefresh(current, fresh, preserveFavorite));
+        setErrorState(null);
       } catch (e) {
-        setError(errorText(e));
+        if (!mountedRef.current || request !== loadRequestRef.current || routeContactIdRef.current !== contactId) return;
+        setErrorState({ contactId, message: errorText(e) });
       } finally {
-        setLoading(false);
+        if (mountedRef.current && request === loadRequestRef.current && routeContactIdRef.current === contactId) {
+          setLoading(false);
+        }
       }
     },
     [contactId]
@@ -121,30 +183,54 @@ export function ContactDetailScreen(props: { navigation?: any; route?: any }): R
   const goBack = () => navigation?.goBack?.();
 
   const toggleFavorite = async () => {
-    if (!contact) return;
-    const next = !contact.favorite;
-    setContact({ ...contact, favorite: next });
+    if (
+      !contact ||
+      favoriteInFlightRef.current ||
+      loadingForRoute ||
+      error ||
+      contact.id !== routeContactIdRef.current
+    ) {
+      return;
+    }
+    const id = contact.id;
+    const previous = !!contact.favorite;
+    const next = !previous;
+    const request = (favoriteRequestRef.current += 1);
+    favoriteInFlightRef.current = true;
+    setFavoriteBusy(true);
+    setContact((current) => setContactFavorite(current, id, next));
     setActionError(null);
     try {
-      await updateContact(contact.id, { favorite: next });
+      await updateContact(id, { favorite: next });
+      if (!mountedRef.current || request !== favoriteRequestRef.current || routeContactIdRef.current !== id) return;
+      setContact((current) => setContactFavorite(current, id, next));
     } catch (e) {
-      setContact({ ...contact, favorite: !next });
+      if (!mountedRef.current || request !== favoriteRequestRef.current || routeContactIdRef.current !== id) return;
+      // Revert only this request's flag on the latest contact so fresh concurrent edits are preserved.
+      setContact((current) => rollbackContactFavorite(current, id, next, previous));
       setActionError(errorText(e));
+    } finally {
+      if (request === favoriteRequestRef.current) {
+        favoriteInFlightRef.current = false;
+        if (mountedRef.current) setFavoriteBusy(false);
+      }
     }
   };
 
   const onDelete = () => {
-    if (!contact) return;
+    if (!contact || contact.id !== routeContactIdRef.current) return;
+    const id = contact.id;
     Alert.alert('Delete contact', `${contact.displayName || 'This contact'} will be removed from People.`, [
       {
         text: 'Delete',
         style: 'destructive',
         onPress: async () => {
+          if (routeContactIdRef.current !== id) return;
           try {
-            await deleteContact(contact.id);
+            await deleteContact(id);
             goBack();
           } catch (e) {
-            setActionError(errorText(e));
+            if (mountedRef.current && routeContactIdRef.current === id) setActionError(errorText(e));
           }
         },
       },
@@ -154,23 +240,49 @@ export function ContactDetailScreen(props: { navigation?: any; route?: any }): R
 
   const email = (address: string) => navigation?.navigate('Compose', { to: [address] });
   const call = async (number: string) => {
-    const ok = await openExternalUrl(`tel:${number.replace(/[^\d+*#,;]/g, '')}`);
-    if (!ok) setActionError('Calling is not available on this device.');
+    const routeId = routeContactIdRef.current;
+    const url = dialerUrl(number);
+    setActionError(null);
+    let ok = false;
+    if (url) {
+      try {
+        // openURL on a tel: link only opens the dialer with the number filled in; the user still taps Call.
+        // canOpenURL is skipped because Android 11+ reports false for tel: without a manifest <queries> entry.
+        await rn.Linking.openURL(url);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+    }
+    if (!ok && mountedRef.current && routeContactIdRef.current === routeId) {
+      setActionError(
+        url ? 'Calling is not available on this device.' : 'This phone number cannot be dialed from QuantMail.'
+      );
+    }
   };
+
+  const favorite = favoriteActionState(!!contact?.favorite);
 
   const header = (
     <HeaderBar
       onBack={goBack}
       right={
-        contact ? (
+        contact && !loadingForRoute && !error ? (
           <>
-            <HeaderIconButton label={contact.favorite ? 'Remove from favorites' : 'Add to favorites'} onPress={() => void toggleFavorite()}>
+            <TouchableOpacity
+              style={[styles.headerIconBtn, favoriteBusy ? { opacity: 0.4 } : null]}
+              disabled={favoriteBusy}
+              onPress={() => void toggleFavorite()}
+              accessibilityRole="button"
+              accessibilityLabel={favorite.accessibilityLabel}
+              accessibilityState={{ selected: !!contact.favorite, disabled: favoriteBusy, busy: favoriteBusy }}
+            >
               <IconStar
                 size={22}
                 color={contact.favorite ? colors.warning : colors.text}
                 fill={contact.favorite ? colors.warning : 'none'}
               />
-            </HeaderIconButton>
+            </TouchableOpacity>
             <HeaderIconButton label="Edit contact" onPress={() => navigation?.navigate('ContactEditor', { contactId: contact.id })}>
               <IconEdit size={20} color={colors.text} />
             </HeaderIconButton>
@@ -185,11 +297,11 @@ export function ContactDetailScreen(props: { navigation?: any; route?: any }): R
     </HeaderBar>
   );
 
-  if (loading || error || !contact) {
+  if (loadingForRoute || error || !contact) {
     return (
       <View style={styles.root}>
         {header}
-        <StateView loading={loading} error={error} onRetry={() => void load(true)} />
+        <StateView loading={loadingForRoute} error={error} onRetry={() => void load(true)} />
       </View>
     );
   }
@@ -241,11 +353,18 @@ export function ContactDetailScreen(props: { navigation?: any; route?: any }): R
             </View>
             <Text style={styles.actionLabel}>Call</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.action} onPress={() => void toggleFavorite()} accessibilityLabel="Favorite">
+          <TouchableOpacity
+            style={[styles.action, favoriteBusy ? { opacity: 0.4 } : null]}
+            disabled={favoriteBusy}
+            onPress={() => void toggleFavorite()}
+            accessibilityRole="button"
+            accessibilityLabel={favorite.accessibilityLabel}
+            accessibilityState={{ selected: !!contact.favorite, disabled: favoriteBusy, busy: favoriteBusy }}
+          >
             <View style={styles.actionCircle}>
               <IconStar size={22} color={colors.accent} fill={contact.favorite ? colors.accent : 'none'} />
             </View>
-            <Text style={styles.actionLabel}>{contact.favorite ? 'Favorite' : 'Favorite'}</Text>
+            <Text style={styles.actionLabel}>{favorite.text}</Text>
           </TouchableOpacity>
         </View>
 

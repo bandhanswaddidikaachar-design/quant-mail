@@ -42,6 +42,8 @@ const useStyles = makeStyles((c) => ({
   secondary: { borderWidth: 1, borderColor: c.border, backgroundColor: c.surface },
   btnText: { fontSize: 15, fontWeight: '600', marginLeft: 8 },
   error: { color: c.danger, fontSize: 14, paddingHorizontal: 16, paddingTop: 8 },
+  retryBtn: { minHeight: 44, minWidth: 44, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 16, marginTop: 4 },
+  retryText: { color: c.accent, fontSize: 15, fontWeight: '600' },
 }));
 
 export function FileViewerScreen(props: { navigation?: any; route?: any }): React.ReactElement {
@@ -60,6 +62,23 @@ export function FileViewerScreen(props: { navigation?: any; route?: any }): Reac
   const [actionError, setActionError] = useState<string | null>(null);
   const [aspect, setAspect] = useState(4 / 3);
 
+  // The preview is secondary to the file's metadata: a failure here must never replace the screen.
+  const loadPreview = useCallback(async () => {
+    if (!fileId) return;
+    // Drop the previous source so a failed Image is unmounted and its stale onError cannot fire
+    // against the new source.
+    setSource(null);
+    setImageFailed(false);
+    setImageLoading(true);
+    try {
+      setSource(await fileContentSource(fileId));
+    } catch {
+      setSource(null);
+      setImageFailed(true);
+      setImageLoading(false);
+    }
+  }, [fileId]);
+
   const load = useCallback(async () => {
     if (!fileId) {
       setError('This file could not be found.');
@@ -68,20 +87,19 @@ export function FileViewerScreen(props: { navigation?: any; route?: any }): Reac
     }
     setLoading(true);
     setError(null);
+    let loadedFile: FileItem;
     try {
-      const loaded = await getFile(fileId);
-      setFile(loaded);
-      if (loaded.kind === 'image' && loaded.hasContent) {
-        setImageFailed(false);
-        setImageLoading(true);
-        setSource(await fileContentSource(fileId));
-      }
+      loadedFile = await getFile(fileId);
+      setFile(loadedFile);
     } catch (e) {
       setError(errorText(e));
-    } finally {
       setLoading(false);
+      return;
     }
-  }, [fileId]);
+    // loadPreview never rejects, so a content failure cannot reach the whole-screen error branch.
+    if (loadedFile.kind === 'image' && loadedFile.hasContent) await loadPreview();
+    setLoading(false);
+  }, [fileId, loadPreview]);
 
   useEffect(() => {
     void load();
@@ -125,6 +143,8 @@ export function FileViewerScreen(props: { navigation?: any; route?: any }): Reac
 
   const Image = rn.Image;
   const showImage = file.kind === 'image' && file.hasContent && source && !imageFailed;
+  // An image whose content request is still in flight (initial load or a preview retry).
+  const previewPending = file.kind === 'image' && file.hasContent && !source && !imageFailed;
   const width = rn.Dimensions?.get?.('window')?.width ?? 360;
 
   return (
@@ -161,8 +181,22 @@ export function FileViewerScreen(props: { navigation?: any; route?: any }): Reac
               <FileTypeIcon kind={file.kind} size={80} />
               {!file.hasContent ? (
                 <Text style={styles.previewHint}>The content of this file is not available.</Text>
+              ) : previewPending ? (
+                <View accessible accessibilityLabel="Loading preview" accessibilityLiveRegion="polite">
+                  <ActivityIndicator color={colors.accent} />
+                </View>
               ) : imageFailed ? (
-                <Text style={styles.previewHint}>The preview could not be loaded.</Text>
+                <>
+                  <Text style={styles.previewHint} accessibilityRole="alert">The preview could not be loaded.</Text>
+                  <TouchableOpacity
+                    style={styles.retryBtn}
+                    onPress={() => void loadPreview()}
+                    accessibilityRole="button"
+                    accessibilityLabel="Retry preview"
+                  >
+                    <Text style={styles.retryText}>Try again</Text>
+                  </TouchableOpacity>
+                </>
               ) : (
                 <Text style={styles.previewHint}>No preview for this file type.</Text>
               )}

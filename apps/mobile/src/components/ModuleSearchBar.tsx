@@ -84,7 +84,15 @@ export function ModuleSearchBar({
   return (
     <rn.Animated.View
       pointerEvents={chromeHidden && !locked ? 'none' : 'box-none'}
-      style={[styles.row, { bottom: tabBarHeight + spacing.md, transform: [{ translateY: lift }, { translateY: drop }] }]}
+      style={[
+        styles.row,
+        {
+          left: Math.max(spacing.md, insets.left),
+          right: Math.max(spacing.md, insets.right),
+          bottom: tabBarHeight + spacing.md,
+          transform: [{ translateY: lift }, { translateY: drop }],
+        },
+      ]}
     >
       <View style={styles.pill}>
         <SearchPill
@@ -114,8 +122,6 @@ export function ModuleSearchBar({
 const useStyles = makeStyles((colors) => ({
   row: {
     position: 'absolute',
-    left: spacing.md,
-    right: spacing.md,
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
@@ -128,6 +134,7 @@ const useStyles = makeStyles((colors) => ({
   action: {
     width: 56,
     height: 56,
+    flexShrink: 0,
     borderRadius: radii.full,
     alignItems: 'center',
     justifyContent: 'center',

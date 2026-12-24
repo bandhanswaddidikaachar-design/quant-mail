@@ -3,11 +3,15 @@ import { Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { makeStyles, useTheme } from '../../theme/ThemeProvider';
 import { radii, spacing, typography } from '../../theme/spacing';
 import { isValidEmail } from '../../lib/mail-utils';
+import { MIN_TOUCH_TARGET } from '../../lib/compose-layout';
+import { endsWithCommittableSeparator, parseRecipients } from '../../lib/compose-header';
 
 export interface RecipientSuggestion {
   email: string;
   name?: string;
 }
+
+type TextInputReturnKeyType = 'done' | 'go' | 'next' | 'search' | 'send' | 'none' | 'previous' | 'default' | 'emergency-call';
 
 export interface RecipientFieldProps {
   label: string;
@@ -19,6 +23,12 @@ export interface RecipientFieldProps {
   disabled?: boolean;
   /** Optional contact lookup. Called (debounced) with the current input text. */
   suggest?: (query: string) => Promise<RecipientSuggestion[]>;
+  /** Optional ref to the inner input so the composer can advance focus. */
+  inputRef?: { current: any };
+  /** Optional handler for the keyboard action key. Pending text is committed first. */
+  onSubmitEditing?: () => void;
+  /** Keyboard action key label. Defaults to "next". */
+  returnKeyType?: TextInputReturnKeyType;
 }
 
 const SUGGEST_DEBOUNCE_MS = 200;
@@ -36,8 +46,12 @@ export function uniqueAddresses(values: string[]): string[] {
   return next;
 }
 
+/**
+ * Recipients in typed or pasted text. Separators are commas, semicolons and whitespace;
+ * `Name <addr>`, quoted names, `(comments)` and `mailto:` reduce to the bare address.
+ */
 export function splitAddresses(raw: string): string[] {
-  return raw.split(/[,;\s]+/).filter((part) => part.length > 0);
+  return parseRecipients(raw);
 }
 
 export function RecipientField({
@@ -49,11 +63,16 @@ export function RecipientField({
   autoFocus,
   disabled,
   suggest,
+  inputRef,
+  onSubmitEditing,
+  returnKeyType = 'next',
 }: RecipientFieldProps): React.ReactNode {
   const styles = useStyles();
   const { colors } = useTheme();
   const [suggestions, setSuggestions] = useState<RecipientSuggestion[]>([]);
   const requestSeq = useRef(0);
+  const ownInputRef = useRef<any>(null);
+  const fieldRef = inputRef ?? ownInputRef;
   // Suppress commit-on-blur while a suggestion tap is in flight.
   const pickingRef = useRef(false);
 
@@ -76,7 +95,12 @@ export function RecipientField({
           if (seq === requestSeq.current) setSuggestions([]);
         });
     }, SUGGEST_DEBOUNCE_MS);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      // Invalidate an already-started lookup even when clearing or committing the
+      // field causes the next effect to return before issuing a new request.
+      requestSeq.current += 1;
+    };
   }, [input, suggest, values]);
 
   const commit = (raw: string): void => {
@@ -92,6 +116,8 @@ export function RecipientField({
     onChange(uniqueAddresses([...values, s.email]));
     onInputChange('');
     setSuggestions([]);
+    // Keep the keyboard up so the next recipient can be typed right away.
+    fieldRef.current?.focus();
   };
 
   return (
@@ -105,7 +131,10 @@ export function RecipientField({
               <TouchableOpacity
                 key={value}
                 style={[styles.chip, !valid && styles.chipInvalid]}
-                onPress={() => onChange(values.filter((candidate) => candidate !== value))}
+                onPress={() => {
+                  onChange(values.filter((candidate) => candidate !== value));
+                  fieldRef.current?.focus();
+                }}
                 disabled={disabled}
                 accessibilityRole="button"
                 accessibilityLabel={`${valid ? 'Remove' : 'Remove invalid address'} ${value}`}
@@ -117,9 +146,11 @@ export function RecipientField({
             );
           })}
           <TextInput
+            ref={fieldRef}
             value={input}
             onChangeText={(text: string) => {
-              if (/[,;\s]$/.test(text) && text.trim().length > 0) {
+              // Wait while a quoted name or <address> is still open, e.g. `"Doe, ` or `Jane <jane@`.
+              if (endsWithCommittableSeparator(text)) {
                 commit(text);
               } else {
                 onInputChange(text);
@@ -131,6 +162,7 @@ export function RecipientField({
             }}
             onSubmitEditing={() => {
               if (input.trim().length > 0) commit(input);
+              onSubmitEditing?.();
             }}
             onKeyPress={(event: any) => {
               if (event?.nativeEvent?.key === 'Backspace' && input.length === 0 && values.length > 0) {
@@ -146,8 +178,9 @@ export function RecipientField({
             autoFocus={autoFocus}
             editable={!disabled}
             blurOnSubmit={false}
-            returnKeyType="next"
+            returnKeyType={returnKeyType}
             accessibilityLabel={label}
+            accessibilityHint="Separate multiple addresses with a comma"
           />
         </View>
       </View>
@@ -206,8 +239,9 @@ const useStyles = makeStyles((c) => ({
     gap: spacing.xs,
   },
   chip: {
+    minHeight: MIN_TOUCH_TARGET,
+    justifyContent: 'center' as const,
     paddingHorizontal: spacing.sm,
-    paddingVertical: 3,
     borderRadius: radii.full,
     backgroundColor: c.surfaceElevated,
     borderWidth: 1,
@@ -242,6 +276,7 @@ const useStyles = makeStyles((c) => ({
   suggestRow: {
     flexDirection: 'row' as const,
     alignItems: 'center' as const,
+    minHeight: MIN_TOUCH_TARGET,
     paddingHorizontal: spacing.sm,
     paddingVertical: spacing.sm,
     gap: spacing.sm,

@@ -86,8 +86,37 @@ describe('phone header heading (verify-2 #488)', () => {
 
   it('hides the list title row (the other h1) on phones and the phone header from 768px up', () => {
     const phone = css.slice(css.indexOf('@media (max-width: 767px)'));
-    expect(phone).toMatch(/\.list-scroll-intro \.list-title-row \{\s*display: none;/);
+    expect(list).toContain('className="list-scroll-intro" data-phone-header={phoneHeader ? \'true\' : undefined}');
+    expect(phone).toMatch(/\.list-scroll-intro\[data-phone-header='true'\] \{\s*display: none;/);
+    expect(list).toContain('!phoneHeader && searchChipText(query)');
     const wide = css.slice(css.lastIndexOf('@media (min-width: 768px)'));
     expect(wide).toMatch(/\.mail-phone-head\s*,/);
+  });
+
+  it('hides the Quick views chips from 768px up, where they would render as unstyled buttons', () => {
+    // The chips sit beside .mail-phone-head, not inside it, and every .mail-phone-chip rule lives in
+    // the max-width: 767px block. Without their own wide-screen hide they showed on desktop as raw
+    // InboxUnreadStarredDraftsSent buttons under All/Focused/Other.
+    const wide = css.slice(css.lastIndexOf('@media (min-width: 768px)'));
+    const hide = wide.match(/([^{}]+)\{\s*display: none;\s*\}/);
+    expect(hide).not.toBeNull();
+    const selectors = hide![1].split(',').map((selector) => selector.trim());
+    expect(selectors).toEqual(['.mail-phone-head', '.mail-phone-chips', '.list-foot-inline']);
+
+    const chipsStart = list.indexOf('<div className="mail-phone-chips"');
+    const chipsBlock = list.slice(chipsStart, list.indexOf('</div>', chipsStart));
+    expect(chipsStart).toBeGreaterThan(0);
+    expect(chipsBlock).toContain('aria-label="Quick views"');
+    expect(chipsBlock).toContain('aria-pressed={phoneHeader.activeChip === chip.id}');
+    expect(chipsBlock).toContain('phoneHeader.onChip(chip.id)');
+  });
+
+  it('keeps every Quick views chip style inside the phone media query only', () => {
+    const phoneStart = css.indexOf('@media (max-width: 767px)');
+    const phoneEnd = css.indexOf('@media', phoneStart + 1);
+    const outside = css.slice(0, phoneStart) + css.slice(phoneEnd);
+    const phoneRules = css.slice(phoneStart, phoneEnd);
+    expect(phoneRules).toMatch(/\.mail-phone-chip\[aria-pressed='true'\]/);
+    expect(outside).not.toMatch(/\.mail-phone-chip\b/);
   });
 });

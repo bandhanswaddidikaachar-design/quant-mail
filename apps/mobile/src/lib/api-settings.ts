@@ -4,6 +4,9 @@
  * callers surface errors and empty states themselves.
  */
 
+import type { CalendarPrefs } from './calendar-types';
+export type { CalendarPrefs, CalendarViewPref } from './calendar-types';
+
 import * as WebBrowser from 'expo-web-browser';
 import { apiClient, AuthSessionResponse, isApiError, UserProfile } from './api-client';
 import { storage } from './storage';
@@ -42,8 +45,6 @@ export interface SwipeActionPrefs {
 export type DensityPref = 'comfortable' | 'cozy' | 'compact';
 export type SwipeActionKey = 'archive' | 'delete' | 'flag' | 'read' | 'move' | 'snooze' | 'none';
 export type AutoReplyAudience = 'none' | 'contacts' | 'all';
-export type CalendarViewPref = 'day' | 'workweek' | 'week' | 'month';
-
 export interface AutoReplyPrefs {
   enabled: boolean;
   /** ISO date-time; null/absent means "active from now". */
@@ -53,15 +54,6 @@ export interface AutoReplyPrefs {
   internalMessage: string;
   externalMessage: string;
   externalAudience: AutoReplyAudience;
-}
-
-export interface CalendarPrefs {
-  weekStart: number;
-  workDays: number[];
-  workStart: string;
-  workEnd: string;
-  defaultView: CalendarViewPref;
-  timeZone?: string;
 }
 
 export interface Prefs {

@@ -1,7 +1,7 @@
 /**
  * QuantMail Mobile - Push notification registration (expo-notifications).
  *
- * Requests permission, obtains an Expo push token when an EAS project id is configured (else
+ * With existing permission, obtains an Expo push token when an EAS project id is configured (else
  * the native device token), and binds it to the signed-in account through POST /v1/push/register.
  * Every failure is returned as a structured result; this module never crashes the app.
  */
@@ -125,21 +125,74 @@ function errorSummary(error: unknown): string {
   return 'Push registration failed';
 }
 
+export type PushResumePermission = 'granted' | 'denied' | 'undetermined';
+
+export interface PushResumeInput {
+  previousPermission: PushResumePermission;
+  nextPermission: PushResumePermission;
+  enabled: boolean;
+  loading: boolean;
+  saving: boolean;
+  inFlight: boolean;
+  alreadyRegistered: boolean;
+  sameAccount: boolean;
+  pending?: boolean;
+}
+
+/**
+ * Returns true only for a confirmed permission transition to granted (or a retained pending
+ * transition) for the current account when alerts are already enabled and nothing else is in flight.
+ */
+export function shouldResumePushRegistration(input: PushResumeInput): boolean {
+  return (
+    (input.pending === true || input.previousPermission !== 'granted') &&
+    input.nextPermission === 'granted' &&
+    input.enabled &&
+    !input.loading &&
+    !input.saving &&
+    !input.inFlight &&
+    !input.alreadyRegistered &&
+    input.sameAccount
+  );
+}
+
+export interface PushRegistrationOptions {
+  /** Rechecked around awaits so stale/disabled/hidden registration does not touch network or storage. */
+  isCurrent?: () => boolean | Promise<boolean>;
+}
+
+async function isRegistrationCurrent(options?: PushRegistrationOptions): Promise<boolean> {
+  if (!options?.isCurrent) return true;
+  try {
+    return (await options.isCurrent()) !== false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Registers this device for new-mail push alerts. Safe to call on every sign-in/boot:
  * the backend upserts by (account, token) and rotates updated_at.
  */
-export async function registerPushNotifications(target?: PushClientTarget): Promise<PushRegistrationResult> {
+export async function registerPushNotifications(
+  target?: PushClientTarget,
+  options?: PushRegistrationOptions
+): Promise<PushRegistrationResult> {
   const platform = currentPlatform();
+  const superseded = (): PushRegistrationResult => ({
+    ok: false,
+    status: 'skipped',
+    platform,
+    reason: 'registration_superseded',
+  });
   try {
     configurePushNotifications();
 
     let permission: Notifications.NotificationPermissionsStatus;
     try {
+      // This runs on sign-in and session restoration. Only an explicit action in
+      // Notifications settings should open the OS prompt, never an app launch.
       permission = await Notifications.getPermissionsAsync();
-      if (permission.status !== 'granted') {
-        permission = await Notifications.requestPermissionsAsync();
-      }
     } catch (error) {
       return {
         ok: false,
@@ -149,15 +202,21 @@ export async function registerPushNotifications(target?: PushClientTarget): Prom
         message: errorSummary(error),
       };
     }
+    if (!(await isRegistrationCurrent(options))) return superseded();
 
+    if (permission.status === 'undetermined') {
+      return { ok: false, status: 'skipped', platform, reason: 'permission_not_requested' };
+    }
     if (permission.status !== 'granted') {
       return { ok: false, status: 'denied', platform, reason: 'permission_denied' };
     }
 
+    if (!(await isRegistrationCurrent(options))) return superseded();
     const tokenInfo = await obtainPushToken();
     if (!tokenInfo) {
       return { ok: false, status: 'unavailable', platform, reason: 'token_unavailable' };
     }
+    if (!(await isRegistrationCurrent(options))) return superseded();
 
     const client = resolveClient(target);
     try {
@@ -166,8 +225,11 @@ export async function registerPushNotifications(target?: PushClientTarget): Prom
         platform,
         deviceLabel: deviceLabelFor(platform),
       });
+      if (!(await isRegistrationCurrent(options))) return superseded();
       await storage.setItem(STORAGE_KEYS.PUSH_TOKEN, tokenInfo.token);
+      if (!(await isRegistrationCurrent(options))) return superseded();
       await storage.setItem(STORAGE_KEYS.PUSH_TOKEN_TYPE, tokenInfo.tokenType);
+      if (!(await isRegistrationCurrent(options))) return superseded();
       return {
         ok: true,
         status: 'registered',

@@ -96,6 +96,7 @@ import {
   threadMessages,
 } from '../lib/mail-utils';
 import type { SnoozePreset } from '../lib/mail-utils';
+import { toggleImageConsent } from '../lib/html-image';
 import { HtmlMessageView } from '../components/HtmlMessageView';
 import {
   composeParamsFor,
@@ -196,8 +197,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     setRefreshing(true);
     setAttempt((value) => value + 1);
   };
-  const [allowRemoteImages, setAllowRemoteImages] = useState(false);
-  const [blockedCounts, setBlockedCounts] = useState<Record<string, number>>({});
+  const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<Message>>(() => new Set());
   const [expandedMessages, setExpandedMessages] = useState<Record<string, boolean>>({});
   const [expandedRecipients, setExpandedRecipients] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
@@ -250,6 +250,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     setCopiedOtp(null);
     setEventStates({});
     setOpeningAttachment(null);
+    setImagesAllowedFor(new Set());
   }, [threadId]);
 
   const runQuantySummary = async () => {
@@ -314,6 +315,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
         const resolved =
           result.messages && result.messages.length > 0 ? result.messages : threadMessages(result.thread);
         setThread(result.thread as LabeledThread);
+        setImagesAllowedFor(new Set());
         setMessages(resolved);
         setAccounts(accountRows);
         setHideSignatures(prefs.hideSignatures === true);
@@ -330,6 +332,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
           const cached = await loadCachedThread(activeId, threadId).catch(() => null);
           if (!cancelled && cached) {
             setThread(cached.thread as LabeledThread);
+            setImagesAllowedFor(new Set());
             setMessages(cached.messages);
             const cachedAccounts = await storage.getAccounts().catch(() => []);
             if (cancelled) return;
@@ -378,13 +381,6 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
     [messages],
   );
 
-  const blockedTotal = useMemo(
-    () => Object.values(blockedCounts).reduce((sum, count) => sum + count, 0),
-    [blockedCounts],
-  );
-
-  const hasHtml = messages.some((message) => Boolean(message.htmlBody));
-
   const labelChips = useMemo(() => {
     if (!thread) return [];
     const chips: Array<{ key: string; text: string; color: string }> = [
@@ -430,10 +426,6 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   }, [labels, labelQuery]);
 
   const exactLabelMatch = labels.some((label) => label.name.toLowerCase() === labelQuery.trim().toLowerCase());
-
-  const noteBlocked = (messageId: string, count: number) => {
-    setBlockedCounts((current) => (current[messageId] === count ? current : { ...current, [messageId]: count }));
-  };
 
   const isMessageExpanded = (key: string): boolean => isExpanded(key, expandedMessages, defaultExpanded);
 
@@ -896,6 +888,7 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
   const renderMessage = (message: Message, index: number) => {
     const key = messageKeyOf(message, index);
     const expanded = isMessageExpanded(key);
+    const imagesAllowed = imagesAllowedFor.has(message);
     const sender = senderNameOf(message);
     const address = senderAddressOf(message);
     const date = messageDateOf(message);
@@ -999,8 +992,25 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
             <HtmlMessageView
               html={hideSignatures && message.htmlBody ? stripHtmlSignature(message.htmlBody) : message.htmlBody}
               text={hideSignatures && message.body ? stripSignature(message.body) : message.body}
-              allowRemoteImages={allowRemoteImages}
-              onBlockedImagesChange={(count) => noteBlocked(key, count)}
+              allowRemoteImages={imagesAllowed}
+              renderImageControls={(blockedImages) => (
+                <View style={styles.imageRow}>
+                  <Text style={styles.imageText}>
+                    {imagesAllowed
+                      ? 'Remote images allowed'
+                      : `${blockedImages} remote ${blockedImages === 1 ? 'image' : 'images'} hidden`}
+                  </Text>
+                  <TouchableOpacity
+                    style={styles.imageButton}
+                    onPress={() => setImagesAllowedFor((current) => toggleImageConsent(current, message))}
+                    hitSlop={HIT_SLOP}
+                    accessibilityRole="button"
+                    accessibilityLabel={imagesAllowed ? 'Hide remote images' : 'Load remote images'}
+                  >
+                    <Text style={styles.imageButtonText}>{imagesAllowed ? 'Hide' : 'Load images'}</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
             />
 
             {message.attachments && message.attachments.length > 0 ? (
@@ -1287,25 +1297,6 @@ export function ThreadScreen({ navigation, route }: ThreadScreenProps): React.Re
                 ) : null}
               </View>
             ) : null}
-          </View>
-        ) : null}
-
-        {hasHtml && (blockedTotal > 0 || allowRemoteImages) ? (
-          <View style={styles.imageRow}>
-            <Text style={styles.imageText}>
-              {allowRemoteImages
-                ? 'Remote images are loaded'
-                : `${blockedTotal} remote ${blockedTotal === 1 ? 'image' : 'images'} hidden`}
-            </Text>
-            <TouchableOpacity
-              style={styles.imageButton}
-              onPress={() => setAllowRemoteImages((value) => !value)}
-              hitSlop={HIT_SLOP}
-              accessibilityRole="button"
-              accessibilityLabel={allowRemoteImages ? 'Hide remote images' : 'Load remote images'}
-            >
-              <Text style={styles.imageButtonText}>{allowRemoteImages ? 'Hide' : 'Load images'}</Text>
-            </TouchableOpacity>
           </View>
         ) : null}
 

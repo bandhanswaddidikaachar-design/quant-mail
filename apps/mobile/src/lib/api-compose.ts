@@ -5,16 +5,18 @@
  * GET /v1/accounts, GET /v1/contacts?q=, GET /v1/templates. Parsers are tolerant of wrapped
  * (`{draft}`, `{contacts}`) and bare responses so the screen keeps working while routes land.
  */
+import * as Crypto from 'expo-crypto';
 import { apiClient, isApiError } from './api-client';
 import { readCachedPrefs } from './api-settings';
+import { UNDO_SEND_DEFAULT_SECONDS, UNDO_SEND_MAX_SECONDS } from './undo-send-options';
 import type { Account, EmailTemplateSnippet, TemplateCategory } from '../types';
 import { normalizeDraft, type ComposeAttachmentInput, type ComposeDraft, type DraftInput } from './compose-drafts';
 
 export { normalizeDraft, MAX_ATTACHMENT_BYTES as MAX_ATTACHMENT_TOTAL_BYTES } from './compose-drafts';
 export type { ComposeAttachmentInput, ComposeDraft, DraftInput } from './compose-drafts';
+// A stored preference of 0 means Off; the send API accepts only positive delays.
 export const UNDO_SEND_MIN_SECONDS = 1;
-export const UNDO_SEND_MAX_SECONDS = 60;
-export const UNDO_SEND_DEFAULT_SECONDS = 5;
+export { UNDO_SEND_MAX_SECONDS, UNDO_SEND_DEFAULT_SECONDS };
 
 export type MailImportance = 'low' | 'normal' | 'high';
 
@@ -34,6 +36,8 @@ export interface SendMailRequest {
   /** Integer 1..60. Omit (never send 0) for an immediate send, and never combine with `scheduledAt`. */
   undoSendSeconds?: number;
   importance?: MailImportance;
+  /** Stable per-send request identity, reused when a queued send is retried. */
+  idempotencyKey?: string;
 }
 
 /** Normalized send result. `jobId` is set when the send can still be cancelled. */
@@ -112,6 +116,27 @@ export function normalizeSendResult(res: unknown): SendMailResult {
   return { status, jobId, sendAt };
 }
 
+/** 128-bit RFC 4122 UUID via the existing expo-crypto dependency (36 printable ASCII chars). */
+export function createSendIdempotencyKey(): string {
+  return Crypto.randomUUID();
+}
+
+/**
+ * Builds the payload for a new logical send with a fresh request identity. Call once at first
+ * submit and keep the returned payload (including in the outbox) for every retry; do not call
+ * this again for a queued retry or reuse a key from a draft. The server retains keys for 24h,
+ * so this reduces duplicate sends within that window, not an exactly-once guarantee.
+ */
+export function withNewSendIdempotencyKey(
+  input: SendMailRequest,
+): SendMailRequest & { idempotencyKey: string } {
+  return { ...input, idempotencyKey: createSendIdempotencyKey() };
+}
+
+/**
+ * POST /v1/mail/send. The optional `idempotencyKey` is sent as part of the body when present;
+ * legacy callers without one keep the original request shape.
+ */
 export async function sendMail(input: SendMailRequest): Promise<SendMailResult> {
   const res = await apiClient.call<unknown>('/v1/mail/send', { method: 'POST', body: input });
   return normalizeSendResult(res);

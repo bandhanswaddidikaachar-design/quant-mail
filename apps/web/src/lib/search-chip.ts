@@ -1,6 +1,6 @@
 /**
- * Phone lists keep one search entry: the top-bar icon. When a query is active the list shows
- * a chip with that query and a clear button instead of a second input.
+ * Standalone phone lists can show the active query as a chip. The suite uses
+ * its bottom search pill instead, with its own clear action.
  */
 
 /** Chip label for an active query, or null when there is nothing to show. Cuts by code point. */

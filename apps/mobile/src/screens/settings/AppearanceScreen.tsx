@@ -64,7 +64,7 @@ export function AppearanceScreen({ prefs, onSave, onBack }: SubScreenProps): Rea
     <SubScreenShell title="Display & appearance" onBack={onBack}>
       {error ? <InlineState error={error} /> : null}
 
-      <SettingsSection title="Theme" footer="Synced to your QuantMail account.">
+      <SettingsSection title="Theme" footer="Changes apply to your QuantMail account across devices.">
         {THEMES.map((t, i) => (
           <SettingsRow
             key={t.key}

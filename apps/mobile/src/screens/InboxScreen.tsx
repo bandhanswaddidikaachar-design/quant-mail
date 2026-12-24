@@ -4,13 +4,13 @@ import {
   ActivityIndicator,
   Alert,
   AppState,
+  BackHandler,
   FlatList,
   Modal,
   Platform,
   RefreshControl,
   ScrollView,
   Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
@@ -93,6 +93,8 @@ import { useScrollChrome, useTabScrollChrome } from '../lib/scroll-chrome';
 import { canSyncAccount, mapAccount } from '../lib/account-mapping';
 import { needsReconnect } from '../lib/api-settings';
 import { createInboxRefresh, type RefreshReason } from '../lib/inbox-refresh';
+import { inboxSelectionBackAction } from '../lib/inbox-selection-back';
+import { inboxEmptyLayout, selectedFolderColors } from '../lib/inbox-presentation';
 import { sendMail } from '../lib/api-compose';
 import {
   countOutbox,
@@ -159,6 +161,9 @@ type ListRow =
 const PAGE_SIZE = 50;
 const SKELETON_COUNT = 8;
 const UNREAD_COUNT_CAP = 100;
+// Header chips invert the header pair. Keep pressed feedback visible without fading
+// light-theme text below WCAG AA 4.5:1 (0.8 opacity drops it to 4.04:1).
+const CHIP_PRESS_OPACITY = 0.9;
 
 const FOLDER_ICONS: Record<Folder, any> = {
   INBOX: Inbox,
@@ -238,11 +243,16 @@ interface FilterPillProps {
 function FilterPill({ label, active, onPress, dotColor }: FilterPillProps): React.ReactNode {
   const { colors } = useTheme();
   const styles = useStyles();
+  const P = rn.Pressable;
   return (
-    <TouchableOpacity
+    <P
       onPress={onPress}
-      activeOpacity={0.8}
-      style={[styles.pill, active && styles.pillActive]}
+      style={({ pressed }: { pressed: boolean }) => [
+        styles.pill,
+        active && styles.pillActive,
+        pressed && styles.pillPressed,
+        pressed && active && styles.pillActivePressed,
+      ]}
       hitSlop={{ top: 5, bottom: 5, left: 0, right: 0 }}
       accessibilityRole="button"
       accessibilityState={{ selected: active }}
@@ -250,8 +260,8 @@ function FilterPill({ label, active, onPress, dotColor }: FilterPillProps): Reac
     >
       {dotColor ? <View style={[styles.pillDot, { backgroundColor: dotColor }]} /> : null}
       <Text style={[styles.pillText, active && styles.pillTextActive]}>{label}</Text>
-      {active ? <Check size={13} color={colors.accent} /> : null}
-    </TouchableOpacity>
+      {active ? <Check size={13} color={colors.accentHover} /> : null}
+    </P>
   );
 }
 
@@ -261,7 +271,16 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const styles = useStyles();
   const { chromeAnim, chromeHidden, tabBarHeight } = useScrollChrome();
   const [headerHeight, setHeaderHeight] = useState(148);
+  const [viewportHeight, setViewportHeight] = useState(0);
+  const [listHeaderHeight, setListHeaderHeight] = useState(0);
+  const [barHeight, setBarHeight] = useState(56);
+  const [keyboardLift, setKeyboardLift] = useState(0);
   const [searchFocused, setSearchFocused] = useState(false);
+  const listRef = useRef<{ scrollToOffset(options: { offset: number; animated: boolean }): void } | null>(null);
+  const selectedChip = selectedFolderColors(colors.headerBackground, colors.headerText);
+  // Android resizes the screen itself. Only iOS needs the additional animated offset.
+  const bottomClearance = tabBarHeight + barHeight + 2 * spacing.md + keyboardLift;
+  const emptyLayout = inboxEmptyLayout(viewportHeight, headerHeight + listHeaderHeight, bottomClearance);
 
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [activeAccountId, setActiveAccountId] = useState<string | null>(null);
@@ -271,6 +290,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   const [category, setCategory] = useState<CategoryFilter>('ALL');
   const [focus, setFocus] = useState<FocusFilter>('ALL');
   const [query, setQuery] = useState('');
+  const searchActive = searchFocused || !!query.trim();
   const [debouncedQuery, setDebouncedQuery] = useState('');
   // Extra mail filters offered under the search pill; they apply only while a query is active.
   const [searchFilters, setSearchFilters] = useState<MailSearchFilters>(NO_MAIL_FILTERS);
@@ -482,13 +502,16 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
       const frame = event.endCoordinates;
       const screen = rn.Dimensions.get('screen');
       const height = Math.min(frame.height, Math.max(0, screen.height - frame.screenY));
+      const offset = Math.max(0, height - tabBarHeight);
+      setKeyboardLift(offset);
       rn.Animated.timing(lift, {
-        toValue: -Math.max(0, height - tabBarHeight),
+        toValue: -offset,
         duration: event?.duration ?? 250,
         useNativeDriver: true,
       }).start();
     });
     const hideSub = rn.Keyboard.addListener('keyboardWillHide', (event: any) => {
+      setKeyboardLift(0);
       rn.Animated.timing(lift, {
         toValue: 0,
         duration: event?.duration ?? 250,
@@ -498,9 +521,23 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     return () => {
       showSub.remove();
       hideSub.remove();
+      setKeyboardLift(0);
       lift.setValue(0);
     };
   }, [lift, tabBarHeight]));
+
+  // Android hardware Back leaves selection mode instead of leaving the tab. Subscribed only while the
+  // Inbox is focused and selecting, so other tabs keep their own Back behavior.
+  useFocusEffect(useCallback(() => {
+    if (!isSelectionMode) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      const action = inboxSelectionBackAction(selectedIds.size, batchActing);
+      if (action === 'default') return false;
+      if (action === 'clear-selection') setSelectedIds(new Set());
+      return true;
+    });
+    return () => sub.remove();
+  }, [isSelectionMode, selectedIds, batchActing]));
 
   // --------------------------------------------------------------------------
   // Loading rows
@@ -1250,9 +1287,16 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     void storage.setActiveAccountId(account.accountId);
   };
 
+  const canResetFilters = activeFilterCount > 0 || viewFilter !== 'ALL' ||
+    (!!debouncedQuery && !isDrafts && activeMailFilterCount(searchFilters) > 0);
   const resetFilters = () => {
-    setCategory('ALL');
-    setFocus('ALL');
+    // Keep the query, account and folder. Only show filters (Unread/Starred) return to Inbox.
+    if (viewFilter !== 'ALL') selectShowFilter('ALL');
+    if (filtersApply) {
+      setCategory('ALL');
+      setFocus('ALL');
+    }
+    setSearchFilters(NO_MAIL_FILTERS);
   };
 
   const openThread = (thread: Thread) => {
@@ -1503,6 +1547,24 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     }
 
     const showFocusToggle = filtersApply && viewFilter === 'ALL';
+    const compactSearch = searchFocused && viewportHeight - keyboardLift - tabBarHeight < 460;
+    const filterButton = (
+      <TouchableOpacity
+        style={[styles.headerFilter, activeFilterCount > 0 && styles.headerFilterActive]}
+        onPress={() => setFilterOpen(true)}
+        activeOpacity={CHIP_PRESS_OPACITY}
+        disabled={isDrafts}
+        accessibilityRole="button"
+        accessibilityLabel={activeFilterCount > 0 ? `Filter, ${activeFilterCount} active` : 'Filter'}
+      >
+        <ListFilterIcon size={16} color={activeFilterCount > 0 ? selectedChip.color : colors.headerText} />
+        {!compactSearch ? (
+          <Text style={[styles.headerFilterText, activeFilterCount > 0 && styles.viewChipTextActive]}>
+            {activeFilterCount > 0 ? `Filter (${activeFilterCount})` : 'Filter'}
+          </Text>
+        ) : null}
+      </TouchableOpacity>
+    );
     return (
       <View style={[styles.header, { paddingTop: insets.top + spacing.sm }]}>
         <View style={styles.headerTopRow}>
@@ -1547,7 +1609,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
 
           <View style={styles.flexFill} />
 
-          <TouchableOpacity
+          {compactSearch && !isDrafts ? filterButton : <TouchableOpacity
             style={styles.headerButton}
             onPress={() => void refresh('sync')}
             disabled={syncing || refreshing}
@@ -1560,10 +1622,10 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             ) : (
               <RefreshCw size={18} color={colors.headerText} />
             )}
-          </TouchableOpacity>
+          </TouchableOpacity>}
         </View>
 
-        <View style={styles.headerBottomRow}>
+        {!compactSearch && !isDrafts ? <View style={styles.headerBottomRow}>
           {showFocusToggle ? (
             <View style={styles.focusToggle} accessibilityRole="tablist">
               {FOCUS_OPTIONS.map((option) => {
@@ -1572,6 +1634,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
                   <TouchableOpacity
                     key={option.id}
                     onPress={() => setFocus(option.id)}
+                    activeOpacity={CHIP_PRESS_OPACITY}
                     style={[styles.focusTab, active && styles.focusTabActive]}
                     hitSlop={{ top: 8, bottom: 8, left: 0, right: 0 }}
                     accessibilityRole="tab"
@@ -1585,24 +1648,10 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
                 );
               })}
             </View>
-          ) : (
-            <View style={styles.flexFill} />
-          )}
+          ) : null}
           <View style={styles.flexFill} />
-          <TouchableOpacity
-            style={[styles.headerFilter, activeFilterCount > 0 && styles.headerFilterActive]}
-            hitSlop={{ top: 8, bottom: 8, left: 0, right: 0 }}
-            onPress={() => setFilterOpen(true)}
-            disabled={isDrafts}
-            accessibilityRole="button"
-            accessibilityLabel={activeFilterCount > 0 ? `Filter, ${activeFilterCount} active` : 'Filter'}
-          >
-            <ListFilterIcon size={16} color={colors.headerText} />
-            <Text style={styles.headerFilterText}>
-              {activeFilterCount > 0 ? `Filter (${activeFilterCount})` : 'Filter'}
-            </Text>
-          </TouchableOpacity>
-        </View>
+          {filterButton}
+        </View> : null}
       </View>
     );
   };
@@ -1621,14 +1670,14 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
           <TouchableOpacity
             key={chip.id}
             onPress={() => selectChip(chip.id)}
-            activeOpacity={0.8}
+            activeOpacity={CHIP_PRESS_OPACITY}
             style={[styles.viewChip, active && styles.viewChipActive]}
             hitSlop={{ top: 6, bottom: 6, left: 0, right: 0 }}
             accessibilityRole="button"
             accessibilityState={{ selected: active }}
             accessibilityLabel={chip.label}
           >
-            <chip.Icon size={14} color={active ? colors.accent : colors.muted} />
+            {active ? <Check size={15} color={selectedChip.color} /> : <chip.Icon size={15} color={colors.headerText} />}
             <Text style={[styles.viewChipText, active && styles.viewChipTextActive]}>{chip.label}</Text>
           </TouchableOpacity>
         );
@@ -1637,15 +1686,15 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
         <TouchableOpacity
           key={`label:${activeLabel.id}`}
           onPress={() => selectChip('INBOX')}
-          activeOpacity={0.8}
+          activeOpacity={CHIP_PRESS_OPACITY}
           style={[styles.viewChip, styles.viewChipActive]}
           accessibilityRole="button"
           accessibilityState={{ selected: true }}
           accessibilityLabel={`Label ${activeLabel.name}, tap to clear`}
         >
-          <View style={[styles.pillDot, { backgroundColor: activeLabel.color || colors.accent }]} />
+          <Check size={15} color={selectedChip.color} />
           <Text style={[styles.viewChipText, styles.viewChipTextActive]}>{activeLabel.name}</Text>
-          <X size={12} color={colors.accent} />
+          <X size={14} color={selectedChip.color} />
         </TouchableOpacity>
       ) : null}
       {views.map((view) => {
@@ -1654,16 +1703,18 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
           <TouchableOpacity
             key={`view:${view.id}`}
             onPress={() => selectView(active ? null : view)}
-            activeOpacity={0.8}
+            activeOpacity={CHIP_PRESS_OPACITY}
             style={[styles.viewChip, active && styles.viewChipActive]}
             accessibilityRole="button"
             accessibilityState={{ selected: active }}
             accessibilityLabel={`View ${view.name}`}
           >
-            {view.icon ? (
+            {active ? (
+              <Check size={15} color={selectedChip.color} />
+            ) : view.icon ? (
               <Text style={styles.viewChipEmoji}>{view.icon}</Text>
             ) : (
-              <Filter size={14} color={active ? colors.accent : colors.muted} />
+              <Filter size={15} color={colors.headerText} />
             )}
             <Text style={[styles.viewChipText, active && styles.viewChipTextActive]}>{view.name}</Text>
           </TouchableOpacity>
@@ -1691,6 +1742,9 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   })();
   /** Clearing the query also clears the search-only filters, so a later search starts unfiltered. */
   const changeSearch = (value: string) => {
+    // The unified results are in the list header. A previous mail scroll position
+    // must not leave them offscreen when a new query replaces the visible rows.
+    if (query.trim() !== value.trim()) listRef.current?.scrollToOffset({ offset: 0, animated: false });
     setQuery(value);
     if (!value.trim()) setSearchFilters(NO_MAIL_FILTERS);
   };
@@ -1709,7 +1763,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     dismissals !== null && !dismissals.announcement && folder === 'INBOX' && viewFilter === 'ALL' && !debouncedQuery && rows.length > 0;
 
   const renderListHeader = () => (
-    <View>
+    <View onLayout={(event: any) => setListHeaderHeight(Math.ceil(event.nativeEvent.layout.height))}>
       <UnifiedResults
         query={query}
         focused={searchFocused}
@@ -1881,12 +1935,14 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
       );
     }
 
+    // A minimum, not a fixed height: large text and long errors must still scroll.
+    const emptyStyle = [styles.empty, { minHeight: emptyLayout.available }, emptyLayout.compact && styles.emptyCompact];
     if (error) {
       return (
-        <View style={styles.empty}>
-          <View style={styles.emptyIcon}>
+        <View style={emptyStyle}>
+          {!emptyLayout.compact ? <View style={styles.emptyIcon}>
             <AlertTriangle size={26} color={colors.warning} />
-          </View>
+          </View> : null}
           <Text style={styles.emptyTitle}>Could not load mail</Text>
           <Text style={styles.emptyBody}>{error}</Text>
           <TouchableOpacity
@@ -1905,17 +1961,15 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     let Icon: any = FOLDER_ICONS[folder];
     let title = `Nothing in ${FOLDER_TITLES[folder].toLowerCase()}`;
     let body = 'Messages will appear here.';
-    let showReset = false;
 
     if (debouncedQuery) {
       Icon = Search;
       title = 'No results';
-      body = `Nothing matched "${debouncedQuery}".`;
+      body = `No matches for “${debouncedQuery}” in ${viewTitle}.`;
     } else if (activeFilterCount > 0) {
       Icon = SlidersHorizontal;
       title = 'No matching mail';
       body = 'Nothing in your inbox matches the current filters.';
-      showReset = true;
     } else if (viewFilter === 'UNREAD') {
       Icon = CheckCheck;
       title = 'No unread mail';
@@ -1936,13 +1990,13 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
     }
 
     return (
-      <View style={styles.empty}>
-        <View style={styles.emptyIcon}>
+      <View style={emptyStyle}>
+        {!emptyLayout.compact ? <View style={styles.emptyIcon}>
           <Icon size={26} color={colors.muted} />
-        </View>
-        <Text style={styles.emptyTitle}>{title}</Text>
+        </View> : null}
+        <Text style={styles.emptyTitle} accessibilityRole="header">{title}</Text>
         <Text style={styles.emptyBody}>{body}</Text>
-        {showReset ? (
+        {canResetFilters ? (
           <TouchableOpacity
             style={styles.emptyButton}
             onPress={resetFilters}
@@ -2000,7 +2054,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   });
   const searchPillTranslateY = chromeAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [0, tabBarHeight + 80],
+    outputRange: [0, tabBarHeight + barHeight + 2 * spacing.md],
   });
   const composeDropY = chromeAnim.interpolate({
     inputRange: [0, 1],
@@ -2008,8 +2062,9 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   });
 
   return (
-    <View style={styles.screen}>
+    <View style={styles.screen} onLayout={(event: any) => setViewportHeight(event.nativeEvent.layout.height)}>
       <FlatList
+        ref={listRef}
         data={rows}
         extraData={selectedIds}
         keyExtractor={rowKey}
@@ -2047,7 +2102,9 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
             progressViewOffset={headerHeight}
           />
         }
-        contentContainerStyle={{ paddingTop: headerHeight, paddingBottom: tabBarHeight + 88 }}
+        // While searching, clip scrolling content above the fixed controls instead of drawing underneath.
+        style={searchActive ? { marginBottom: bottomClearance } : undefined}
+        contentContainerStyle={{ paddingTop: headerHeight, paddingBottom: searchActive ? 0 : bottomClearance }}
         keyboardShouldPersistTaps="handled"
         keyboardDismissMode="on-drag"
         showsVerticalScrollIndicator={false}
@@ -2098,7 +2155,15 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
       ) : null}
 
       {!isSelectionMode ? (
-        <rn.Animated.View style={[styles.bottomBar, { bottom: tabBarHeight + spacing.md, transform: [{ translateY: lift }] }]}>
+        <rn.Animated.View
+          onLayout={(event: any) => setBarHeight(Math.ceil(event.nativeEvent.layout.height))}
+          style={[styles.bottomBar, {
+            left: Math.max(spacing.md, insets.left),
+            right: Math.max(spacing.md, insets.right),
+            bottom: tabBarHeight + spacing.md,
+            transform: [{ translateY: lift }],
+          }]}
+        >
           <rn.Animated.View
             pointerEvents={chromeHidden && !chromeLocked ? 'none' : 'auto'}
             style={[
@@ -2177,18 +2242,15 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
               <Text style={styles.sheetTitle}>Filters</Text>
               <View style={styles.flexFill} />
               <TouchableOpacity
-                onPress={() => {
-                  resetFilters();
-                  selectShowFilter('ALL');
-                }}
-                disabled={activeFilterCount === 0 && viewFilter === 'ALL'}
+                onPress={resetFilters}
+                disabled={!canResetFilters}
                 accessibilityRole="button"
                 accessibilityLabel="Reset filters"
               >
                 <Text
                   style={[
                     styles.sheetReset,
-                    activeFilterCount === 0 && viewFilter === 'ALL' && styles.sheetResetDisabled,
+                    !canResetFilters && styles.sheetResetDisabled,
                   ]}
                 >
                   Reset
@@ -2464,6 +2526,7 @@ const useStyles = makeStyles((colors) => ({
   },
   headerBottomRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: spacing.sm,
   },
@@ -2472,7 +2535,11 @@ const useStyles = makeStyles((colors) => ({
     alignItems: 'center',
     padding: 2,
     borderRadius: radii.full,
-    backgroundColor: colors.headerChip,
+    // Solid header fill instead of the translucent headerChip track: light-theme white
+    // inactive tab text on the old composited track measured 3.85:1 (below AA 4.5:1).
+    backgroundColor: colors.headerBackground,
+    borderWidth: 1,
+    borderColor: colors.headerTextSecondary,
   },
   focusTab: {
     paddingHorizontal: spacing.md,
@@ -2491,6 +2558,9 @@ const useStyles = makeStyles((colors) => ({
     color: colors.headerBackground,
   },
   headerFilter: {
+    minWidth: 44,
+    minHeight: 44,
+    justifyContent: 'center',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
@@ -2499,7 +2569,7 @@ const useStyles = makeStyles((colors) => ({
     borderRadius: radii.full,
   },
   headerFilterActive: {
-    backgroundColor: colors.headerChip,
+    backgroundColor: colors.headerText,
   },
   headerFilterText: {
     color: colors.headerText,
@@ -2528,10 +2598,11 @@ const useStyles = makeStyles((colors) => ({
   },
   unreadPill: {
     minWidth: 22,
-    height: 20,
+    minHeight: 20,
     paddingHorizontal: 7,
+    paddingVertical: spacing.xxs,
     borderRadius: radii.full,
-    backgroundColor: colors.headerChip,
+    backgroundColor: colors.headerBackground,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -2637,23 +2708,23 @@ const useStyles = makeStyles((colors) => ({
     alignItems: 'center',
     gap: 6,
     paddingHorizontal: spacing.md,
-    height: 32,
+    minHeight: 36,
+    paddingVertical: spacing.xs,
     borderRadius: radii.full,
-    backgroundColor: colors.surface,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderColor: colors.headerTextSecondary,
   },
   viewChipActive: {
-    backgroundColor: colors.brandSubtle,
-    borderColor: colors.brand,
+    backgroundColor: colors.headerText,
+    borderColor: colors.headerText,
   },
   viewChipText: {
-    color: colors.textSecondary,
+    color: colors.headerText,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.medium,
   },
   viewChipTextActive: {
-    color: colors.brand,
+    color: colors.headerBackground,
     fontWeight: typography.fontWeights.semibold,
   },
   viewChipEmoji: {
@@ -2815,10 +2886,10 @@ const useStyles = makeStyles((colors) => ({
     paddingHorizontal: spacing.md,
     paddingVertical: 6,
     borderRadius: radii.full,
-    backgroundColor: colors.secondaryAccent,
+    backgroundColor: colors.brand,
   },
   bannerActionText: {
-    color: colors.textInverse,
+    color: colors.onBrand,
     fontSize: typography.fontSizes.sm,
     fontWeight: typography.fontWeights.bold,
   },
@@ -2830,9 +2901,14 @@ const useStyles = makeStyles((colors) => ({
   // Empty and error states
   empty: {
     alignItems: 'center',
-    paddingTop: spacing.huge,
+    justifyContent: 'center',
+    paddingVertical: spacing.base,
     paddingHorizontal: spacing.xl,
     gap: spacing.sm,
+  },
+  emptyCompact: {
+    paddingVertical: spacing.xs,
+    gap: spacing.xs,
   },
   emptyIcon: {
     width: 64,
@@ -2860,7 +2936,7 @@ const useStyles = makeStyles((colors) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    marginTop: spacing.md,
+    minHeight: 44,
     paddingHorizontal: spacing.lg,
     paddingVertical: spacing.sm,
     borderRadius: radii.full,
@@ -2958,25 +3034,6 @@ const useStyles = makeStyles((colors) => ({
     minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: spacing.sm,
-    height: 48,
-    paddingHorizontal: spacing.md,
-    borderRadius: radii.full,
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    shadowColor: '#000000',
-    shadowOpacity: 0.2,
-    shadowRadius: 8,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 4,
-  },
-  searchInput: {
-    flex: 1,
-    minWidth: 0,
-    color: colors.text,
-    fontSize: typography.fontSizes.base,
-    paddingVertical: 0,
   },
   composeButton: {
     width: 56,
@@ -3090,7 +3147,14 @@ const useStyles = makeStyles((colors) => ({
   },
   pillActive: {
     backgroundColor: colors.accentSubtle,
-    borderColor: colors.accent,
+    borderColor: colors.accentHover,
+  },
+  pillPressed: {
+    backgroundColor: colors.surfaceHover,
+  },
+  pillActivePressed: {
+    backgroundColor: colors.surfaceHover,
+    borderColor: colors.accentHover,
   },
   pillDot: {
     width: 8,
@@ -3103,7 +3167,7 @@ const useStyles = makeStyles((colors) => ({
     fontWeight: typography.fontWeights.medium,
   },
   pillTextActive: {
-    color: colors.accent,
+    color: colors.accentHover,
     fontWeight: typography.fontWeights.semibold,
   },
   sheetDone: {

@@ -145,6 +145,41 @@ describe('the toast clears the pill', () => {
   });
 });
 
+describe('one visible Mail header and query at a time', () => {
+  const panel = [suite('mail'), n(['app']), n(['pane', 'list']), n(['list-scroll'])];
+  const intro = [...panel, n(['list-scroll-intro'], { 'data-phone-header': 'true' })];
+  const header = [...panel, n(['focus-filter-sticky']), n(['mail-phone-head'])];
+  it.each([320, 360, 430, 649, 767, 768, 1023, 1280])('uses the correct header at %ipx even with an active query', (width) => {
+    const env = { width, hover: false, coarse: true, reducedMotion: false };
+    const display = (chain: Node[]) => resolveProperty(RULES, chain, env, 'display').value;
+    expect(display(intro)).toBe(width < 768 ? 'none' : 'flex');
+    expect(display(header)).toBe(width < 768 ? 'flex' : 'none');
+    expect(display([suite('mail'), n(['qm-pill'], { 'data-has-query': 'true' })])).toBe(width < 768 ? 'flex' : 'none');
+  });
+});
+
+describe('the effective Mail chrome after a scroll', () => {
+  it.each(PHONES)('hides all bottom controls together and restores them at $width px', (phone) => {
+    const hidden = n(['qm-suite'], { 'data-module': 'mail', 'data-chrome-hidden': 'true' });
+    for (const control of ['qm-tabbar', 'qm-pill', 'qm-fab']) {
+      const target = n([control]);
+      const shown = [suite('mail'), target];
+      const collapsed = [hidden, target];
+      // A more specific mail.css rule used to override shell.css even though it loaded first.
+      expect(resolveProperty(RULES, collapsed, phone, 'opacity').value, control).toBe('0');
+      expect(resolveProperty(RULES, collapsed, phone, 'pointer-events').value, control).toBe('none');
+      expect(resolveProperty(RULES, shown, phone, 'opacity').value, control).not.toBe('0');
+      expect(resolveProperty(RULES, shown, phone, 'pointer-events').value, control).not.toBe('none');
+    }
+    // Neither floating control should leave part of its box inside the viewport.
+    for (const name of ['qm-pill', 'qm-fab']) {
+      expect(resolveProperty(RULES, [hidden, n([name])], phone, 'transform').value).toContain('translateY(calc(100% +');
+    }
+    const bar = [hidden, n(['qm-tabbar'])];
+    expect(resolveProperty(RULES, bar, phone, 'margin-bottom').value).toContain('-1 * (var(--tabbar-h)');
+  });
+});
+
 describe('the pill itself', () => {
   it('is fixed at the bottom of the phone, on the FAB row, and above the sheets it must not cover', () => {
     const phone = PHONES[1] as Env;

@@ -4,7 +4,7 @@ import { createScrollChromeState, SCROLL_RECLAIM_PX } from './scroll-chrome';
 import { attachMailScrollChrome, CHROME_LOCK_SELECTOR, OVERLAY_HOSTS, shouldResyncOnEpoch } from './mail-scroll-owner';
 
 /** Minimal fake DOM: a scroller, a suite shell whose overlays can come and go, and an app root. */
-function harness(options: { pane?: 'list' | 'reader'; clientHeight?: number; scrollHeight?: number; overlay?: boolean; phone?: boolean } = {}) {
+function harness(options: { pane?: 'list' | 'reader'; clientHeight?: number; scrollHeight?: number; overlay?: boolean; phone?: boolean; retractChrome?: boolean } = {}) {
   const listeners: Array<() => void> = [];
   const observed: Array<{ target: unknown; options: MutationObserverInit }> = [];
   let observerCallback: (() => void) | null = null;
@@ -49,6 +49,7 @@ function harness(options: { pane?: 'list' | 'reader'; clientHeight?: number; scr
     state,
     canInteract: { current: true },
     report: (hidden) => reports.push(hidden),
+    retractChrome: options.retractChrome,
     env,
   });
   /** Scroll in small steps like a finger pan, advancing a fake clock so cooldowns are honoured. */
@@ -65,6 +66,17 @@ function harness(options: { pane?: 'list' | 'reader'; clientHeight?: number; scr
       Date.now = realNow;
     }
   };
+  /** Emit one scroll sample at an exact offset (e.g. a fractional browser scrollTop at the end). */
+  const emitAt = (target: number) => {
+    Date.now = () => clock;
+    try {
+      el.scrollTop = target;
+      clock += 16;
+      listeners.forEach((listener) => listener());
+    } finally {
+      Date.now = realNow;
+    }
+  };
   return {
     el,
     reports,
@@ -72,6 +84,7 @@ function harness(options: { pane?: 'list' | 'reader'; clientHeight?: number; scr
     dock,
     topbar,
     scrollTo,
+    emitAt,
     setOverlay: (open: boolean) => { overlayOpen = open; },
     mutate: () => observerCallback?.(),
     shellShown: handle.shellShown,
@@ -147,6 +160,46 @@ describe('mail scroll owner: hide on scroll down, reveal on scroll up', () => {
     expect(hides(h.reports)).toBe(0);
   });
 
+  it('hides from a fractional end-of-list sample (447.33 vs 447) and reveals on reversal', () => {
+    // 1047 - 600 = 447 integer-rounded max, as observed in W68 live mobile web.
+    const h = harness({ scrollHeight: 1047, clientHeight: 600 });
+    h.emitAt(40); // near top: chrome stays shown, anchor moves to 40
+    expect(h.state.current.hidden).toBe(false);
+    h.emitAt(447.33); // one large sample to the fractional end of the list
+    expect(h.state.current).toMatchObject({ hidden: true, lastY: 447 });
+    expect(h.reports.at(-1)).toBe(true);
+    h.emitAt(400); // upward reversal
+    expect(h.state.current.hidden).toBe(false);
+    expect(h.reports.at(-1)).toBe(false);
+  });
+
+  it('keeps the chrome hidden through a fractional, animated end clamp, then reveals on real reversal', () => {
+    const h = harness({ scrollHeight: 969, clientHeight: 522 });
+    h.emitAt(447.33);
+    expect(h.reports).toEqual([false, true]);
+    // The scrollport grows by 56px. A fast start and one-pixel tail must not
+    // add up to an apparent upward gesture at the moving bottom edge.
+    for (const reclaimed of [18, 32, 39, ...Array.from({ length: 17 }, (_, i) => i + 40)]) {
+      h.el.clientHeight = 522 + reclaimed;
+      h.emitAt(447.33 - reclaimed);
+    }
+    expect(h.reports).toEqual([false, true]);
+    expect(h.state.current.lastY).toBe(391);
+    h.emitAt(370);
+    expect(h.reports).toEqual([false, true, false]);
+  });
+
+  it('distinguishes a full top-to-bottom fling immediately after reversal from a cooldown wobble', () => {
+    const h = harness({ scrollHeight: 969, clientHeight: 522 });
+    h.emitAt(100);
+    h.emitAt(0);
+    h.emitAt(447.33);
+    expect(h.reports).toEqual([false, true, false, true]);
+    h.emitAt(410);
+    h.emitAt(447.33);
+    expect(h.reports).toEqual([false, true, false, true, false]);
+  });
+
   it('the reclaim the controller uses is the shell tab-bar value', () => {
     expect(SCROLL_RECLAIM_PX).toBeGreaterThan(0);
   });
@@ -176,6 +229,40 @@ describe('mail scroll owner: hide on scroll down, reveal on scroll up', () => {
     const snapshot = { ...h.state.current };
     h.shellShown();
     expect(h.state.current).toEqual(snapshot);
+  });
+});
+
+describe('Inbox list keeps its phone chrome while it scrolls (Wave 70)', () => {
+  it('never reports a hide on a long list when retractChrome is false, and keeps the pane interactive', () => {
+    const h = harness({ scrollHeight: 2000, clientHeight: 665, retractChrome: false });
+    h.scrollTo(900);
+    h.scrollTo(300);
+    h.scrollTo(1335);
+    expect(hides(h.reports)).toBe(0);
+    expect(h.reports.every((hidden) => hidden === false)).toBe(true);
+    // The pane still owns the phone chrome: gestures stay enabled and the lock logic is unchanged.
+    expect(h.state.current.hidden).toBe(false);
+  });
+
+  it('the same scroll does hide the chrome when retractChrome is left at its default (reader keeps this)', () => {
+    const h = harness({ scrollHeight: 2000, clientHeight: 665 });
+    h.scrollTo(900);
+    expect(h.reports.at(-1)).toBe(true);
+  });
+
+  it('still reveals through the lock path: an open overlay reports shown even without retracting', () => {
+    const h = harness({ retractChrome: false, overlay: true });
+    expect(h.reports.at(-1)).toBe(false);
+    h.scrollTo(300);
+    expect(hides(h.reports)).toBe(0);
+  });
+
+  it('only the Inbox list opts out; the reader pane still retracts', () => {
+    const list = readFileSync(new URL('../components/MailList.tsx', import.meta.url), 'utf8');
+    expect(list).toContain("retractChrome: pane === 'reader',");
+    const owner = readFileSync(new URL('./mail-scroll-owner.ts', import.meta.url), 'utf8');
+    expect(owner).toContain('const retractChrome = options.retractChrome ?? true;');
+    expect(owner).toContain("if (mode !== 'active' || !el.clientHeight || !retractChrome) return;");
   });
 });
 
