@@ -965,7 +965,9 @@ export class SqliteMailStore {
   upsertAccount(account: SqliteAccountRecord): void {
     const createdAt = account.createdAt || nowIso();
     const updatedAt = account.updatedAt || createdAt;
-    const result = this.db
+    let result: { changes: number | bigint };
+    try {
+      result = this.db
       .prepare(
         `INSERT INTO accounts (account_id, owner_id, provider, email, display_name, encrypted_credentials_json,
            aliases_json, status, sync_cursor_json, created_at, updated_at)
@@ -990,9 +992,16 @@ export class SqliteMailStore {
         JSON.stringify(account.aliases ?? []),
         account.status ?? 'CONNECTED',
         JSON.stringify(account.syncCursor ?? {}),
-        createdAt,
-        updatedAt,
-      );
+          createdAt,
+          updatedAt,
+        );
+    } catch (err: unknown) {
+      // Another accountId already holds this owner's address: UNIQUE(owner_id, email).
+      if (err instanceof Error && err.message.includes('UNIQUE constraint failed')) {
+        throw new SqliteStoreError('ACCOUNT_CONFLICT', 'Mailbox is already linked under another account');
+      }
+      throw err;
+    }
     if (!result.changes) throw new SqliteStoreError('ACCOUNT_CONFLICT', 'Account identity cannot be changed');
   }
 

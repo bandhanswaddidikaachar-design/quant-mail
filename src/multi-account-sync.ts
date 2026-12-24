@@ -2059,12 +2059,17 @@ export class MultiAccountSyncEngine {
     const existing = [...this.accounts.values()].find((item) => item.ownerId === ownerId && item.email === email);
     const requestedId = request.accountId?.trim();
     if (requestedId && this.accounts.has(requestedId)) this.requireOwnedRecord(requestedId, ownerId);
-    if ((existing && (!oauth || existing.provider !== request.provider)) ||
-        (oauth && requestedId && requestedId !== existing?.accountId)) {
+    // Only OAuth and custom IMAP mailboxes accept replacement credentials; the accountId, if sent,
+    // must name the same mailbox.
+    const replaceable = oauth || request.provider === 'CUSTOM_IMAP';
+    if ((existing && (!replaceable || existing.provider !== request.provider)) ||
+        (requestedId && requestedId !== existing?.accountId && (oauth || Boolean(existing) || this.accounts.has(requestedId)))) {
       throw new MultiAccountSyncError('ACCOUNT_CONFLICT', 'Mailbox identity does not match', 409);
     }
     const account = existing
-      ? this.rotateAccountCredentials(existing.accountId, ownerId, request.credentials)
+      ? existing.provider === 'CUSTOM_IMAP'
+        ? this.replaceImapCredentials(existing, request.credentials)
+        : this.rotateAccountCredentials(existing.accountId, ownerId, request.credentials)
       : this.connectAccount({ ...request, ownerId, email });
     try {
       this.saveAccount?.(account);
@@ -2305,6 +2310,38 @@ export class MultiAccountSyncEngine {
     }
     record.updatedAt = new Date().toISOString();
     this.accounts.set(accountId, record);
+    return this.toRedactedAccount(record);
+  }
+
+  /**
+   * New IMAP credentials keep the accountId, address, aliases and threads. A previous sync error or
+   * disconnect is cleared. When the server or login changes, the UID cursor no longer applies, so
+   * the next sync starts a full resync.
+   */
+  private replaceImapCredentials(previous: StoredAccountRecord, credentials: AccountCredentials): RedactedMailAccount {
+    const { accountId, ownerId } = previous;
+    let before: AccountCredentials = {};
+    try {
+      before = this.vault.decrypt(previous.encryptedCredentials, accountId, ownerId);
+    } catch {
+      // Unreadable old credentials: treat as a different server.
+    }
+    this.rotateAccountCredentials(accountId, ownerId, credentials);
+    const record = this.accounts.get(accountId)!;
+    const sameServer = previous.hasCredentials &&
+      before.imapHost?.trim().toLowerCase() === credentials.imapHost?.trim().toLowerCase() &&
+      (before.imapPort ?? null) === (credentials.imapPort ?? null) &&
+      (before.tls !== false) === (credentials.tls !== false) &&
+      before.username?.trim() === credentials.username?.trim();
+    if (!sameServer) {
+      record.syncCursor.uidValidity = undefined;
+      record.syncCursor.lastUid = undefined;
+      record.syncCursor.modSeq = undefined;
+      record.syncCursor.requiresFullResync = true;
+    }
+    record.status = 'CONNECTED';
+    record.syncCursor.syncState = 'IDLE';
+    record.syncCursor.lastError = null;
     return this.toRedactedAccount(record);
   }
 

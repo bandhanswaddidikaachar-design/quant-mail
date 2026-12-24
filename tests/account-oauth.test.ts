@@ -119,6 +119,23 @@ describe('AccountOAuthManager', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it('accepts consent until the 10-minute state TTL and rejects it from the TTL on', async () => {
+    process.env.GOOGLE_OAUTH_CLIENT_ID = 'configured';
+    process.env.GOOGLE_OAUTH_CLIENT_SECRET = 'configured';
+    let now = 1_000_000;
+    const fetchImpl = vi.fn<typeof fetch>();
+    const mgr = new AccountOAuthManager({ fetchImpl, now: () => now });
+    const start = () => mgr.startOAuth('google', 'owner', 'https://quantmail.in');
+    // A denial is only reported for a live state, so it proves the state was still valid.
+    const early = start();
+    now += 10 * 60_000 - 1;
+    await expect(mgr.completeOAuth('google', '', early.state, true)).rejects.toMatchObject({ code: 'OAUTH_DENIED' });
+    const late = start();
+    now += 10 * 60_000;
+    await expect(mgr.completeOAuth('google', '', late.state, true)).rejects.toMatchObject({ code: 'INVALID_OAUTH_STATE' });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it('rejects state tokens bound to a different provider', async () => {
     process.env.GOOGLE_OAUTH_CLIENT_ID = 'goog-cid';
     process.env.GOOGLE_OAUTH_CLIENT_SECRET = 'goog-csec';
