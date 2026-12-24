@@ -32,6 +32,7 @@ import { radii, spacing, typography } from '../theme/spacing';
 import { rn } from '../lib/mail-utils';
 import { apiClient, isApiError } from '../lib/api-client';
 import { replyHeaders, type ReplyHeaders } from '../lib/quanty-actions';
+import { draftToAddresses } from '../lib/quanty-chat';
 import { CleanupReview, FileReplyReview, MeetingReview } from './compose/QuantyReview';
 import {
   chatWithQuanty,
@@ -342,8 +343,8 @@ function QuantySession({
 
   const openDraft = (turn: ChatTurn) => {
     if (!turn.draft || (activeThread && !turn.headers)) return;
-    const { subject, body, to } = turn.draft;
-    compose?.(turn.headers ? { ...turn.headers, body } : { accountId, subject, body, to: to ? [to] : [] });
+    const { subject, body } = turn.draft;
+    compose?.(turn.headers ? { ...turn.headers, body } : { accountId, subject, body, to: draftToAddresses(turn.draft) });
   };
 
   const sourceAction = (source: QuantyChatSource) => {
@@ -594,9 +595,9 @@ function QuantySession({
                       <FileText size={15} color={colors.brand} />
                       <Text style={styles.cardTitle}>Draft ready</Text>
                     </View>
-                    {turn.headers || (!activeThread && turn.draft.to) ? (
+                    {turn.headers || (!activeThread && draftToAddresses(turn.draft).length > 0) ? (
                       <Text style={styles.draftMeta} numberOfLines={1}>
-                        To: {turn.headers?.to.join(', ') ?? turn.draft.to}
+                        To: {turn.headers?.to.join(', ') ?? draftToAddresses(turn.draft).join(', ')}
                       </Text>
                     ) : null}
                     {turn.headers?.subject || turn.draft.subject ? (

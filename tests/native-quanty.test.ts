@@ -10,6 +10,12 @@ import {
   stageAttachment, stageReplyFiles, type DraftInput,
 } from '../apps/mobile/src/lib/compose-drafts.js';
 
+import {
+  composeKeyboardStrategy, dockedKeyboardTop, keyboardOverlap,
+} from '../apps/mobile/src/lib/compose-layout.js';
+import { keyboardLift, routeBottomInset } from '../apps/mobile/src/lib/keyboard-padding.js';
+import { draftRecipients, draftToAddresses } from '../apps/mobile/src/lib/quanty-chat.js';
+import { meetingResult } from '../apps/mobile/src/lib/quanty-actions.js';
 const success = { ok: true, reply: ' Review ' };
 const candidate = { threadId: 'a', subject: 'News', sender: 'News desk', lastMessageAt: '2026-10-01T10:00:00Z' };
 
@@ -267,5 +273,101 @@ describe('native staged attachments and draft resume', () => {
     for (const incomplete of [{ draftId: 'other' }, { accountId: 'other' }, { threadId: 'other' }, { references: [] }, { inReplyTo: '' }, { attachments: [] }]) {
       await expect(saveComposeDraft('d', input, { ...writer, updateDraft: async () => ({ ...draft, ...incomplete }) })).rejects.toThrow(/verify/);
     }
+  });
+});
+
+describe('keyboard padding has exactly one lift per platform', () => {
+  const frame = { screenY: 508, height: 336, width: 390 };
+  const overlap = keyboardOverlap(844, dockedKeyboardTop(frame, 390, 844));
+
+  it('lifts by the measured overlap on iOS and never on Android', () => {
+    expect(overlap).toBe(336);
+    expect(keyboardLift('ios', overlap)).toBe(336);
+    expect(keyboardLift('android', overlap)).toBe(0);
+    expect(keyboardLift('web', overlap)).toBe(0);
+    expect(composeKeyboardStrategy('android')).toBe('resize');
+  });
+
+  it('ignores a missing, negative or non-finite overlap', () => {
+    for (const bad of [null, undefined, -20, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(keyboardLift('ios', bad)).toBe(0);
+    }
+    expect(keyboardLift('ios', 12.4)).toBe(12);
+  });
+
+  it('reserves the gesture inset only where the keyboard does not already cover it', () => {
+    expect(routeBottomInset('android', 24, 0)).toBe(24);
+    expect(routeBottomInset('ios', 34, 0)).toBe(34);
+    // Android resizes the window, so the inset must not be added back above the keyboard.
+    expect(routeBottomInset('android', 24, 300)).toBe(0);
+    expect(routeBottomInset('ios', 34, 300)).toBe(0);
+    expect(routeBottomInset('ios', 34, 20)).toBe(14);
+    expect(routeBottomInset('ios', Number.NaN, 300)).toBe(0);
+    expect(routeBottomInset('android', -5, 0)).toBe(0);
+  });
+
+  it('never stacks the route inset and the iOS lift above the keyboard', () => {
+    for (const platform of ['ios', 'android']) {
+      const total = routeBottomInset(platform, 34, 336) + keyboardLift(platform, platform === 'ios' ? 336 : 0);
+      expect(total).toBeLessThanOrEqual(336);
+    }
+  });
+});
+
+describe('typed Quanty draft recipients', () => {
+  it('keeps only well formed, distinct recipients and never repairs an address', () => {
+    expect(draftRecipients([
+      { email: 'a@example.test', name: ' Ann ', personId: 'p1' }, { email: 'A@example.test' },
+      { email: 'bad' }, { email: 'x@y' }, { name: 'No address' }, null, 'b@example.test',
+    ])).toEqual([{ email: 'a@example.test', name: 'Ann', personId: 'p1' }]);
+    expect(draftRecipients('a@example.test')).toEqual([]);
+  });
+
+  it('prefers typed recipients, then falls back to the legacy comma list without inventing one', () => {
+    expect(draftToAddresses({ to: 'old@example.test', recipients: [{ email: 'new@example.test' }] })).toEqual(['new@example.test']);
+    expect(draftToAddresses({ to: 'a@example.test, Bo <b@example.test>, junk' })).toEqual(['a@example.test', 'b@example.test']);
+    expect(draftToAddresses({})).toEqual([]);
+    const parsed = normalizeQuantyChat({
+      ok: true, reply: 'Draft', draft: { body: 'Hi', subject: 'S', to: 'a@example.test', recipients: [{ email: 'a@example.test' }, { email: 'bad' }] },
+    });
+    expect(parsed.ok && parsed.draft?.recipients).toEqual([{ email: 'a@example.test' }]);
+  });
+});
+
+describe('meeting attendees and invitation draft', () => {
+  const event = { title: 'Review', start: '2028-02-29T10:00:00.000Z', end: '2028-02-29T10:30:00.000Z', timeZone: 'UTC' };
+  const ok = (extra: Record<string, unknown>) => ({
+    id: 3, result: { isError: false, structuredContent: { event: { id: 'ev' }, ...extra } },
+  });
+
+  it('sends validated attendees and asks for a draft, otherwise stays organizer-only', () => {
+    expect(meetingRequest(event, 3).params.arguments).toEqual(event);
+    const args = meetingRequest(event, 3, [{ name: 'Ann', email: 'ann@example.test' }, { email: 'ANN@example.test' }, { email: 'bad' }], ' work ').params.arguments;
+    expect(args).toEqual({ ...event, attendees: [{ email: 'ann@example.test', name: 'Ann' }], invitationDraft: true, accountId: 'work' });
+    expect(meetingRequest(event, 3, [{ email: 'bad' }]).params.arguments).toEqual(event);
+  });
+
+  it('opens the saved draft by id and reports a draft failure without hiding the event', () => {
+    expect(meetingResult(ok({ invitationDraft: { draftId: 'd1' } }), 3)).toEqual({ eventId: 'ev', invitationDraftId: 'd1' });
+    expect(meetingResult(ok({ invitationDraft: { id: ' d2 ' } }), 3)).toEqual({ eventId: 'ev', invitationDraftId: 'd2' });
+    expect(meetingResult(ok({}), 3)).toEqual({ eventId: 'ev' });
+    expect(meetingResult(ok({ invitationDraftError: { code: 'X', message: 'No mailbox.' } }), 3))
+      .toEqual({ eventId: 'ev', invitationDraftError: 'No mailbox.' });
+    expect(meetingResult(ok({ invitationDraftError: {} }), 3).invitationDraftError).toBe('The invitation draft could not be saved.');
+    expect(() => meetingResult({ id: 9, result: ok({}).result }, 3)).toThrow();
+  });
+});
+
+describe('attachment cap and draft resume wording', () => {
+  it('keeps the 20 MiB cap in one place and resumes drafts by PATCH after a GET-hydrated id', async () => {
+    expect(MAX_ATTACHMENT_BYTES).toBe(20971520);
+    const attachment = { filename: 'a.txt', contentType: 'text/plain', contentBase64: 'YQ==' };
+    const saved = normalizeDraft({ draft: { draftId: 'd', to: ['a@example.test'], attachments: [attachment] } })!;
+    const writer = { createDraft: vi.fn(), updateDraft: vi.fn(async () => saved), onCreated: vi.fn() };
+    const input: DraftInput = { to: ['a@example.test'], cc: [], bcc: [], subject: '', body: 'x' };
+    await saveComposeDraft('d', input, writer, [attachment]);
+    await saveComposeDraft('d', input, writer, [attachment]);
+    expect(writer.createDraft).not.toHaveBeenCalled();
+    expect(writer.updateDraft).toHaveBeenCalledTimes(2);
   });
 });

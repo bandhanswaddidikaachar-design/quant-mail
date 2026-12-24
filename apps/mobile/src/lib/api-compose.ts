@@ -82,7 +82,7 @@ export function describeComposeError(err: unknown, fallback: string): string {
       return err.message || 'This message is too large for external recipients. Share large files from Files instead.';
     }
     if (err.status === 413 || err.code === 'ATTACHMENTS_TOO_LARGE' || err.code === 'PAYLOAD_TOO_LARGE') {
-      return 'Attachments are too large. Keep the total under 20 MB.';
+      return 'Attachments are too large. Keep the total under 20 MiB.';
     }
     if (err.status === 403 && err.code === 'APPROVAL_REQUIRED') {
       return 'This send needs approval before it can go out.';

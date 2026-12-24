@@ -4,6 +4,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { makeStyles } from '../theme/ThemeProvider';
 import { radii, spacing } from '../theme/spacing';
 import { rn } from '../lib/mail-utils';
+import { keyboardLift } from '../lib/keyboard-padding';
 import {
   applyHandleAction,
   clampDragHeight,
@@ -52,7 +53,7 @@ export function QuantySheet({ onRequestClose, growSignal = 0, children }: Quanty
 
   // On iOS the KeyboardAvoidingView pads the overlay, so the sheet must fit in what is left. On
   // Android the window itself resizes (softwareKeyboardLayoutMode resize) and onLayout reports it.
-  const obstruction = Platform.OS === 'ios' ? keyboardHeight : 0;
+  const obstruction = keyboardLift(Platform.OS, keyboardHeight);
   const heights = snapHeights({ windowHeight: windowHeight - obstruction, insetTop: insets.top });
 
   const height = useRef(new rn.Animated.Value(0)).current;
@@ -206,7 +207,7 @@ export function QuantySheet({ onRequestClose, growSignal = 0, children }: Quanty
           style={styles.fill}
           onLayout={(event: { nativeEvent: { layout: { height: number } } }) => {
             const next = event.nativeEvent.layout.height;
-            if (next > 0) setWindowHeight(next + (Platform.OS === 'ios' ? keyboardRef.current : 0));
+            if (next > 0) setWindowHeight(next + keyboardLift(Platform.OS, keyboardRef.current));
             setReady(true);
           }}
         >
