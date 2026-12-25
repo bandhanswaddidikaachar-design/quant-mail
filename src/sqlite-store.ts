@@ -216,6 +216,10 @@ export interface SqliteMessageRecord {
   htmlBody?: string | null;
   attachments: unknown;
   phishingSignals: unknown;
+  /** Provider's own message id (Gmail id, Graph id, IMAP uid key). NULL for mail that did not come from a linked account sync. */
+  providerMessageId?: string | null;
+  /** Set when the provider reports the message deleted or removed. Hidden from listings, never hard-deleted. */
+  removedAt?: string | null;
   /** Full phishing scan report (JSON). When omitted on upsert, the stored value is kept. */
   phishing?: unknown;
   /** Classification result (JSON). When omitted on upsert, the stored value is kept. */
@@ -903,6 +907,13 @@ export class SqliteMailStore {
     // Attachment metadata/content for drafts and scheduled sends, so restored jobs send what the user composed.
     this.addColumnIfMissing('drafts', 'attachments_json', 'TEXT');
     this.addColumnIfMissing('scheduled_sends', 'attachments_json', 'TEXT');
+    // Provider message identity for linked-account sync (NULL = unknown, pre-migration rows).
+    // removed_at marks provider-side deletions; rows are hidden, never hard-deleted.
+    this.addColumnIfMissing('messages', 'provider_message_id', 'TEXT');
+    this.addColumnIfMissing('messages', 'removed_at', 'TEXT');
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_messages_provider_id ON messages(owner_id, account_id, provider_message_id)',
+    );
   }
 
   /** Additive, idempotent index migrations for the hot read paths (see HOT_PATH_INDEXES). */
@@ -1123,7 +1134,7 @@ export class SqliteMailStore {
       params.push(after.pinned, after.lastMessageAt, after.threadId);
       offset = 0;
     }
-    const hasAttachmentsColumn = `EXISTS (SELECT 1 FROM messages ma WHERE ma.thread_id = threads.thread_id
+    const hasAttachmentsColumn = `EXISTS (SELECT 1 FROM messages ma WHERE ma.thread_id = threads.thread_id AND ma.removed_at IS NULL
            AND (CASE WHEN json_valid(ma.attachments_json) THEN json_array_length(ma.attachments_json) ELSE 0 END) > 0) AS has_attachments`;
     const sql = `SELECT threads.*, ${hasAttachmentsColumn} FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY pinned DESC, last_message_at DESC, thread_id DESC LIMIT ? OFFSET ?`;
     const rows = this.db.prepare(sql).all(...params, limit + 1, offset) as Row[];
@@ -1278,7 +1289,7 @@ export class SqliteMailStore {
     }
     if (typeof filters.hasAttachments === 'boolean') {
       where.push(
-        `${filters.hasAttachments ? '' : 'NOT '}EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id
+        `${filters.hasAttachments ? '' : 'NOT '}EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND m.removed_at IS NULL
            AND json_array_length(m.attachments_json) > 0)`,
       );
     }
@@ -1289,14 +1300,14 @@ export class SqliteMailStore {
       const terms = filters.mentions.map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0);
       if (terms.length > 0) {
         const clauses = terms.map(() => `lower(m.body_text) LIKE ? ESCAPE '\\'`).join(' OR ');
-        where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND (${clauses}))`);
+        where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND m.removed_at IS NULL AND (${clauses}))`);
         for (const term of terms) params.push(likePattern(term));
       }
     }
     if (filters.from && filters.from.trim()) {
       const like = likePattern(filters.from.trim().toLowerCase());
       where.push(
-        `(lower(primary_sender) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id
+        `(lower(primary_sender) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND m.removed_at IS NULL
            AND (lower(m.from_address) LIKE ? ESCAPE '\\' OR lower(COALESCE(m.from_name, '')) LIKE ? ESCAPE '\\')))`,
       );
       params.push(like, like, like);
@@ -1349,11 +1360,12 @@ export class SqliteMailStore {
         `INSERT INTO messages (id, thread_id, owner_id, account_id, rfc_message_id, in_reply_to,
            references_json, from_address, from_name, to_addresses_json, cc_addresses_json, reply_to_json,
            subject, body_text, body_html, attachments_json, phishing_signals_json, folder, category, focus,
-           unread, sent_at, created_at, updated_at, phishing_json, classification_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           unread, sent_at, created_at, updated_at, phishing_json, classification_json, provider_message_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            phishing_json = COALESCE(excluded.phishing_json, messages.phishing_json),
            classification_json = COALESCE(excluded.classification_json, messages.classification_json),
+           provider_message_id = COALESCE(excluded.provider_message_id, messages.provider_message_id),
            thread_id = excluded.thread_id,
            owner_id = excluded.owner_id,
            account_id = excluded.account_id,
@@ -1404,7 +1416,39 @@ export class SqliteMailStore {
         updatedAt,
         message.phishing === undefined ? null : jsonText(message.phishing, 'null'),
         message.classification === undefined ? null : jsonText(message.classification, 'null'),
+        message.providerMessageId ?? null,
       );
+  }
+
+  /**
+   * Owner- and account-scoped lookup by the provider's own id. Returns the live row (not removed)
+   * or null. Never crosses owners or accounts, even when the provider id is the same.
+   */
+  findMessageByProviderId(ownerId: string, accountId: string, providerMessageId: string): SqliteMessageRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM messages WHERE owner_id = ? AND account_id = ? AND provider_message_id = ? AND removed_at IS NULL LIMIT 1',
+      )
+      .get(ownerId, accountId, providerMessageId) as Row | undefined;
+    return row ? rowToMessage(row) : null;
+  }
+
+  /**
+   * Marks the matching live message removed (hidden from listings). Scoped to owner + account +
+   * provider id. Never deletes the row. Returns true when a live row was marked.
+   */
+  markMessageRemovedByProviderId(
+    ownerId: string,
+    accountId: string,
+    providerMessageId: string,
+    removedAt: string,
+  ): boolean {
+    const result = this.db
+      .prepare(
+        'UPDATE messages SET removed_at = ? WHERE owner_id = ? AND account_id = ? AND provider_message_id = ? AND removed_at IS NULL',
+      )
+      .run(removedAt, ownerId, accountId, providerMessageId) as { changes?: number | bigint };
+    return Number(result.changes ?? 0) > 0;
   }
 
   getMessage(id: string): SqliteMessageRecord | null {
@@ -1455,7 +1499,7 @@ export class SqliteMailStore {
    */
   listMessagesByThreadPage(threadId: string, options: SqliteMessagePageOptions = {}): SqliteMessagePage {
     const limit = clamp(options.limit, 1, MAX_THREAD_MESSAGE_LIMIT, DEFAULT_THREAD_MESSAGE_LIMIT);
-    const where = ['thread_id = ?'];
+    const where = ['thread_id = ?', 'removed_at IS NULL'];
     const params: SqlParam[] = [threadId];
     if (options.cursor) {
       const before = decodeMessageCursor(options.cursor);
@@ -1475,7 +1519,7 @@ export class SqliteMailStore {
   /** Every message of a thread, oldest first, uncapped (boot hydration and full thread restore). */
   listAllMessagesByThread(threadId: string): SqliteMessageRecord[] {
     const rows = this.db
-      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC, id ASC')
+      .prepare('SELECT * FROM messages WHERE thread_id = ? AND removed_at IS NULL ORDER BY sent_at ASC, id ASC')
       .all(threadId) as Row[];
     return rows.map(rowToMessage);
   }
@@ -1490,7 +1534,7 @@ export class SqliteMailStore {
 
     if (!trimmed) {
       const rows = this.db
-        .prepare('SELECT * FROM messages WHERE owner_id = ? ORDER BY sent_at DESC LIMIT ?')
+        .prepare('SELECT * FROM messages WHERE owner_id = ? AND removed_at IS NULL ORDER BY sent_at DESC LIMIT ?')
         .all(ownerId, max) as Row[];
       return rows.map(rowToMessage);
     }
@@ -1503,7 +1547,7 @@ export class SqliteMailStore {
             .prepare(
               `SELECT m.* FROM messages m
                JOIN messages_fts f ON f.rowid = m.rowid
-               WHERE messages_fts MATCH ? AND m.owner_id = ?
+               WHERE messages_fts MATCH ? AND m.owner_id = ? AND m.removed_at IS NULL
                ORDER BY m.sent_at DESC LIMIT ?`,
             )
             .all(ftsQuery, ownerId, max) as Row[];
@@ -1519,6 +1563,7 @@ export class SqliteMailStore {
       .prepare(
         `SELECT * FROM messages
          WHERE owner_id = ?
+           AND removed_at IS NULL
            AND (subject LIKE ? ESCAPE '\\' OR body_text LIKE ? ESCAPE '\\' OR from_address LIKE ? ESCAPE '\\')
          ORDER BY sent_at DESC LIMIT ?`,
       )
@@ -2694,6 +2739,8 @@ function rowToMessage(row: Row): SqliteMessageRecord {
     phishingSignals: parseJson<unknown>(row.phishing_signals_json, []),
     phishing: parseJson<unknown>(row.phishing_json, undefined),
     classification: parseJson<unknown>(row.classification_json, undefined),
+    providerMessageId: toOptionalText(row.provider_message_id),
+    removedAt: toOptionalText(row.removed_at),
     folder: toText(row.folder),
     category: toText(row.category),
     focus: toText(row.focus),

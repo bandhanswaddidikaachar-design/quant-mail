@@ -1328,6 +1328,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     phishingSignals: message.phishing?.signals ?? [],
     phishing: message.phishing,
     classification: message.classification,
+    providerMessageId: message.providerMessageId ?? null,
+    removedAt: message.removedAt ?? null,
     folder: message.folder,
     category: message.category,
     focus: message.focus,

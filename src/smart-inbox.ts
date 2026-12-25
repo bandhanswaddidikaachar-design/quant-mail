@@ -466,6 +466,10 @@ export interface StoredMailMessage {
   unread: boolean;
   /** Sender-declared importance; absent means normal. */
   importance?: MailImportance;
+  /** Provider's id for this copy (linked-account sync). Absent for mail from other paths. */
+  providerMessageId?: string;
+  /** Set when the provider removed the message. Hidden from listings, never hard-deleted. */
+  removedAt?: string;
   createdAt: string;
 }
 
@@ -522,6 +526,8 @@ export interface MailThreadSummary {
 export interface IngestEmailInput {
   ownerId: string;
   accountId: string;
+  /** The provider's own id for this message (Gmail/Graph). Scopes later provider-side removals. */
+  providerMessageId?: string;
   /** Raw RFC 5322 email string; if provided, headers/body are parsed automatically */
   rawEmail?: string;
   from?: string;
@@ -1255,6 +1261,7 @@ export class SmartInboxEngine {
 
     const explicitFolder: MailFolder | undefined =
       input.folder && isValidMailFolder(input.folder) ? input.folder : undefined;
+    const providerMessageId = input.providerMessageId?.trim() || undefined;
 
     // Inbound dedupe: a webhook retry, an IMAP re-sync, or the same mail arriving over two paths
     // carries the same Message-ID. Keep one copy per owner and direction, so a message the owner
@@ -1273,11 +1280,25 @@ export class SmartInboxEngine {
         explicitFolder === 'SENT',
       );
       if (existing) {
+        // Same copy, new provider state: reconcile read/unread and the provider id, then persist.
+        // Only this owner's and this account's copy is touched; a duplicate never creates mail.
+        const copy = existing.message;
+        const unreadChanged = input.unread !== undefined && copy.unread !== input.unread;
+        const idChanged = providerMessageId !== undefined && copy.providerMessageId !== providerMessageId;
+        if (unreadChanged || idChanged) {
+          const live = this.threads.get(existing.thread.threadId)?.messages.find((m) => m.id === copy.id);
+          if (live) {
+            if (unreadChanged) live.unread = input.unread!;
+            if (idChanged) live.providerMessageId = providerMessageId;
+            this.emitThreadChanged(this.threads.get(existing.thread.threadId)!, [live]);
+          }
+        }
+        const current = this.threads.get(existing.thread.threadId)!;
         return {
-          message: { ...existing.message },
-          thread: this.cloneThread(existing.thread),
-          classification: existing.message.classification,
-          phishing: existing.message.phishing,
+          message: { ...(current.messages.find((m) => m.id === copy.id) ?? copy) },
+          thread: this.cloneThread(current),
+          classification: copy.classification,
+          phishing: copy.phishing,
           duplicate: true,
         };
       }
@@ -1365,6 +1386,7 @@ export class SmartInboxEngine {
       phishing,
       unread: input.unread ?? folder !== 'SENT',
       ...(importance ? { importance } : {}),
+      ...(providerMessageId ? { providerMessageId } : {}),
       createdAt: nowIso,
     };
 
@@ -1473,6 +1495,39 @@ export class SmartInboxEngine {
       phishing,
       ...(blockedBySender ? { blockedBySender: true } : {}),
     };
+  }
+
+  /**
+   * Provider-side removal (Gmail messageDeleted, Graph @removed). Matches only this owner's and
+   * this account's copy with the given provider id, marks it removed and hides it from the thread.
+   * Never hard-deletes: the copy stays in storage with removedAt set. Other owners' and accounts'
+   * copies with the same provider id are untouched. Returns the number of copies hidden.
+   */
+  removeByProviderId(ownerId: string, accountId: string, providerMessageId: string, removedAt = this.now().toISOString()): number {
+    const cleanId = providerMessageId.trim();
+    if (!ownerId.trim() || !accountId.trim() || !cleanId) return 0;
+    let hidden = 0;
+    for (const thread of this.threads.values()) {
+      if (thread.ownerId !== ownerId) continue;
+      const matches = thread.messages.filter(
+        (m) => m.accountId === accountId && m.providerMessageId === cleanId && !m.removedAt,
+      );
+      if (matches.length === 0) continue;
+      for (const m of matches) m.removedAt = removedAt;
+      thread.messages = thread.messages.filter((m) => !m.removedAt);
+      hidden += matches.length;
+      // Recompute the thread's unread flag from the copies still visible, so a removed unread
+      // copy does not leave the thread marked unread.
+      thread.unread = thread.messages.some((m) => m.unread);
+      if (thread.messages.length === 0) {
+        // Remove a thread only when every visible copy is gone. Its stored rows stay in the store.
+        thread.messageCount = 0;
+      } else {
+        thread.messageCount = thread.messages.length;
+      }
+      this.emitThreadChanged(thread, matches);
+    }
+    return hidden;
   }
 
   getThread(threadId: string, ownerId?: string): MailThreadSummary | null {

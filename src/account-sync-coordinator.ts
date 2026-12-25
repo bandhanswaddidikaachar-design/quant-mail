@@ -64,12 +64,19 @@ export class AccountSyncCoordinator {
     try {
       const result = await this.engine.syncAccountLive(accountId, ownerId, {
         ...options,
+        onMessageRemoved: (ref) => {
+          // Provider deleted or removed the copy: hide the matching owner+account row (never hard-delete).
+          this.inbox.removeByProviderId(ownerId, accountId, ref.providerMessageId);
+        },
         onMessage: (message) => {
           // Preserve real RFC IDs; supply a stable local ID only when a provider omitted one.
           const hasId = extractMessageIds(message.parsed.headers['message-id']?.[0]).length > 0;
           const rawEmail = hasId ? message.raw :
             `Message-ID: <import-${createHash('sha256').update(JSON.stringify([accountId, message.providerMessageId])).digest('hex')}@quantmail.invalid>\r\n${message.raw}`;
-          const stored = this.inbox.ingestEmail({ ownerId, accountId, rawEmail, unread: message.unread }, { suppressObserver: true });
+          const stored = this.inbox.ingestEmail(
+            { ownerId, accountId, rawEmail, unread: message.unread, providerMessageId: message.providerMessageId },
+            { suppressObserver: true },
+          );
           this.ensureDurable(stored);
           if (stored.duplicate) duplicates++;
           else ingested++;
