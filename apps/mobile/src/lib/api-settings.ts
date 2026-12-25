@@ -8,13 +8,14 @@ import type { CalendarPrefs } from './calendar-types';
 export type { CalendarPrefs, CalendarViewPref } from './calendar-types';
 
 import * as WebBrowser from 'expo-web-browser';
-import { apiClient, AuthSessionResponse, isApiError, UserProfile } from './api-client';
+import { ApiError, apiClient, AuthSessionResponse, isApiError, UserProfile } from './api-client';
 import { storage } from './storage';
 import { unregisterPushNotifications } from './push';
 import { clearOfflineCache } from './offline-cache';
 import { Account, Thread } from '../types';
 import {
-  MAILBOX_CALLBACK, mailboxBody, verifiedOAuthAccount, type MailboxConnectInput, type MailboxPreset, type OAuthProvider,
+  isReauthFailure, MAILBOX_CALLBACK, mailboxBody, oauthCallbackError, verifiedOAuthAccount,
+  type MailboxConnectInput, type MailboxPreset, type OAuthProvider,
 } from './account-mapping';
 export type { MailboxConnectInput, MailboxServerConfig } from './account-mapping';
 
@@ -244,7 +245,7 @@ export function syncAccount(accountId: string) {
 }
 
 export function needsReconnect(err: unknown): boolean {
-  return isApiError(err) && err.status === 409 && err.code === 'ACCOUNT_NEEDS_REAUTH';
+  return isApiError(err) && isReauthFailure(err);
 }
 
 export async function connectOAuthMailbox(provider: OAuthProvider): Promise<Account | null> {
@@ -257,6 +258,8 @@ export async function connectOAuthMailbox(provider: OAuthProvider): Promise<Acco
   }
   const session = await WebBrowser.openAuthSessionAsync(start.authUrl, MAILBOX_CALLBACK);
   if (session.type !== 'success') return null;
+  const callbackError = oauthCallbackError(session.url, provider);
+  if (callbackError) throw new ApiError('Mailbox authorization failed.', 400, callbackError);
   const accounts = await listAccounts();
   const connected = verifiedOAuthAccount(session.url, provider, accounts);
   if (!connected) throw new Error('Mailbox authorization was not confirmed.');

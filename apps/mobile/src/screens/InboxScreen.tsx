@@ -115,7 +115,7 @@ import {
 } from '../lib/mail-utils';
 import type { SnoozePreset } from '../lib/mail-utils';
 import { FolderDrawer } from '../components/FolderDrawer';
-import { quantyNavigation, type MailNavigator } from '../lib/quanty-navigation';
+import { draftComposeParams, quantyNavigation, type MailNavigator } from '../lib/quanty-navigation';
 import { SearchPill } from '../components/SearchPill';
 import { UnifiedResults } from '../components/UnifiedResults';
 import {
@@ -1173,7 +1173,7 @@ export function InboxScreen({ navigation, route }: InboxScreenProps): React.Reac
   // --------------------------------------------------------------------------
 
   const openDraft = (draft: Draft) => {
-    navigation.navigate('Compose', { draftId: draft.draftId, accountId: draft.accountId });
+    navigation.navigate('Compose', draftComposeParams(draft));
   };
 
   const deleteDraftNow = async (draft: Draft): Promise<void> => {

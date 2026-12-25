@@ -111,14 +111,14 @@ export function mapSyncResult(raw: unknown, accountId: string): AccountSyncResul
   const row = raw as Partial<AccountSyncResult> & {
     syncResult?: { syncedCount?: number; hasMore?: boolean };
     syncError?: string;
-    error?: { code?: string };
+    error?: string | { code?: string };
   };
   if (!row || (row.accountId && row.accountId !== accountId) || (row.account && row.account.accountId !== accountId)) {
     throw new Error('Invalid mailbox sync response.');
   }
   const count = row.syncedCount ?? row.syncResult?.syncedCount;
   const errors = Array.isArray(row.errors) ? row.errors.map(safeCode) : [];
-  if (row.error || row.syncError) errors.push(safeCode(row.error?.code ?? row.syncError));
+  if (row.error || row.syncError) errors.push(safeCode(typeof row.error === 'string' ? row.error : row.error?.code ?? row.syncError));
   const account = row.account ? mapAccount(row.account) : undefined;
   if (row.status === 'NEEDS_REAUTH' || account?.needsReauth) errors.unshift('ACCOUNT_NEEDS_REAUTH');
   const ok = row.ok !== false && !errors.length && row.status !== 'SYNC_ERROR' && row.status !== 'DISCONNECTED' &&
@@ -129,6 +129,43 @@ export function mapSyncResult(raw: unknown, accountId: string): AccountSyncResul
     status: row.status, syncedAt: row.syncedAt, hasMore: row.hasMore ?? row.syncResult?.hasMore ?? false,
     errors: ok ? undefined : errors.length ? [...new Set(errors)] : ['SYNC_FAILED'],
   };
+}
+
+/** Stable code from a `quantmail://accounts/oauth?...&status=error&code=<CODE>` return, or undefined for any other URL. */
+export function oauthCallbackError(url: string, provider: OAuthProvider): string | undefined {
+  if (!url.startsWith(`${MAILBOX_CALLBACK}?`) || url.includes('#')) return undefined;
+  const params = new URLSearchParams(url.slice(MAILBOX_CALLBACK.length + 1));
+  if (params.get('provider') !== provider || params.get('status') !== 'error') return undefined;
+  return safeCode(params.get('code'));
+}
+
+function failureOf(err: unknown): { status?: number; code?: string } {
+  if (!err || typeof err !== 'object') return {};
+  const { status, code } = err as { status?: unknown; code?: unknown };
+  return { status: typeof status === 'number' ? status : undefined, code: typeof code === 'string' ? code : undefined };
+}
+
+/** True only for the server's 409 reconnect signal. A 401 means the QuantMail session ended, never this. */
+export function isReauthFailure(err: unknown): boolean {
+  const { status, code } = failureOf(err);
+  return status === 409 && code === 'ACCOUNT_NEEDS_REAUTH';
+}
+
+/** User-facing text for a failed connect, reconnect or replace. Never echoes server or provider text. */
+export function connectFailureMessage(err: unknown): string {
+  const { status, code } = failureOf(err);
+  if (status === 503 && code === 'OAUTH_NOT_CONFIGURED') return 'Not available on this server yet';
+  switch (code) {
+    case 'OAUTH_DENIED': return 'Authorization was cancelled. The mailbox was not connected.';
+    case 'ACCOUNT_NEEDS_REAUTH': return 'This mailbox needs to be reconnected. Sign in to it again.';
+    case 'ACCOUNT_CONFLICT': return 'This address is already linked. Manage the existing mailbox in Accounts.';
+    case 'OWNER_MISMATCH':
+    case 'ADDRESS_NOT_OWNED':
+    case 'LOCAL_DOMAIN_RESERVED': return 'This address belongs to another account or is reserved by QuantMail.';
+    case 'INVALID_IMAP_CREDENTIALS': return 'The mail server rejected these credentials. Check the address, password and servers.';
+    case 'ACCOUNT_SAVE_FAILED': return 'The server could not save this mailbox. Your previous settings are unchanged. Try again.';
+    default: return 'The server could not confirm the connection. Check your account and try again.';
+  }
 }
 
 /** The callback selects a row, never establishes its identity, status, or ownership. */

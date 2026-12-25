@@ -56,4 +56,20 @@ describe('native inbox refresh', () => {
     await refresh.run('pull', load);
     expect(load).toHaveBeenCalledOnce();
   });
+
+  it('reconciles immediately on focus return after Settings, Compose or Thread blurs the inbox', async () => {
+    let now = 5_000;
+    const refresh = createInboxRefresh(() => now);
+    const load = vi.fn(async () => true);
+    await refresh.run('focus', load);
+    // Returning from Settings/Compose/Thread invalidates on blur, then triggers focus within <15s.
+    refresh.invalidate();
+    now += 200;
+    await refresh.run('focus', load);
+    // Even an immediate foreground wake after blur must reconcile rather than throttling.
+    refresh.invalidate();
+    now += 200;
+    await refresh.run('foreground', load);
+    expect(load).toHaveBeenCalledTimes(3);
+  });
 });

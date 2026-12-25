@@ -74,16 +74,15 @@ describe('mobile list previews strip link queries before truncating', () => {
     expect(search).not.toContain('text={thread.snippet}');
   });
 
-  it('unified search results and the legacy navigation lists clean the snippet at render', () => {
+  it('unified search results clean the snippet at render, and navigation renders no raw snippets', () => {
     const unified = read('../apps/mobile/src/components/UnifiedResults.tsx');
     const nav = read('../apps/mobile/src/navigation/index.tsx');
     const importLine = "import { previewWithoutLinkQueries } from '../lib/snippet-links';";
     expect(unified).toContain(importLine);
     expect(unified).toContain('{previewWithoutLinkQueries(mail.snippet)}');
     expect(unified).not.toContain('{mail.snippet}');
-    expect(nav).toContain(importLine);
-    expect(nav.split('{previewWithoutLinkQueries(item.snippet)}').length - 1).toBe(2);
-    expect(nav).not.toContain('{item.snippet}');
+    // The legacy inline Mail/Search lists were removed; navigation holds routes only.
+    expect(nav).not.toContain('.snippet');
   });
 
   it('the cleaned preview of a real token link no longer contains the token', () => {

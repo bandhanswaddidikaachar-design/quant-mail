@@ -14,8 +14,7 @@ import {
   MailboxTestResult,
   testMailbox,
 } from '../../lib/api-settings';
-import { isApiError } from '../../lib/api-client';
-import type { MailboxPreset, OAuthProvider } from '../../lib/account-mapping';
+import { connectFailureMessage, type MailboxPreset, type OAuthProvider } from '../../lib/account-mapping';
 import { isValidEmail } from '../../lib/mail-utils';
 import { storage } from '../../lib/storage';
 import { InlineState, SettingsSection, SheetHeader } from './SettingsPrimitives';
@@ -205,13 +204,7 @@ export function AddAccountModal({
       if (current === generation.current) onConnected(account);
     } catch (err) {
       if (current !== generation.current) return;
-      if (isApiError(err) && err.status === 503 && err.code === 'OAUTH_NOT_CONFIGURED') {
-        setError('Not available on this server yet');
-      } else if (isApiError(err) && err.code === 'ACCOUNT_CONFLICT') {
-        setError('This address is already linked. Manage the existing mailbox in Accounts.');
-      } else {
-        setError('The server could not confirm the connection. Check your account and try again.');
-      }
+      setError(connectFailureMessage(err));
     } finally {
       if (current === generation.current) setConnecting(false);
     }
