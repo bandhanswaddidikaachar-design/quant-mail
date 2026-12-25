@@ -1574,6 +1574,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   };
   accountSync.setAccountPersistence(persistAccount);
 
+  /** Writes a provider removal's tombstone to SQLite; throws on failure so the sync pass retries. */
+  const persistRemoval = (ownerId: string, accountId: string, providerMessageId: string): void => {
+    if (!sqliteStore) return;
+    sqliteStore.markMessageRemovedByProviderId(ownerId, accountId, providerMessageId, new Date().toISOString());
+  };
+
   const accountImports = new AccountSyncCoordinator(accountSync, inbox, ({ thread, message }) => {
     if (!sqliteStore) return;
     try {
@@ -1598,7 +1604,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     } catch {
       throw new MultiAccountSyncError('IMPORT_SAVE_FAILED', 'Could not save imported message', 500);
     }
-  });
+  }, persistRemoval);
 
   /** Re-registers a persisted account row in the sync engine (same accountId). */
   const restoreAccountFromRecord = (row: SqliteAccountRecord): RedactedMailAccount =>

@@ -35,6 +35,7 @@ export class AccountSyncCoordinator {
     private readonly engine: MultiAccountSyncEngine,
     private readonly inbox: SmartInboxEngine,
     private readonly ensureDurable: (result: IngestEmailResult) => void,
+    private readonly persistRemoval: (ownerId: string, accountId: string, providerMessageId: string) => void = () => {},
   ) {}
 
   invalidate(ownerId: string, accountId: string): void {
@@ -67,6 +68,13 @@ export class AccountSyncCoordinator {
         onMessageRemoved: (ref) => {
           // Provider deleted or removed the copy: hide the matching owner+account row (never hard-delete).
           this.inbox.removeByProviderId(ownerId, accountId, ref.providerMessageId);
+          // Unguarded: a failed tombstone write throws, so the sync checkpoint does not advance
+          // and the next pass retries the removal. Runs even when memory had nothing to hide.
+          try {
+            this.persistRemoval(ownerId, accountId, ref.providerMessageId);
+          } catch {
+            throw new MultiAccountSyncError('IMPORT_SAVE_FAILED', 'Could not save removed message', 500);
+          }
         },
         onMessage: (message) => {
           // Preserve real RFC IDs; supply a stable local ID only when a provider omitted one.
