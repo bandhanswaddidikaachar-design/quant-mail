@@ -31,7 +31,13 @@ function findBash(): string | null {
       encoding: 'utf8',
     });
     const [major, week] = (probe.stdout ?? '').trim().split(/\r?\n/);
-    if (probe.status === 0 && Number(major) >= 4 && week === '2025-W02') return bin;
+    if (probe.status === 0 && Number(major) >= 4 && week === '2025-W02') {
+      // Return an absolute path: the preflight test spawns bash with an empty PATH, and on POSIX
+      // Node resolves a bare "bash" through that child PATH, so the spawn fails with ENOENT.
+      if (bin.includes('\\') || bin.includes('/')) return bin;
+      const abs = spawnSync(bin, ['-c', 'command -v bash'], { encoding: 'utf8' }).stdout?.trim();
+      return abs && abs.startsWith('/') ? abs : bin;
+    }
   }
   return null;
 }
