@@ -1,0 +1,24 @@
+{
+  "description": "OAuth-free mailbox fixture for the QuantMail live proof. Each message is sent to the real POST /v1/mail/ingest route as raw RFC 5322 text. icsText becomes a text/calendar attachment.",
+  "minThreads": 3,
+  "messages": [
+    {
+      "label": "primary-initial",
+      "rawEmail": "From: Alice Peer <alice.peer@example.test>\r\nTo: liveproof@quantmail.in\r\nSubject: Quarterly roadmap review\r\nMessage-ID: <live-proof-1@example.test>\r\nDate: Mon, 21 Dec 2026 09:00:00 +0000\r\n\r\nHi,\r\n\r\nPlease review the quarterly roadmap before Thursday.\r\n\r\nThanks,\r\nAlice"
+    },
+    {
+      "label": "primary-reply",
+      "rawEmail": "From: Bob Colleague <bob.colleague@example.test>\r\nTo: liveproof@quantmail.in\r\nSubject: Re: Quarterly roadmap review\r\nMessage-ID: <live-proof-2@example.test>\r\nIn-Reply-To: <live-proof-1@example.test>\r\nReferences: <live-proof-1@example.test>\r\nDate: Mon, 21 Dec 2026 10:30:00 +0000\r\n\r\nLooks good to me. I added notes on the Drive section.\r\n\r\nBob"
+    },
+    {
+      "label": "promotions",
+      "rawEmail": "From: Cloud Deals <deals@partner-cloud.example>\r\nTo: liveproof@quantmail.in\r\nSubject: 40% OFF Flash Sale on Cloud GPUs\r\nMessage-ID: <live-proof-3@partner-cloud.example>\r\nDate: Tue, 22 Dec 2026 12:15:00 +0000\r\nList-Unsubscribe: <mailto:unsub@partner-cloud.example>\r\n\r\nLimited time offer: save big on GPU clusters. Unsubscribe anytime."
+    },
+    {
+      "label": "calendar-invite",
+      "rawEmail": "From: Alice Peer <alice.peer@example.test>\r\nTo: liveproof@quantmail.in\r\nSubject: Invitation: Live Proof Sync\r\nMessage-ID: <live-proof-4@example.test>\r\nDate: Tue, 22 Dec 2026 14:00:00 +0000\r\n\r\nYou are invited to the Live Proof Sync.",
+      "icsFilename": "invite.ics",
+      "icsText": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//LiveProof//EN\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:live-proof-event-1@example.test\r\nDTSTAMP:20261222T140000Z\r\nDTSTART:20261229T150000Z\r\nDTEND:20261229T160000Z\r\nSEQUENCE:0\r\nSUMMARY:Live Proof Sync\r\nORGANIZER:mailto:alice.peer@example.test\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:liveproof@quantmail.in\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    }
+  ]
+}

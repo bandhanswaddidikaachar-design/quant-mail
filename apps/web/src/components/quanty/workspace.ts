@@ -47,11 +47,47 @@ export function meetingWindow(date: string, time: string, duration: string, time
   }
 }
 
+export interface MeetingAttendee {
+  email: string;
+  name?: string;
+}
+
 export interface EventDetails {
   title: string;
   start: string;
   end: string;
   timeZone: string;
+  attendees?: MeetingAttendee[];
+  accountId?: string;
+}
+
+export interface SavedMeetingResult {
+  id: string;
+  calendarId: string;
+  title: string;
+  start: string;
+  end: string;
+  timeZone: string;
+  invitationDraftId?: string;
+  invitationDraftError?: string;
+}
+
+export function normalizeMeetingAttendees(attendees?: readonly MeetingAttendee[]): MeetingAttendee[] {
+  if (!Array.isArray(attendees)) return [];
+  const seen = new Set<string>();
+  const out: MeetingAttendee[] = [];
+  for (const item of attendees) {
+    if (!item || typeof item.email !== 'string') continue;
+    const email = item.email.trim();
+    const key = email.toLowerCase();
+    if (!isValidEmail(email) || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      email,
+      ...(typeof item.name === 'string' && item.name.trim() ? { name: item.name.trim() } : {}),
+    });
+  }
+  return out;
 }
 
 export function savedMeeting(event: unknown, reviewed: EventDetails) {
@@ -67,13 +103,47 @@ export function savedMeeting(event: unknown, reviewed: EventDetails) {
   return { id: row.id.trim(), calendarId, title, start, end, timeZone: reviewed.timeZone };
 }
 
-/** Whitelist the reviewed fields: creating an event must never add attendees or send an invitation. */
-export async function createReviewedMeeting(reviewed: EventDetails) {
+function invitationErrorMessage(value: unknown): string | undefined {
+  if (typeof value === 'string' && value.trim()) return value.trim();
+  if (value && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message.trim();
+    if (typeof rec.code === 'string' && rec.code.trim()) return rec.code.trim();
+  }
+  return undefined;
+}
+
+/**
+ * Whitelist reviewed fields. When validated attendees are included, the server saves them on the
+ * event and prepares an editable unsent invitation draft (never auto-sent).
+ */
+export async function createReviewedMeeting(reviewed: EventDetails): Promise<SavedMeetingResult | null> {
   const { title, start, end, timeZone } = reviewed;
-  const outcome = await callMcpTool<{ event?: unknown }>('calendar_create_event', {
-    title, start, end, timeZone, description: 'Added from Quanty',
+  const attendees = normalizeMeetingAttendees(reviewed.attendees);
+  const accountId = reviewed.accountId?.trim();
+  const outcome = await callMcpTool<{
+    event?: unknown;
+    invitationDraft?: unknown;
+    invitationDraftError?: unknown;
+  }>('calendar_create_event', {
+    title,
+    start,
+    end,
+    timeZone,
+    description: 'Added from Quanty',
+    ...(attendees.length > 0 ? { attendees, invitationDraft: true } : {}),
+    ...(attendees.length > 0 && accountId ? { accountId } : {}),
   });
-  return outcome.ok ? savedMeeting(outcome.data?.event, reviewed) : null;
+  if (!outcome.ok) return null;
+  const saved = savedMeeting(outcome.data?.event, reviewed);
+  if (!saved) return null;
+  const invitationDraftId = draftIdOf(outcome.data?.invitationDraft);
+  const invitationDraftError = !invitationDraftId ? invitationErrorMessage(outcome.data?.invitationDraftError) : undefined;
+  return {
+    ...saved,
+    ...(invitationDraftId ? { invitationDraftId } : {}),
+    ...(invitationDraftError ? { invitationDraftError } : {}),
+  };
 }
 
 export function meetingLabel(range: Pick<EventDetails, 'start' | 'end' | 'timeZone'>): string {

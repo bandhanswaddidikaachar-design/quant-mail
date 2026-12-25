@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the QuantMail SQLite backup nightly at 02:30 IST
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 Asia/Kolkata
+# Catch up after the VM was off at 02:30.
+Persistent=true
+RandomizedDelaySec=5min
+Unit=quantmail-backup.service
+
+[Install]
+WantedBy=timers.target

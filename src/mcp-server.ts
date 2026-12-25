@@ -12,10 +12,13 @@ import type { FilesRoutes, FileKind } from './files-routes.js';
 import { FILE_KINDS } from './files-routes.js';
 import type { MoxClientPort } from './mox-adapter.js';
 import type { PeopleRoutes } from './people-routes.js';
+import { isValidEmail } from './people-engine.js';
+import { AttachmentLimitError, InvalidAttachmentError, assertAttachmentsWithinLimit } from './attachment-limits.js';
 import {
   isValidMailCategory,
   isValidMailFolder,
   type MailCategory,
+  type MailAttachmentInput,
   type MailFolder,
   type SendMailInput,
   type SmartInboxEngine,
@@ -87,6 +90,12 @@ export interface McpExecutionDeps {
     accountId: string;
     from: string;
   };
+  /**
+   * Reserves outbound send quota for the owner before mail_send sends. Throws (a 429-style
+   * error) when over quota. The returned `refund` gives the unit back if the send fails.
+   * Optional so embedders and tests that build McpExecutionDeps by hand are not metered.
+   */
+  reserveSend?: (ownerId: string, units?: number) => { refund: (units?: number) => void };
   getProfileSummary: (ownerId: string) => {
     id: string;
     email?: string;
@@ -193,6 +202,19 @@ export const QUANTMAIL_MCP_TOOLS: readonly McpToolDefinition[] = [
         inReplyTo: { type: 'string' },
         references: { type: 'array', items: { type: 'string' } },
         threadId: { type: 'string' },
+        attachments: {
+          type: 'array',
+          description: 'Base64 attachments, at most 20 MiB decoded in total',
+          items: {
+            type: 'object',
+            required: ['filename', 'contentBase64'],
+            properties: {
+              filename: { type: 'string' },
+              contentType: { type: 'string' },
+              contentBase64: { type: 'string' },
+            },
+          },
+        },
       },
     },
   },
@@ -283,7 +305,7 @@ export const QUANTMAIL_MCP_TOOLS: readonly McpToolDefinition[] = [
     approvalRequired: false,
     requiredScopes: ['calendar:write'],
     description:
-      'Create a calendar event in the user’s default or specified QuantMail calendar.',
+      'Create a calendar event in the user’s default or specified QuantMail calendar. Attendees are saved but never notified; with attendees, an unsent invitation draft (invite.ics REQUEST) is returned for the user to review.',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     inputSchema: {
       type: 'object',
@@ -298,6 +320,24 @@ export const QUANTMAIL_MCP_TOOLS: readonly McpToolDefinition[] = [
         timeZone: { type: 'string' },
         isAllDay: { type: 'boolean' },
         onlineMeetingUrl: { type: 'string' },
+        attendees: {
+          type: 'array',
+          description: 'Saved on the event. Nobody is notified: invitations go into an editable draft.',
+          items: {
+            type: 'object',
+            required: ['email'],
+            properties: {
+              email: { type: 'string' },
+              name: { type: 'string' },
+              type: { type: 'string', enum: ['required', 'optional'] },
+            },
+          },
+        },
+        invitationDraft: {
+          type: 'boolean',
+          description: 'Create an unsent invitation draft with invite.ics (default true when attendees are given)',
+        },
+        accountId: { type: 'string', description: 'Account used as From for the invitation draft' },
       },
     },
   },
@@ -459,6 +499,108 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
 
+const MAX_DRAFT_RECIPIENTS = 100;
+
+/** Bare address of `a@b.c` or `Name <a@b.c>`, or null when it is not a valid email address. */
+function recipientAddress(value: string): string | null {
+  const trimmed = value.trim();
+  const angle = /^[^<>]*<([^<>]+)>$/.exec(trimmed);
+  const address = (angle ? angle[1]! : trimmed).trim();
+  return isValidEmail(address) ? address : null;
+}
+
+/** Validated recipient list: absent -> [], anything not a list of real addresses -> INVALID_RECIPIENTS. */
+function parseRecipients(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!isStringArray(value) || value.length > MAX_DRAFT_RECIPIENTS) {
+    throw new McpToolError('INVALID_RECIPIENTS', `arguments.${field} must be an array of at most ${MAX_DRAFT_RECIPIENTS} email addresses`, 400);
+  }
+  const out: string[] = [];
+  for (const item of value) {
+    if (!item.trim()) continue;
+    if (!recipientAddress(item)) {
+      throw new McpToolError('INVALID_RECIPIENTS', `arguments.${field} contains an invalid email address`, 400);
+    }
+    out.push(item.trim());
+  }
+  return out;
+}
+
+function parseDraftAttachments(value: unknown): MailAttachmentInput[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new McpToolError('INVALID_ATTACHMENT', 'arguments.attachments must be an array', 400);
+  }
+  if (value.length === 0) return undefined;
+  const attachments: MailAttachmentInput[] = value.map((item, index) => {
+    const rec = item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : {};
+    if (typeof rec['filename'] !== 'string' || typeof rec['contentBase64'] !== 'string') {
+      throw new McpToolError('INVALID_ATTACHMENT', `Attachment ${index} needs filename and contentBase64`, 400);
+    }
+    return {
+      filename: rec['filename'],
+      ...(typeof rec['contentType'] === 'string' ? { contentType: rec['contentType'] } : {}),
+      contentBase64: rec['contentBase64'],
+    };
+  });
+  try {
+    assertAttachmentsWithinLimit(attachments.map((a) => ({ filename: a.filename, contentType: a.contentType, content: a.contentBase64 ?? '' })));
+  } catch (error) {
+    if (error instanceof AttachmentLimitError || error instanceof InvalidAttachmentError) {
+      throw new McpToolError(error.code, error.message, error.status);
+    }
+    throw error;
+  }
+  return attachments;
+}
+
+interface AttendeeArg {
+  email: string;
+  name?: string;
+  type?: 'required' | 'optional';
+}
+
+function parseAttendeeArgs(value: unknown): AttendeeArg[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value) || value.length > MAX_DRAFT_RECIPIENTS) {
+    throw new McpToolError('INVALID_ATTENDEES', `arguments.attendees must be an array of at most ${MAX_DRAFT_RECIPIENTS} attendees`, 400);
+  }
+  const seen = new Set<string>();
+  const out: AttendeeArg[] = [];
+  for (const item of value) {
+    const rec: Record<string, unknown> =
+      typeof item === 'string' ? { email: item } : item && typeof item === 'object' && !Array.isArray(item) ? (item as Record<string, unknown>) : {};
+    const email = typeof rec['email'] === 'string' ? rec['email'].trim().toLowerCase() : '';
+    if (!isValidEmail(email)) {
+      throw new McpToolError('INVALID_ATTENDEES', 'Each attendee needs a valid email address', 400);
+    }
+    const type = rec['type'];
+    if (type !== undefined && type !== 'required' && type !== 'optional') {
+      throw new McpToolError('INVALID_ATTENDEES', 'attendee type must be required or optional', 400);
+    }
+    if (seen.has(email)) continue;
+    seen.add(email);
+    const name = typeof rec['name'] === 'string' ? rec['name'].replace(/[\r\n]+/g, ' ').trim().slice(0, 200) : '';
+    out.push({ email, ...(name ? { name } : {}), ...(type ? { type } : {}) });
+  }
+  return out;
+}
+
+function formatEventWindow(start: string, end: string, timeZone: string, isAllDay: boolean): string {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      dateStyle: 'full',
+      ...(isAllDay ? {} : { timeStyle: 'short' }),
+    });
+    return isAllDay
+      ? `${fmt.format(new Date(start))} (all day)`
+      : `${fmt.format(new Date(start))} - ${fmt.format(new Date(end))} (${timeZone})`;
+  } catch {
+    return `${start} - ${end}`;
+  }
+}
+
 export async function executeQuantMailMcpTool(
   deps: McpExecutionDeps,
   ownerId: string,
@@ -572,13 +714,18 @@ export async function executeQuantMailMcpTool(
       accountId: asString(args['accountId']),
       from: asString(args['from']),
     });
+    const to = parseRecipients(args['to'], 'to');
+    const cc = parseRecipients(args['cc'], 'cc');
+    const bcc = parseRecipients(args['bcc'], 'bcc');
+    const attachments = parseDraftAttachments(args['attachments']);
     const draft = deps.inbox.createDraft({
       ownerId: pinnedOwnerId,
       accountId: identity.accountId,
       from: identity.from,
-      to: Array.isArray(args['to']) ? args['to'].map(String) : [],
-      cc: Array.isArray(args['cc']) ? args['cc'].map(String) : [],
-      bcc: Array.isArray(args['bcc']) ? args['bcc'].map(String) : [],
+      to,
+      cc,
+      bcc,
+      ...(attachments ? { attachments } : {}),
       subject: typeof args['subject'] === 'string' ? args['subject'] : '',
       body: typeof args['body'] === 'string' ? args['body'] : '',
       htmlBody: typeof args['htmlBody'] === 'string' ? args['htmlBody'] : undefined,
@@ -696,6 +843,8 @@ export async function executeQuantMailMcpTool(
       accountId: asString(args['accountId']),
       from: asString(args['from']),
     });
+    // Per-owner send quota, after the approval check so a refused or unapproved call uses none.
+    const quota = deps.reserveSend?.(pinnedOwnerId);
     const sendInput: SendMailInput = {
       ownerId: pinnedOwnerId,
       accountId: identity.accountId,
@@ -712,7 +861,10 @@ export async function executeQuantMailMcpTool(
       scheduledAt: asString(args['scheduledAt']),
       approvalGrantId: check.grant.approvalGrantId,
     };
-    const result = await deps.inbox.queueOrSendEmail(sendInput, deps.moxClient);
+    const result = await deps.inbox.queueOrSendEmail(sendInput, deps.moxClient).catch((error: unknown) => {
+      quota?.refund();
+      throw error;
+    });
     deps.approvalGrants.consumeGrant(check.grant.approvalGrantId);
     return {
       ok: true,
@@ -764,13 +916,71 @@ export async function executeQuantMailMcpTool(
       ...(typeof args['isAllDay'] === 'boolean' ? { isAllDay: args['isAllDay'] } : {}),
       ...(asString(args['onlineMeetingUrl']) ? { onlineMeetingUrl: asString(args['onlineMeetingUrl']) } : {}),
     };
+    const attendees = parseAttendeeArgs(args['attendees']);
+    if (attendees && attendees.length > 0) body['attendees'] = attendees;
+    if (args['invitationDraft'] !== undefined && typeof args['invitationDraft'] !== 'boolean') {
+      throw new McpToolError('INVALID_EVENT', 'arguments.invitationDraft must be a boolean', 400);
+    }
+    // calendarRoutes.createEvent never notifies attendees: the invitation only goes into an editable draft.
     const event = deps.calendarRoutes.createEvent(pinnedOwnerId, body);
-    return {
-      ok: true,
-      tool: 'calendar_create_event',
-      riskLevel: 'write',
-      result: { event },
-    };
+    const organizerEmail = event.organizer.email.toLowerCase();
+    const invitees = event.attendees.map((a) => a.email).filter((email) => email.toLowerCase() !== organizerEmail);
+    if (invitees.length === 0 || args['invitationDraft'] === false) {
+      return { ok: true, tool: 'calendar_create_event', riskLevel: 'write', result: { event } };
+    }
+    try {
+      const requestedAccountId = asString(args['accountId']);
+      // When a linked external accountId is chosen, resolve its own From address instead of
+      // passing the sovereign organizerEmail (which would fail UNAUTHORIZED_FROM_ALIAS).
+      const identity = deps.resolveOutboundIdentity({
+        ownerId: pinnedOwnerId,
+        ...(requestedAccountId
+          ? { accountId: requestedAccountId }
+          : organizerEmail.includes('@')
+            ? { from: organizerEmail }
+            : {}),
+      });
+      const title = event.title || '(No title)';
+      const lines = [
+        `You are invited to: ${title}`,
+        `When: ${formatEventWindow(event.start, event.end, event.timeZone, event.isAllDay)}`,
+        event.location ? `Where: ${event.location}` : '',
+        event.onlineMeetingUrl ? `Join: ${event.onlineMeetingUrl}` : '',
+        event.description ? `\n${event.description}` : '',
+      ].filter(Boolean);
+      const ics = deps.calendarRoutes.eventIcs(pinnedOwnerId, event.id, 'REQUEST');
+      const invitationDraft = deps.inbox.createDraft({
+        ownerId: pinnedOwnerId,
+        accountId: identity.accountId,
+        from: identity.from,
+        to: invitees,
+        subject: `Invitation: ${title}`,
+        body: lines.join('\n'),
+        attachments: [
+          {
+            filename: 'invite.ics',
+            contentType: 'text/calendar; method=REQUEST; charset=utf-8',
+            contentBase64: Buffer.from(ics, 'utf8').toString('base64'),
+          },
+        ],
+      });
+      return { ok: true, tool: 'calendar_create_event', riskLevel: 'write', result: { event, invitationDraft } };
+    } catch (error) {
+      // The saved event stands on its own; report the draft failure so the client never re-creates the event.
+      const code = (error as { code?: unknown }).code;
+      return {
+        ok: true,
+        tool: 'calendar_create_event',
+        riskLevel: 'write',
+        result: {
+          event,
+          invitationDraftError: {
+            code: typeof code === 'string' ? code : 'DRAFT_FAILED',
+            message: error instanceof Error ? error.message : 'Invitation draft could not be saved',
+          },
+        },
+      };
+    }
   }
 
   if (toolName === 'people_search') {

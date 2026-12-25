@@ -643,7 +643,7 @@ export function ThreadCard({
             >
               <FlagIcon
                 size={15}
-                color={thread.flagged ? colors.flag : colors.textDisabled}
+                color={thread.flagged ? colors.flag : colors.muted}
                 fill={thread.flagged ? colors.flag : 'transparent'}
               />
             </TouchableOpacity>

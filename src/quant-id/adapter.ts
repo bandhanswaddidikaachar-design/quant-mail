@@ -8,6 +8,7 @@
  * `onConsumed` hook (supplied by provider.ts) revokes the grant and throws invalid_grant.
  */
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from '../sqlite-pragmas.js';
 import type { AdapterPayload } from 'oidc-provider';
 
 type Row = Record<string, unknown>;
@@ -35,11 +36,7 @@ const PRUNE_INTERVAL_MS = 60_000;
 
 export function openQuantIdDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path);
-  if (path !== ':memory:') {
-    db.exec('PRAGMA busy_timeout = 5000;');
-    db.exec('PRAGMA journal_mode = WAL;');
-    db.exec('PRAGMA synchronous = NORMAL;');
-  }
+  configureSqliteConnection(db, path);
   return db;
 }
 

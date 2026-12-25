@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createQuantMailServer, type QuantMailServerInstance } from '../src/index.js';
+import { createQuantMailServer, SmartInboxEngine, type MailThreadSummary, type QuantMailServerInstance } from '../src/index.js';
 
 const AUTH_SECRET = 'test-auth-secret-mail-extras-2026';
 const PASSWORD = 'Correct-Horse-Battery-Staple-2026';
@@ -89,29 +89,98 @@ const byId = (threads: Thread[], subject: string): Thread => {
   return found;
 };
 
+describe('thread list order on equal timestamps', () => {
+  const SAME = '2026-12-01T10:00:00.000Z';
+  const restore = (inbox: SmartInboxEngine, threadId: string, lastMessageAt: string, pinned = false) =>
+    inbox.restoreThread({
+      threadId,
+      ownerId: 'usr_order',
+      accountIds: ['acc_order'],
+      subject: threadId,
+      snippet: '',
+      participants: [],
+      primarySender: 'a@example.com',
+      folder: 'INBOX',
+      category: 'PRIMARY',
+      focus: 'FOCUSED',
+      unread: true,
+      flagged: false,
+      pinned,
+      messageCount: 0,
+      lastMessageAt,
+      highestPhishingRiskScore: 0,
+      phishingVerdict: 'SAFE',
+      messages: [],
+    } as MailThreadSummary);
+
+  it('breaks ties by threadId descending, independent of insertion order (matches sqlite keyset)', () => {
+    const ids = ['thr_b', 'thr_a', 'thr_c'];
+    for (const order of [ids, [...ids].reverse(), ['thr_c', 'thr_a', 'thr_b']]) {
+      const inbox = new SmartInboxEngine();
+      for (const id of order) restore(inbox, id, SAME);
+      restore(inbox, 'thr_0_newer', '2026-12-01T10:00:01.000Z');
+      restore(inbox, 'thr_z_pinned_old', '2026-11-01T00:00:00.000Z', true);
+      expect(inbox.listThreads('usr_order').map((t) => t.threadId)).toEqual([
+        'thr_z_pinned_old',
+        'thr_0_newer',
+        'thr_c',
+        'thr_b',
+        'thr_a',
+      ]);
+    }
+  });
+});
+
 describe('mail extras', { timeout: 30_000 }, () => {
   it('pins a thread, sorts it first and filters by pinned=true', async () => {
     const { url, bob } = await setup();
     const before = await list(url, bob);
-    const oldest = byId(before.threads, 'Lunch plan');
-    expect(before.threads[0]?.subject).not.toBe('Lunch plan');
-    expect(oldest.pinned).toBe(false);
+    // The three sends can land in the same second (Date headers have second precision), so their
+    // relative order may be a tie. Pick whichever sent thread currently ranks last instead of
+    // assuming which one is "oldest": it is a known non-first thread, so pinning it must move it.
+    // Signup may seed a welcome thread, so only the threads this test sent are considered.
+    const mine = new Set(['Lunch plan', 'Quarterly numbers', 'Weekend trip']);
+    const sent = before.threads.filter((t) => mine.has(t.subject));
+    expect(sent).toHaveLength(3);
+    expect(new Set(sent.map((t) => t.threadId)).size).toBe(3);
+    expect(before.threads.every((t) => t.pinned === false)).toBe(true);
+    const target = sent[sent.length - 1]!;
+    expect(before.threads[0]?.threadId).not.toBe(target.threadId);
+    const beforeIds = before.threads.map((t) => t.threadId);
 
-    const patch = await call(url, `/v1/mail/threads/${oldest.threadId}`, {
+    const patch = await call(url, `/v1/mail/threads/${target.threadId}`, {
       method: 'PATCH',
       token: bob,
       body: { pinned: true },
     });
     expect(patch.status).toBe(200);
-    expect(((await patch.json()) as { thread: Thread }).thread.pinned).toBe(true);
+    const patched = ((await patch.json()) as { thread: Thread }).thread;
+    expect(patched.threadId).toBe(target.threadId);
+    expect(patched.pinned).toBe(true);
 
     const after = await list(url, bob);
-    expect(after.threads[0]?.subject).toBe('Lunch plan');
+    expect(after.threads[0]?.threadId).toBe(target.threadId);
+    expect(after.threads[0]?.pinned).toBe(true);
+    expect(after.threads.slice(1).every((t) => t.pinned === false)).toBe(true);
+    expect(new Set(after.threads.map((t) => t.threadId))).toEqual(new Set(beforeIds));
     const pinned = await list(url, bob, '?pinned=true');
-    expect(pinned.threads.map((t) => t.subject)).toEqual(['Lunch plan']);
+    expect(pinned.threads.map((t) => t.threadId)).toEqual([target.threadId]);
     expect(pinned.total).toBe(1);
 
-    const bad = await call(url, `/v1/mail/threads/${oldest.threadId}`, {
+    // Unpinning puts the list back to its original order and empties the pinned filter.
+    const unpin = await call(url, `/v1/mail/threads/${target.threadId}`, {
+      method: 'PATCH',
+      token: bob,
+      body: { pinned: false },
+    });
+    expect(unpin.status).toBe(200);
+    expect(((await unpin.json()) as { thread: Thread }).thread.pinned).toBe(false);
+    expect((await list(url, bob)).threads.map((t) => t.threadId)).toEqual(beforeIds);
+    const none = await list(url, bob, '?pinned=true');
+    expect(none.threads).toEqual([]);
+    expect(none.total).toBe(0);
+
+    const bad = await call(url, `/v1/mail/threads/${target.threadId}`, {
       method: 'PATCH',
       token: bob,
       body: { pinned: 'yes' },

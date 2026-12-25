@@ -327,7 +327,6 @@
   overflow: hidden;
 }
 .qf-preview-img { max-width: 100%; max-height: 420px; object-fit: contain; display: block; }
-.qf-preview-pdf { width: 100%; height: 460px; border: 0; background: var(--card); }
 .qf-preview-text-wrap { width: 100%; align-self: stretch; display: flex; flex-direction: column; min-width: 0; }
 .qf-preview-text {
   margin: 0;
@@ -409,6 +408,187 @@
     backdrop-filter: blur(12px) saturate(135%);
     border-bottom: 1px solid var(--border-soft);
   }
-  .qf-preview-pdf { height: 60vh; }
   .qf-preview-text { max-height: 60vh; }
 }
+
+/* My Drive (QuantDrive first slice) ------------------------------------------------ */
+.qm-files { position: relative; }
+.qf-toolbar-end { display: inline-flex; align-items: center; gap: 12px; margin-left: auto; }
+.qf-toolbar-end .qf-sort { margin-left: 0; }
+.qf-view-seg button { white-space: nowrap; }
+
+.qf-btn.qf-danger { border-color: var(--danger); color: var(--danger); }
+.qf-btn.qf-danger:hover:not(:disabled) { background: var(--danger-soft); }
+.qf-icon-btn:disabled { opacity: 0.4; cursor: default; }
+.qf-icon-btn.qf-icon-danger:hover:not(:disabled) { background: var(--danger-soft); color: var(--danger); }
+
+.qf-drive { display: flex; flex-direction: column; min-height: 100%; }
+
+/* Quota */
+.qf-quota { display: flex; flex-direction: column; gap: 6px; padding: 12px 16px 8px; }
+.qf-quota-text { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.qf-bar { height: 6px; border-radius: 3px; background: var(--card-hover); overflow: hidden; }
+.qf-bar > span { display: block; height: 100%; border-radius: inherit; background: var(--brand); transition: width 160ms ease; }
+.qf-quota[data-level='warn'] .qf-bar > span { background: var(--warn); }
+.qf-quota[data-level='full'] .qf-bar > span { background: var(--danger); }
+.qf-quota[data-level='full'] .qf-quota-text { color: var(--danger); }
+
+/* Upload progress rows */
+.qf-uploads { list-style: none; margin: 0; padding: 4px 0; border-bottom: 1px solid var(--border-soft); }
+.qf-upload {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 8px 16px;
+}
+.qf-up-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.qf-up-main .qf-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qf-up-status { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.qf-upload[data-status='error'] .qf-up-status { color: var(--danger); }
+.qf-upload[data-status='done'] .qf-up-status { color: var(--ok); }
+.qf-up-actions { display: inline-flex; align-items: center; gap: 2px; }
+
+/* Drive rows */
+.qf-drow {
+  display: grid;
+  grid-template-columns: minmax(200px, 3fr) 96px 72px 96px;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  padding: 4px 16px;
+  border-bottom: 1px solid var(--border-soft);
+}
+/* The row is an <li>, so it must beat .qf-rows > li { display: block }. */
+.qf-rows > li.qf-drow { display: grid; }
+.qf-drow:hover:not(.qf-head) { background: var(--hover); }
+.qf-drow > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qf-drow > .qf-dactions { overflow: visible; }
+.qf-drow.qf-head { border-bottom: 1px solid var(--border); min-height: 32px; }
+.qf-dactions { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; }
+.qf-drop-hint { font-size: 12px; }
+
+/* Drag and drop overlay (desktop) */
+.qf-drop {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--obsidian) 82%, transparent);
+  pointer-events: none;
+}
+.qf-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: min(420px, 100%);
+  padding: 32px 24px;
+  border: 2px dashed var(--brand);
+  border-radius: var(--radius);
+  background: var(--brand-soft);
+  color: var(--brand);
+  font-weight: 600;
+}
+.qf-drop-card p { margin: 0; }
+
+/* Upload button on phones is a floating action button, never shown above 767px. */
+.qf-fab { display: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .qf-bar > span { transition: none; }
+}
+
+@media (max-width: 767px) {
+  /* The FAB replaces the toolbar button. */
+  .qf-toolbar-end { display: none; }
+  .qf-view-seg { flex: 1 1 100%; }
+  .qf-fab {
+    display: inline-grid;
+    place-items: center;
+    position: fixed;
+    right: 16px;
+    /* Sits above the search pill row (pill 52px + 12px gap) so the two never overlap. */
+    bottom: calc(var(--tabbar-h, 56px) + 16px + 52px + 12px + env(safe-area-inset-bottom, 0px));
+    z-index: 30;
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0;
+    border: 0;
+    border-radius: 999px;
+    background: var(--brand);
+    color: var(--brand-text);
+    box-shadow: var(--shadow-lg);
+    cursor: pointer;
+    transition: transform 120ms cubic-bezier(.2, .8, .2, 1), opacity 160ms ease, background-color 140ms ease;
+  }
+  .qf-fab:active { transform: scale(0.94); background: var(--brand-pressed); }
+  .qf-fab:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+  .qm-files.qf-show-preview .qf-fab { display: none; }
+  .qm-suite[data-chrome-hidden='true'] .qf-fab {
+    transform: translateY(calc(100% + var(--tabbar-h, 56px) + 24px + env(safe-area-inset-bottom, 0px))) scale(0.94);
+    opacity: 0;
+    pointer-events: none;
+  }
+  .qf-drop-hint { display: none; }
+  .qf-drive { padding-bottom: calc(72px + env(safe-area-inset-bottom, 0px)); }
+  .qf-upload { padding: 8px 12px; }
+  .qf-drow { display: flex; padding: 8px 12px; min-height: 56px; }
+  .qf-rows > li.qf-drow { display: flex; }
+  .qf-drow > .qf-c-date,
+  .qf-drow > .qf-c-size { display: none; }
+  .qf-drow > .qf-c-name { flex: 1; }
+  .qf-drow.qf-head { display: none; }
+  .qf-dactions .qf-btn { min-height: 44px; }
+}
+
+@media (prefers-reduced-motion: reduce) and (max-width: 767px) {
+  .qf-fab { transition: none; transform: none !important; }
+}
+
+/* Version history and sharing panels (B2a/B2b). Mounted as a full-width row under a file. */
+.qf-versions-host,
+.qf-acl-host { display: block; grid-column: 1 / -1; padding: 0; border-bottom: 1px solid var(--border-soft); }
+.qf-versions,
+.qf-acl {
+  margin: 0;
+  padding: 12px 16px 14px 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--card);
+}
+.qf-versions-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.qf-versions-title,
+.qf-acl-title { margin: 0; font-size: 13px; font-weight: 600; }
+.qf-versions-list,
+.qf-acl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.qf-version-row,
+.qf-acl-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 2fr) minmax(120px, 2fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+}
+.qf-version-current { color: var(--brand); font-weight: 600; }
+.qf-versions-error,
+.qf-acl-error { margin: 0; color: var(--danger); font-size: 12px; }
+.qf-versions-notice,
+.qf-acl-notice { margin: 0; color: var(--muted); font-size: 12px; }
+.qf-acl-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.qf-acl-form .qf-input { min-width: 180px; }
+@media (max-width: 767px) {
+  .qf-versions,
+  .qf-acl { padding: 12px 14px; }
+  .qf-version-row,
+  .qf-acl-row { grid-template-columns: 1fr; }
+}
+/* Share link: the one-time created link row (B2c). */
+.qf-share-created { display: flex; align-items: center; gap: 8px; }
+.qf-share-created .qf-input { flex: 1; min-width: 0; }

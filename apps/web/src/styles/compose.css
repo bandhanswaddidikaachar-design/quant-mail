@@ -1158,3 +1158,18 @@
     display: none;
   }
 }
+
+/* QM-UX: labelled Discard in the desktop compose header. Mobile keeps the icon Discard in the footer. */
+.qc-title-discard {
+  flex: none;
+  height: 28px;
+  margin-right: 4px;
+  padding: 0 10px;
+}
+
+@media (max-width: 767px) {
+  .qc-title-discard {
+    display: none;
+  }
+}
+

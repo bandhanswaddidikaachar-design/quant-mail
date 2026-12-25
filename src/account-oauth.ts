@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { AccountCredentials, MailProviderType } from './multi-account-sync.js';
 
 export type OAuthProviderId = 'google' | 'microsoft';
-export type OAuthClient = 'web' | 'mobile';
+export type OAuthClient = 'web' | 'mobile' | 'desktop';
 export type ExternalPresetId = 'google' | 'microsoft' | 'icloud' | 'yahoo' | 'imap';
 
 export interface ExternalProviderInfo {

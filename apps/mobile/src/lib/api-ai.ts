@@ -1,5 +1,5 @@
 import { apiClient } from './api-client';
-import { meetingEventId, meetingRequest, type MeetingEvent } from './quanty-actions';
+import { meetingRequest, meetingResult, type MeetingAttendee, type MeetingEvent, type MeetingResult } from './quanty-actions';
 import {
   cleanupRequest, normalizeQuantyChat, quantyRequest, verifiedCleanup,
   type AiDetectedEvent, type AiFailure, type QuantyChatInput, type QuantyChatResult,
@@ -9,7 +9,7 @@ import {
 export type {
   AiDetectedEvent, AiFailure, QuantyBrief, QuantyChatDraft, QuantyChatInput, QuantyChatMessage,
   QuantyChatResult, QuantyChatSource, QuantyChatSuccess, QuantyCleanupCandidate, QuantyCleanupResult,
-  QuantyCleanupSelection, QuantyIntent,
+  QuantyCleanupSelection, QuantyDraftRecipient, QuantyIntent,
 } from './quanty-chat';
 
 export interface ThreadSummarySuccess {
@@ -70,10 +70,12 @@ export async function archiveQuantyCleanup(selection: QuantyCleanupSelection): P
 
 let rpcId = 0;
 
-export async function createQuantyMeeting(event: MeetingEvent): Promise<string> {
-  const body = meetingRequest(event, ++rpcId);
+export async function createQuantyMeeting(
+  event: MeetingEvent, attendees: MeetingAttendee[] = [], accountId?: string,
+): Promise<MeetingResult> {
+  const body = meetingRequest(event, ++rpcId, attendees, accountId);
   const response = await apiClient.call<unknown>('/mcp', { method: 'POST', body });
-  return meetingEventId(response, body.id);
+  return meetingResult(response, body.id);
 }
 
 export async function buildSmartSearchWithQuanty(query: string): Promise<SmartSearchResult | AiFailure> {

@@ -88,6 +88,7 @@ import {
 } from '@/lib/api-settings';
 import { revokeOtherSessions } from '@/lib/api-security';
 import SecuritySettings from './SecuritySettings';
+import ReplaceImapForm from './settings/ReplaceImapForm';
 import RulesPage from './settings/RulesPage';
 import SharedCalendarsPage from './settings/SharedCalendarsPage';
 import CalendarEventsPage from './settings/CalendarEventsPage';
@@ -506,6 +507,7 @@ export default function SettingsModal({
   const toastTimer = useRef<number | null>(null);
 
   const [busyAccounts, setBusyAccounts] = useState<Set<string>>(() => new Set());
+  const [replacingAccountId, setReplacingAccountId] = useState<string | null>(null);
   const runAccountAction = useCallback(async (accountId: string, task: () => Promise<void>) => {
     let started = false;
     setBusyAccounts((current) => {
@@ -1054,7 +1056,8 @@ export default function SettingsModal({
           </div>
         ) : (
           linked.map((account) => (
-            <div className="qs-account-row" key={account.accountId}>
+            <div key={account.accountId}>
+              <div className="qs-account-row">
               <span className="qs-avatar" aria-hidden>
                 {initialsOf(account.displayName || account.email)}
               </span>
@@ -1085,6 +1088,17 @@ export default function SettingsModal({
                     }
                   >
                     Reconnect
+                  </button>
+                ) : null}
+                {account.provider === 'CUSTOM_IMAP' ? (
+                  <button
+                    type="button"
+                    className="qs-btn sm"
+                    disabled={busyAccounts.has(account.accountId)}
+                    aria-expanded={replacingAccountId === account.accountId}
+                    onClick={() => setReplacingAccountId((current) => (current === account.accountId ? null : account.accountId))}
+                  >
+                    {needsReconnect(account) ? 'Reconnect' : 'Update password'}
                   </button>
                 ) : null}
                 <button
@@ -1121,6 +1135,18 @@ export default function SettingsModal({
                   Remove
                 </button>
               </div>
+              </div>
+              {replacingAccountId === account.accountId ? (
+                <ReplaceImapForm
+                  account={account}
+                  onCancel={() => setReplacingAccountId(null)}
+                  onReplaced={() => {
+                    setReplacingAccountId(null);
+                    showToast(`${account.email}: credentials updated`, 'ok');
+                    onAccountsChange?.();
+                  }}
+                />
+              ) : null}
             </div>
           ))
         )}

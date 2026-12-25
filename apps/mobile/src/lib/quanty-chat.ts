@@ -28,8 +28,16 @@ export interface QuantyChatSource {
   email?: string;
 }
 
+export interface QuantyDraftRecipient {
+  email: string;
+  name?: string;
+  personId?: string;
+}
+
 export interface QuantyChatDraft {
   to?: string;
+  /** Typed, validated recipients. Prefer these over `to`. */
+  recipients?: QuantyDraftRecipient[];
   subject: string;
   body: string;
 }
@@ -165,6 +173,32 @@ function sourcesFrom(value: unknown): QuantyChatSource[] {
   return sources;
 }
 
+const EMAIL = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+
+/** Keep only well-formed, distinct addresses. A malformed or repeated entry is dropped, never repaired. */
+export function draftRecipients(value: unknown): QuantyDraftRecipient[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: QuantyDraftRecipient[] = [];
+  for (const row of value.slice(0, 50)) {
+    if (!record(row)) continue;
+    const email = text(row.email);
+    if (!email || !EMAIL.test(email) || seen.has(email.toLowerCase())) continue;
+    seen.add(email.toLowerCase());
+    const name = text(row.name);
+    const personId = text(row.personId);
+    out.push({ email, ...(name ? { name } : {}), ...(personId ? { personId } : {}) });
+  }
+  return out;
+}
+
+/** Addresses a draft should open with: typed recipients first, the legacy comma list otherwise. */
+export function draftToAddresses(draft: { to?: string; recipients?: QuantyDraftRecipient[] }): string[] {
+  if (draft.recipients?.length) return draft.recipients.map((r) => r.email);
+  return draftRecipients((draft.to ?? '').split(',').map((part) => ({ email: part.trim().replace(/^.*<([^>]+)>$/, '$1') })))
+    .map((r) => r.email);
+}
+
 function cleanupCandidates(rows: unknown[]): QuantyCleanupCandidate[] {
   const seen = new Set<string>();
   const candidates: QuantyCleanupCandidate[] = [];
@@ -207,7 +241,13 @@ export function normalizeQuantyChat(raw: unknown, requested?: QuantyIntent): Qua
   };
   if (record(row.draft)) {
     const body = text(row.draft.body);
-    if (body) result.draft = { body, subject: text(row.draft.subject) ?? '', to: text(row.draft.to) };
+    if (body) {
+      const recipients = draftRecipients(row.draft.recipients);
+      result.draft = {
+        body, subject: text(row.draft.subject) ?? '', to: text(row.draft.to),
+        ...(recipients.length ? { recipients } : {}),
+      };
+    }
   }
   if (record(row.brief)) {
     const { unread, flagged, meetings } = row.brief;

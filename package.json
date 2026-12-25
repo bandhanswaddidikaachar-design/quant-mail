@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "test": "vitest run",
-    "start": "node dist/src/server.js"
+    "start": "node dist/src/server.js",
+    "live-proof": "node scripts/live-proof/live-proof.ts"
   },
   "dependencies": {
     "oidc-provider": "9.16.1"

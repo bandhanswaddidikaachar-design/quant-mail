@@ -52,6 +52,7 @@ import { captureSendSession, isCurrentSendSession, undoSend } from '../lib/undo-
 import { readCachedPrefs } from '../lib/api-settings';
 import { fileContentSource, getFile } from '../lib/api-files';
 import { AttachmentError, attachmentPayload, saveComposeDraft, stageAttachment, stageReplyFiles } from '../lib/compose-drafts';
+import { keyboardLift } from '../lib/keyboard-padding';
 import { storage } from '../lib/storage';
 import {
   KeyboardFrame,
@@ -303,7 +304,10 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
     node.measureInWindow((_x: number, y: number, _width: number, height: number) => {
       if (!mounted.current) return;
       const window = rn.Dimensions.get('window');
-      const next = keyboardOverlap(y + height, dockedKeyboardTop(keyboardFrame.current, window.width, window.height));
+      const next = keyboardLift(
+        Platform.OS,
+        keyboardOverlap(y + height, dockedKeyboardTop(keyboardFrame.current, window.width, window.height)),
+      );
       if (next === keyboardPadValue.current) return;
       keyboardPadValue.current = next;
       if (durationMs > 0) {
@@ -656,7 +660,7 @@ function ComposeEditor({ navigation, route }: ComposeScreenProps): React.ReactNo
     if (rejected.length > 0) {
       Alert.alert(
         'Attachment too large',
-        `Attachments are limited to 20 MB in total. Not added: ${rejected.join(', ')}`,
+        `Attachments are limited to 20 MiB in total. Not added: ${rejected.join(', ')}`,
       );
     }
   };

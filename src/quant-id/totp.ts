@@ -18,6 +18,7 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from '../sqlite-pragmas.js';
 
 export const RECOVERY_CODE_COUNT = 10;
 
@@ -792,11 +793,7 @@ export class TotpStore {
       const dbPath = options.dbPath ?? ':memory:';
       this.db = new DatabaseSync(dbPath);
       this.ownsDb = true;
-      if (dbPath !== ':memory:') {
-        this.db.exec('PRAGMA busy_timeout = 5000;');
-        this.db.exec('PRAGMA journal_mode = WAL;');
-        this.db.exec('PRAGMA synchronous = NORMAL;');
-      }
+      configureSqliteConnection(this.db, dbPath);
     }
     this.db.exec(TOTP_SCHEMA);
   }

@@ -70,6 +70,7 @@ import {
   type MailProviderType,
   type MailThreadSummary,
 } from '@/lib/api';
+import { onDeepLink, parseAccountDeepLink, setUnreadBadge } from '@/lib/desktop-bridge';
 import { fetchAttachmentBase64 } from '@/lib/api-files';
 import {
   LABEL_COLORS,
@@ -709,6 +710,26 @@ export default function MailApp() {
     void refreshAccounts();
     void refreshCounts();
   }, [identityReady, refreshAccounts, refreshCounts, owner]);
+
+  // Desktop shell only. These are no-ops in a browser (desktop-bridge checks __TAURI_INTERNALS__).
+  useEffect(
+    () =>
+      onDeepLink((raw) => {
+        const link = parseAccountDeepLink(raw);
+        if (!link) return;
+        if (link.status === 'connected' && link.accountId) {
+          void refreshAccounts();
+          setActiveAccount(link.accountId);
+        } else if (link.status === 'error') {
+          notify(`Could not connect ${link.provider}: ${link.code ?? 'unknown error'}`, 'error');
+        }
+      }),
+    [notify, refreshAccounts],
+  );
+
+  useEffect(() => {
+    void setUnreadBadge(counts.inboxUnread);
+  }, [counts.inboxUnread]);
 
 
 

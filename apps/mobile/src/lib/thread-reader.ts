@@ -123,6 +123,20 @@ function lower(value: string): string {
   return value.trim().toLowerCase();
 }
 
+/** Trimmed addresses without blanks or case-insensitive duplicates, first spelling kept. */
+function uniqueAddresses(list: ReadonlyArray<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list ?? []) {
+    const address = (raw ?? '').trim();
+    const key = address.toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(address);
+  }
+  return out;
+}
+
 /** Compose params for answering one specific message of the thread (not always the last one). */
 export function composeParamsFor(
   mode: ComposeMode,
@@ -146,10 +160,11 @@ export function composeParamsFor(
   if (mode === 'forward') return { ...base, body: source.quoted };
 
   const sender = source.sender.trim();
-  const self = new Set(context.selfAddresses.map(lower));
+  const self = new Set(context.selfAddresses.map(lower).filter(Boolean));
   const senderIsSelf = sender !== '' && self.has(lower(sender));
-  // Replying to your own message goes to its recipients, as mail clients do.
-  const primary = senderIsSelf ? source.to.filter((a) => a.trim() && !self.has(lower(a))) : sender ? [sender] : [];
+  // Replying to your own message goes to its recipients, as mail clients do. Duplicates (including
+  // case-only differences) and the user's own addresses never reach the composer.
+  const primary = senderIsSelf ? uniqueAddresses(source.to).filter((a) => !self.has(lower(a))) : sender ? [sender] : [];
 
   if (mode === 'replyAll') {
     const taken = new Set(primary.map(lower));
@@ -163,6 +178,45 @@ export function composeParamsFor(
     return { ...base, to: primary, cc };
   }
   return { ...base, to: primary.slice(0, senderIsSelf ? primary.length : 1), ...(replyBody ? { body: replyBody } : {}) };
+}
+
+/**
+ * Gmail-style one-line recipient summary shown under the sender ("to me", "to me, ana@x.com +2").
+ * The user's own address collapses to "me" and comes first, duplicates are dropped, and at most
+ * two entries are named. Full lists stay behind the details toggle, so nothing is hidden for good.
+ */
+export function recipientSummary(to: string[], cc: string[], selfAddresses: string[]): string {
+  const self = new Set(selfAddresses.map(lower).filter(Boolean));
+  const seen = new Set<string>();
+  const names: string[] = [];
+  let includesMe = false;
+  for (const raw of [...(to ?? []), ...(cc ?? [])]) {
+    const address = (raw ?? '').trim();
+    const key = lower(address);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    if (self.has(key)) includesMe = true;
+    else names.push(address);
+  }
+  const ordered = includesMe ? ['me', ...names] : names;
+  if (ordered.length === 0) return 'to undisclosed recipients';
+  const shown = ordered.slice(0, 2);
+  const rest = ordered.length - shown.length;
+  return `to ${shown.join(', ')}${rest > 0 ? ` +${rest}` : ''}`;
+}
+
+/**
+ * True when the message involves more than one distinct person other than the user (sender, To and Cc,
+ * ignoring the user's own addresses and duplicates), which is when Gmail shows Reply all. This also
+ * covers a message the user sent to several people with no Cc: Reply all then addresses all of them
+ * in To, and Reply would address them too, so the composer is valid either way.
+ */
+export function offersReplyAll(source: ReplySource, context: ReplyContext): boolean {
+  const self = new Set(context.selfAddresses.map(lower).filter(Boolean));
+  const others = uniqueAddresses([source.sender, ...(source.to ?? []), ...(source.cc ?? [])]).filter(
+    (address) => !self.has(lower(address)),
+  );
+  return others.length > 1;
 }
 
 // ---------------------------------------------------------------------------

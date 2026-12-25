@@ -31,6 +31,7 @@ import {
   composeErrorMessage,
   deleteDraft,
   getComposePrefs,
+  getDraft,
   getFreeSlots,
   isValidEmail,
   MAX_ATTACHMENT_TOTAL_BYTES,
@@ -608,6 +609,45 @@ export default function ComposeModal({
     }
 
     let cancelled = false;
+    const needsDraftHydration =
+      Boolean(prefill?.draftId) &&
+      prefill?.to === undefined &&
+      prefill?.subject === undefined &&
+      prefill?.body === undefined &&
+      prefill?.attachments === undefined;
+    if (needsDraftHydration && prefill?.draftId) {
+      getDraft(prefill.draftId)
+        .then((draft) => {
+          if (cancelled || touchedRef.current || !draft) return;
+          if (draft.from) setFrom(draft.from);
+          setTo(draft.to ?? []);
+          setCc(draft.cc ?? []);
+          setBcc(draft.bcc ?? []);
+          setShowCc((draft.cc ?? []).length > 0);
+          setShowBcc((draft.bcc ?? []).length > 0);
+          setSubject(draft.subject ?? '');
+          setBodyText(draft.body ?? '');
+          setAttachments(
+            (draft.attachments ?? [])
+              .filter((a): a is typeof a & { contentBase64: string } =>
+                typeof a.contentBase64 === 'string' && a.contentBase64.length > 0)
+              .map((a) => ({
+                filename: a.filename,
+                contentType: a.contentType || 'application/octet-stream',
+                sizeBytes: a.sizeBytes,
+                contentBase64: a.contentBase64,
+              })),
+          );
+          const current = editorRef.current;
+          if (current) {
+            current.innerHTML = buildInitialHtml(draft.body, null);
+            setEditorEmpty(!(draft.body ?? '').trim());
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setError('Could not load saved draft.');
+        });
+    }
     if (prefill?.threadId && prefill.inReplyTo) {
       getThread(prefill.threadId)
         .then((thread) => {
@@ -1163,6 +1203,16 @@ export default function ComposeModal({
               title={expanded ? 'Dock to corner' : 'Pop out'}
             >
               {expanded ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
+            </button>
+            <button
+              type="button"
+              className="qc-btn qc-title-discard"
+              onClick={handleDiscard}
+              disabled={sending}
+              aria-label="Discard draft"
+              title="Discard draft"
+            >
+              Discard
             </button>
             <button type="button" className="qc-icon-btn" onClick={requestClose} aria-label="Close" title="Close">
               <X size={14} aria-hidden />

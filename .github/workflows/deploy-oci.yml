@@ -9,6 +9,7 @@ on:
       - 'apps/web/**'
       - 'package.json'
       - 'Dockerfile'
+      - 'deploy/**'
       - '.github/workflows/deploy-oci.yml'
   workflow_dispatch:
     inputs:
@@ -83,6 +84,100 @@ jobs:
             apps/web/public \
             apps/web/src
 
+      # QuantDrive R2 settings for quantmail.service, plus a QUANTMAIL_AUTH_SECRET presence check.
+      # Runs before the deploy step so its existing quantmail.service restart loads the new env.
+      # The env file is root-owned 0600 and attached through a systemd drop-in, so the repo's
+      # quantmail.service stays unchanged. Secrets go over SSH stdin and are never printed.
+      # The R2 secrets are mapped in only when QUANTMAIL_R2_ROTATION_CONFIRMED == 'true'; otherwise
+      # they are empty here, nothing is written, and only the auth-secret check runs.
+      - name: Configure QuantDrive env and check auth secret on OCI VM
+        env:
+          SSH_KEY: ${{ secrets.QUANTMAIL_OCI_SSH_KEY || secrets.QUANT_OCI_SSH_KEY || secrets.QUANTZING_OCI_SSH_KEY }}
+          VM_IP: ${{ vars.QUANTMAIL_VM_IP || vars.QUANT_VM_IP || '137.23.44.221' }}
+          SSH_USER: ${{ vars.QUANTMAIL_SSH_USER || vars.QUANT_SSH_USER || 'ubuntu' }}
+          R2_ROTATION_CONFIRMED: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && 'true' || 'false' }}
+          QUANTDRIVE_R2_ACCOUNT_ID: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTDRIVE_R2_ACCOUNT_ID || '' }}
+          QUANTDRIVE_R2_ACCESS_KEY_ID: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTDRIVE_R2_ACCESS_KEY_ID || '' }}
+          QUANTDRIVE_R2_SECRET_ACCESS_KEY: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTDRIVE_R2_SECRET_ACCESS_KEY || '' }}
+          QUANTDRIVE_R2_BUCKET: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTDRIVE_R2_BUCKET || '' }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ]; then
+            echo "Skipping QuantDrive env (QUANTMAIL_OCI_SSH_KEY is not configured)."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          if [ ! -f ~/.ssh/quantmail_oci ]; then
+            printf '%s\n' "$SSH_KEY" > ~/.ssh/quantmail_oci
+            chmod 600 ~/.ssh/quantmail_oci
+          fi
+
+          WRITE_DRIVE=1
+          if [ "$R2_ROTATION_CONFIRMED" != "true" ]; then
+            echo "R2 provisioning disabled: repo variable QUANTMAIL_R2_ROTATION_CONFIRMED is not 'true'. Drive stays disabled; existing VM files are left as they are."
+            WRITE_DRIVE=0
+          fi
+          for v in QUANTDRIVE_R2_ACCOUNT_ID QUANTDRIVE_R2_ACCESS_KEY_ID QUANTDRIVE_R2_SECRET_ACCESS_KEY; do
+            [ "$WRITE_DRIVE" = 1 ] || break
+            if [ -z "${!v:-}" ]; then
+              echo "Skipping QuantDrive env: the secret for $v is empty, so Drive stays disabled (503 DRIVE_DISABLED)."
+              WRITE_DRIVE=0
+              break
+            fi
+          done
+          for v in QUANTDRIVE_R2_ACCOUNT_ID QUANTDRIVE_R2_ACCESS_KEY_ID QUANTDRIVE_R2_SECRET_ACCESS_KEY QUANTDRIVE_R2_BUCKET; do
+            case "${!v:-}" in
+              *[!A-Za-z0-9._:/+=-]*) echo "ERROR: the secret for $v contains unsupported characters."; exit 1 ;;
+            esac
+          done
+
+          # Fixed remote script (no secrets in it). Only the env file contents go over ssh stdin.
+          REMOTE=$(cat <<'REMOTE_EOF'
+          set +x
+          set -eu
+          if [ "$WRITE_DRIVE" = 1 ]; then
+            sudo install -d -m 0700 -o root -g root /etc/quantmail
+            tmp=$(sudo mktemp /etc/quantmail/.drive.env.XXXXXX)
+            sudo tee "$tmp" >/dev/null
+            sudo chown root:root "$tmp"
+            sudo chmod 0600 "$tmp"
+            sudo mv -f "$tmp" /etc/quantmail/drive.env
+            echo "Wrote /etc/quantmail/drive.env (root, 0600)."
+            printf '[Service]\nEnvironmentFile=-/etc/quantmail/drive.env\n' >/tmp/quantdrive-env.conf
+            sudo install -D -m 0644 -o root -g root /tmp/quantdrive-env.conf /etc/systemd/system/quantmail.service.d/quantdrive-env.conf
+            rm -f /tmp/quantdrive-env.conf
+            sudo systemctl daemon-reload
+          else
+            cat >/dev/null
+          fi
+
+          # QUANTMAIL_AUTH_SECRET must be stable across restarts (login lockout keys use it).
+          # Presence check only: values are never printed.
+          found=0
+          if sudo systemctl show quantmail.service -p Environment 2>/dev/null | grep -q 'QUANTMAIL_AUTH_SECRET=[^ ]'; then found=1; fi
+          files=$(sudo systemctl show quantmail.service -p EnvironmentFiles --value 2>/dev/null | sed -E 's/ \(ignore_errors=[a-z]+\)//g; s/^-//' || true)
+          # /etc/quantmail is root-only (0700), so list and test files there through sudo.
+          for f in $files $(sudo find /etc/quantmail -maxdepth 1 -type f -name '*.env' 2>/dev/null || true); do
+            sudo test -f "$f" || continue
+            if sudo grep -Eq '^[[:space:]]*QUANTMAIL_AUTH_SECRET=.+' "$f"; then found=1; fi
+          done
+          if [ "$found" = 1 ]; then
+            echo "QUANTMAIL_AUTH_SECRET is set for quantmail.service."
+          else
+            echo "WARNING: QUANTMAIL_AUTH_SECRET is not set for quantmail.service. Sessions and login lockout counters reset on every restart. Set it in a root-owned 0600 EnvironmentFile under /etc/quantmail."
+          fi
+          REMOTE_EOF
+          )
+          {
+            if [ "$WRITE_DRIVE" = 1 ]; then
+              printf 'QUANTDRIVE_R2_ACCOUNT_ID=%s\nQUANTDRIVE_R2_ACCESS_KEY_ID=%s\nQUANTDRIVE_R2_SECRET_ACCESS_KEY=%s\n' \
+                "$QUANTDRIVE_R2_ACCOUNT_ID" "$QUANTDRIVE_R2_ACCESS_KEY_ID" "$QUANTDRIVE_R2_SECRET_ACCESS_KEY"
+              if [ -n "${QUANTDRIVE_R2_BUCKET:-}" ]; then printf 'QUANTDRIVE_R2_BUCKET=%s\n' "$QUANTDRIVE_R2_BUCKET"; fi
+            fi
+          } | ssh -i ~/.ssh/quantmail_oci -o StrictHostKeyChecking=no "$SSH_USER@$VM_IP" \
+            "WRITE_DRIVE=$WRITE_DRIVE bash -c $(printf '%q' "$REMOTE")"
+
       - name: Deploy to Oracle Cloud VM via SSH
         env:
           SSH_KEY: ${{ secrets.QUANTMAIL_OCI_SSH_KEY || secrets.QUANT_OCI_SSH_KEY || secrets.QUANTZING_OCI_SSH_KEY }}
@@ -125,6 +220,16 @@ jobs:
               sudo systemctl enable quantmail.service
             fi
 
+            # Nightly SQLite backup (deploy/backup/RESTORE.md). Installing the same unit files and
+            # enabling an enabled timer are no-ops, so re-running the deploy changes nothing.
+            if [ -f /opt/quantmail/deploy/systemd/quantmail-backup.timer ]; then
+              sudo install -m 0644 /opt/quantmail/deploy/systemd/quantmail-backup.service /etc/systemd/system/quantmail-backup.service
+              sudo install -m 0644 /opt/quantmail/deploy/systemd/quantmail-backup.timer /etc/systemd/system/quantmail-backup.timer
+              sudo systemctl daemon-reload
+              sudo systemctl enable --now quantmail-backup.timer
+              sudo systemctl is-active --quiet quantmail-backup.timer || { echo 'ERROR: quantmail-backup.timer is not active'; exit 1; }
+            fi
+
             # /etc/caddy/Caddyfile is shared with other sites on this VM (web app on :4201,
             # quantzing, cooks) and is managed on the host. Overwriting it here sent
             # quantmail.in to the legacy backend UI, so the deploy leaves it alone.
@@ -161,6 +266,19 @@ jobs:
             rm -f /tmp/quantmail-web-src.tar.gz
             sudo chown -R $SSH_USER:$SSH_USER \"\$REL_DIR\"
 
+            # Unit for the Next.js web frontend (:4201), tracked in deploy/systemd. It is installed
+            # only when the VM has none, so a working hand-made unit is never overwritten.
+            if [ -f /opt/quantmail/deploy/systemd/quantmail-web.service ]; then
+              if [ ! -f /etc/systemd/system/quantmail-web.service ]; then
+                sudo install -m 0644 /opt/quantmail/deploy/systemd/quantmail-web.service /etc/systemd/system/quantmail-web.service
+                sudo systemctl daemon-reload
+                echo 'Installed quantmail-web.service from deploy/systemd.'
+              elif ! sudo cmp -s /opt/quantmail/deploy/systemd/quantmail-web.service /etc/systemd/system/quantmail-web.service; then
+                echo 'NOTE: /etc/systemd/system/quantmail-web.service differs from deploy/systemd/quantmail-web.service; leaving the VM unit as is.'
+              fi
+              sudo systemctl enable quantmail-web.service
+            fi
+
             npm --prefix \"\$REL_DIR\" ci --no-audit --no-fund
             NODE_OPTIONS=\"--max-old-space-size=1536\" npm --prefix \"\$REL_DIR\" run build
 
@@ -189,5 +307,78 @@ jobs:
               exit 1
             fi
 
-            ls -1dt /opt/quantmail-web/releases/* 2>/dev/null | tail -n +4 | xargs -r sudo rm -rf --
+            find /opt/quantmail-web/releases -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +4 | cut -d' ' -f2- | xargs -r sudo rm -rf --
           "
+
+      # Off-VM backup settings for quantmail-backup.service (deploy/backup/RESTORE.md). Secrets go
+      # over SSH stdin, never on a command line or in the log. The file is rewritten atomically,
+      # root-owned 0600, so re-running the deploy leaves the same state.
+      # Gated on the repo variable QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' (set only after the R2
+      # tokens were rotated, see RESTORE.md). Until then the step is skipped and the secrets are not
+      # even mapped into its environment. Local nightly backups (timer above) stay enabled.
+      - name: Configure off-VM backup (Cloudflare R2) on OCI VM
+        if: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' }}
+        env:
+          SSH_KEY: ${{ secrets.QUANTMAIL_OCI_SSH_KEY || secrets.QUANT_OCI_SSH_KEY || secrets.QUANTZING_OCI_SSH_KEY }}
+          VM_IP: ${{ vars.QUANTMAIL_VM_IP || vars.QUANT_VM_IP || '137.23.44.221' }}
+          SSH_USER: ${{ vars.QUANTMAIL_SSH_USER || vars.QUANT_SSH_USER || 'ubuntu' }}
+          R2_ACCOUNT_ID: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTMAIL_R2_ACCOUNT_ID || '' }}
+          R2_ACCESS_KEY_ID: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTMAIL_R2_ACCESS_KEY_ID || '' }}
+          R2_SECRET_ACCESS_KEY: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTMAIL_R2_SECRET_ACCESS_KEY || '' }}
+          QUANTMAIL_BACKUP_R2_BUCKET: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTMAIL_BACKUP_R2_BUCKET || '' }}
+          QUANTMAIL_BACKUP_AGE_RECIPIENT: ${{ vars.QUANTMAIL_R2_ROTATION_CONFIRMED == 'true' && secrets.QUANTMAIL_BACKUP_AGE_RECIPIENT || '' }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [ -z "$SSH_KEY" ]; then
+            echo "Skipping backup configuration (QUANTMAIL_OCI_SSH_KEY is not configured)."
+            exit 0
+          fi
+          for v in R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY QUANTMAIL_BACKUP_R2_BUCKET QUANTMAIL_BACKUP_AGE_RECIPIENT; do
+            if [ -z "${!v:-}" ]; then
+              echo "Skipping backup configuration: the secret for $v is empty, so backups stay local only."
+              exit 0
+            fi
+            case "${!v}" in
+              *[!A-Za-z0-9._:/+=-]*) echo "ERROR: the secret for $v contains unsupported characters."; exit 1 ;;
+            esac
+          done
+
+          mkdir -p ~/.ssh
+          if [ ! -f ~/.ssh/quantmail_oci ]; then
+            printf '%s\n' "$SSH_KEY" > ~/.ssh/quantmail_oci
+            chmod 600 ~/.ssh/quantmail_oci
+          fi
+
+          printf 'R2_ACCOUNT_ID=%s\nR2_ACCESS_KEY_ID=%s\nR2_SECRET_ACCESS_KEY=%s\nQUANTMAIL_BACKUP_R2_BUCKET=%s\nQUANTMAIL_BACKUP_AGE_RECIPIENT=%s\n' \
+            "$R2_ACCOUNT_ID" "$R2_ACCESS_KEY_ID" "$R2_SECRET_ACCESS_KEY" "$QUANTMAIL_BACKUP_R2_BUCKET" "$QUANTMAIL_BACKUP_AGE_RECIPIENT" |
+            ssh -i ~/.ssh/quantmail_oci -o StrictHostKeyChecking=no "$SSH_USER@$VM_IP" '
+              set +x
+              set -eu
+              sudo install -d -m 0700 -o root -g root /etc/quantmail
+              tmp=$(sudo mktemp /etc/quantmail/.backup.env.XXXXXX)
+              sudo tee "$tmp" >/dev/null
+              sudo chown root:root "$tmp"
+              sudo chmod 0600 "$tmp"
+              sudo mv -f "$tmp" /etc/quantmail/backup.env
+              echo "Wrote /etc/quantmail/backup.env (root, 0600)."
+
+              missing=""
+              for t in sqlite3 zstd age; do
+                command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+              done
+              if [ -n "$missing" ] || ! command -v aws >/dev/null 2>&1; then
+                sudo apt-get update -qq
+              fi
+              if [ -n "$missing" ]; then
+                echo "Installing backup tools:$missing"
+                sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $missing
+              fi
+              if ! command -v aws >/dev/null 2>&1; then
+                echo "Installing AWS CLI for the R2 upload"
+                sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq awscli || sudo snap install aws-cli --classic
+              fi
+
+              sudo -u quant env PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin" \
+                bash /opt/quantmail/deploy/backup/quantmail-backup.sh check-deps
+            '

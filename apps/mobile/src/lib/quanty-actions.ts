@@ -28,10 +28,50 @@ export function reviewMeeting(fields: MeetingFields, timeZone: string | undefine
   return { title, start: start.toISOString(), end: new Date(start.getTime() + minutes * 60_000).toISOString(), timeZone };
 }
 
-export function meetingRequest({ title, start, end, timeZone }: MeetingEvent, id: number) {
+export interface MeetingAttendee { name?: string; email: string }
+
+/**
+ * Attendees are saved on the event. Nothing is sent: the server turns them into an editable invitation
+ * draft. Only validated, distinct addresses are forwarded, and no other field of `event` is.
+ */
+export function meetingRequest(
+  { title, start, end, timeZone }: MeetingEvent, id: number, attendees: MeetingAttendee[] = [], accountId?: string,
+) {
+  const people = meetingContacts(attendees, '').map(({ email, name }) => ({ email, ...(name ? { name } : {}) }));
   return {
     jsonrpc: '2.0', id, method: 'tools/call',
-    params: { name: 'calendar_create_event', arguments: { title, start, end, timeZone } },
+    params: {
+      name: 'calendar_create_event',
+      arguments: {
+        title, start, end, timeZone,
+        ...(people.length ? { attendees: people, invitationDraft: true, ...(accountId?.trim() ? { accountId: accountId.trim() } : {}) } : {}),
+      },
+    },
+  };
+}
+
+export interface MeetingResult {
+  eventId: string;
+  /** Set when the server saved an invitation draft. It was not sent. */
+  invitationDraftId?: string;
+  invitationDraftError?: string;
+}
+
+/** The event is confirmed by `meetingEventId`; the draft is reported separately so a draft failure never hides a saved event. */
+export function meetingResult(raw: unknown, id: number): MeetingResult {
+  const eventId = meetingEventId(raw, id);
+  const data = (raw as { result?: { structuredContent?: { invitationDraft?: unknown; invitationDraftError?: unknown } } })
+    .result?.structuredContent;
+  const draft = data?.invitationDraft as { draftId?: unknown; id?: unknown } | null | undefined;
+  const draftId = [draft?.draftId, draft?.id].find((value): value is string => typeof value === 'string' && !!value.trim());
+  const failure = data?.invitationDraftError as { message?: unknown } | null | undefined;
+  return {
+    eventId,
+    ...(draftId ? { invitationDraftId: draftId.trim() } : {}),
+    ...(!draftId && failure ? {
+      invitationDraftError: typeof failure.message === 'string' && failure.message.trim()
+        ? failure.message.trim() : 'The invitation draft could not be saved.',
+    } : {}),
   };
 }
 

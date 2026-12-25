@@ -347,6 +347,8 @@ describe('linked mailbox checkpoints', () => {
     expect(history[1]?.searchParams.get('pageToken')).toBe('history-tail');
     await engine.syncAccountLive(id, 'owner', { mailbox: 'Label_1', maxMessages: 1 });
     expect(requests.at(-2)?.searchParams.get('labelIds')).toBe('Label_1');
+    // Syncing another folder must not wipe the INBOX checkpoint.
+    expect(engine.getAccount(id)?.syncCursor.folderCursors?.INBOX?.historyId).toBe('106');
   });
 
   it('never moves the cursor past a failed fetch or an unacknowledged message; retries the old history', async () => {

@@ -23,6 +23,7 @@ import {
 import { getSessionToken } from '@/lib/api';
 import {
   chatWithQuanty,
+  draftToAddresses,
   type QuantyChatDraft,
   type QuantyIntent,
 } from '@/lib/api-ai';
@@ -322,7 +323,9 @@ function QuantyConversation({
   const addStoppedNote = useCallback(
     () => setTurns((cur) => [
       ...cur,
-      { id: nextQuantyTurnId(), role: 'assistant', content: 'Stopped. Nothing was changed.', error: true, stopped: true },
+      // Stop only ends this client's wait. The server may still finish the turn, so never
+      // promise cancellation or rollback here.
+      { id: nextQuantyTurnId(), role: 'assistant', content: 'Stopped waiting. Quanty may still finish this request.', error: true, stopped: true },
     ]),
     [setTurns],
   );
@@ -480,9 +483,10 @@ function QuantyConversation({
     if (savedDrafts[turnId]) return;
     void run(turnId, async (signal) => {
       setDraftErrors((cur) => ({ ...cur, [turnId]: '' }));
+      const to = draftToAddresses(draft);
       const outcome = await callMcpTool<{ draft?: unknown }>('mail_create_draft', {
         ...(accountId ? { accountId } : {}),
-        ...(draft.to ? { to: [draft.to] } : {}),
+        ...(to.length ? { to } : {}),
         subject: draft.subject, body: draft.body,
       });
       signal.throwIfAborted();
@@ -501,7 +505,7 @@ function QuantyConversation({
       ))}
     </nav>
   );
-  const cardProps = { actions, accountId, onWorkspaceChanged, onClose, onOpenFolder };
+  const cardProps = { actions, accountId, onWorkspaceChanged, onClose, onOpenFolder, onOpenCompose };
 
   const panel = (
       <div
@@ -803,8 +807,9 @@ function QuantyConversation({
                               className="qm-chat-pill-btn primary"
                               disabled={busy}
                               onClick={() => {
+                                const to = draftToAddresses(turn.draft!);
                                 onOpenCompose({
-                                  ...(turn.draft!.to ? { to: [turn.draft!.to] } : {}),
+                                  ...(to.length ? { to } : {}),
                                   subject: turn.draft!.subject,
                                   body: turn.draft!.body,
                                 });
@@ -940,7 +945,7 @@ function QuantyConversation({
                     <span className="qm-thinking-dot" aria-hidden />
                     <span className="qm-thinking-dot" aria-hidden />
                     <span className="qm-thinking-dot" aria-hidden />
-                    <span>Checking your workspace…</span>
+                    <span>Working on your request…</span>
                     <button type="button" className="btn sm qm-quanty-stop-inline" onClick={stopChat}>Stop</button>
                   </div>
                 </div>

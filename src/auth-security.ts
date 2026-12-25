@@ -314,7 +314,8 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
   /** One counter per account however it is typed: "Alice", "@alice" and "alice@quantmail.in" match. */
   const identifierKey = (identifier: string): string =>
     digest(`id:${identifier.trim().toLowerCase().replace(/^@/, '').replace(/@quantmail\.in$/, '').slice(0, 320)}`).slice(0, 32);
-  const clientKey = (req: IncomingMessage): string => createHash('sha256').update(deps.clientKey(req)).digest('base64url').slice(0, 32);
+  /** Keyed with the session secret so a leaked counter row cannot be reversed to an IP by brute-forcing the IPv4 space. */
+  const clientKey = (req: IncomingMessage): string => digest(`ip:${deps.clientKey(req)}`).slice(0, 32);
   const resetHash = (requestId: string, ownerId: string, code: string): string => digest(`reset:${requestId}:${ownerId}:${code}`);
 
   const sendError = (res: ServerResponse, status: number, code: string, message: string): void =>

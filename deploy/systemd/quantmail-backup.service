@@ -1,0 +1,29 @@
+[Unit]
+Description=QuantMail nightly SQLite backup
+Documentation=file:///opt/quantmail/deploy/backup/RESTORE.md
+After=local-fs.target network-online.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/quantmail
+
+[Service]
+Type=oneshot
+User=quant
+Group=quant
+UMask=0077
+Environment=QUANTMAIL_DATA_DIR=/var/lib/quantmail
+Environment=HOME=/var/lib/quantmail
+# /snap/bin covers an AWS CLI installed as a snap on Ubuntu releases without the awscli package.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin
+# Optional off-VM (Cloudflare R2) settings. Root-owned, mode 0600; systemd reads it before dropping
+# to the quant user. The leading "-" means a missing file just turns the upload off.
+EnvironmentFile=-/etc/quantmail/backup.env
+ExecStart=/bin/bash /opt/quantmail/deploy/backup/quantmail-backup.sh run
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+TimeoutStartSec=2h
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/quantmail

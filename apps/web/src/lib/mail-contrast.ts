@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Pure colour helpers for the message reader. Mail HTML is authored against its own backdrop
  * (often a background image or a dark wrapper). When that backdrop is blocked or replaced by the
  * reader's canvas, light text can land on a light page. These helpers pick a readable text colour
@@ -111,3 +111,104 @@ export function readableTextColor(text: Rgba, backdrop: Rgba): string | null {
   return contrastRatio(dark, page) >= contrastRatio(light, page) ? MAIL_INK : MAIL_PAPER;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Dark reading mode: map a mail authored for white paper to dark.     */
+/* ------------------------------------------------------------------ */
+
+export interface Hsl {
+  h: number;
+  s: number;
+  l: number;
+}
+
+/** Canvas, text and link colours of the dark reading surface (close to Gmail's dark message view). */
+export const DARK_CANVAS = '#131314';
+export const DARK_INK = '#e8eaed';
+export const DARK_LINK = '#8ab4f8';
+export const DARK_QUOTE_RULE = '#444746';
+export const DARK_QUOTE_TEXT = '#9aa0a6';
+
+/** The reader is dark unless the user chose the light theme explicitly (system and dark both render dark). */
+export function isDarkThemeAttribute(attr: string | null | undefined): boolean {
+  return attr !== 'light';
+}
+
+export function rgbToHsl(color: Rgba): Hsl {
+  const r = color.r / 255;
+  const g = color.g / 255;
+  const b = color.b / 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l };
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h: number;
+  if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+  else if (max === g) h = (b - r) / d + 2;
+  else h = (r - g) / d + 4;
+  return { h: h * 60, s, l };
+}
+
+export function hslToRgb(color: Hsl, a = 1): Rgba {
+  const { h, s, l } = color;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const hp = (((h % 360) + 360) % 360) / 60;
+  const x = c * (1 - Math.abs((hp % 2) - 1));
+  let r1 = 0;
+  let g1 = 0;
+  let b1 = 0;
+  if (hp < 1) [r1, g1, b1] = [c, x, 0];
+  else if (hp < 2) [r1, g1, b1] = [x, c, 0];
+  else if (hp < 3) [r1, g1, b1] = [0, c, x];
+  else if (hp < 4) [r1, g1, b1] = [0, x, c];
+  else if (hp < 5) [r1, g1, b1] = [x, 0, c];
+  else [r1, g1, b1] = [c, 0, x];
+  const m = l - c / 2;
+  return { r: (r1 + m) * 255, g: (g1 + m) * 255, b: (b1 + m) * 255, a };
+}
+
+export function toHex(color: Rgba): string {
+  const part = (value: number): string => Math.round(clamp255(value)).toString(16).padStart(2, '0');
+  return `#${part(color.r)}${part(color.g)}${part(color.b)}`;
+}
+
+function toCssColor(color: Rgba): string {
+  if (color.a >= 1) return toHex(color);
+  const part = (value: number): number => Math.round(clamp255(value));
+  return `rgba(${part(color.r)}, ${part(color.g)}, ${part(color.b)}, ${Math.round(color.a * 1000) / 1000})`;
+}
+
+/**
+ * Dark equivalent of a background painted by the mail, or null to leave it alone.
+ * White, grey and pastel panels turn dark with their hue kept faintly. Dark backgrounds and
+ * saturated mid-tone brand colours (buttons, banners) are kept as the sender designed them.
+ */
+export function darkBackgroundFor(bg: Rgba): string | null {
+  if (bg.a < 0.05) return null;
+  const { h, s, l } = rgbToHsl(bg);
+  const lightPanel = l >= 0.8 || (l >= 0.5 && s < 0.4);
+  if (!lightPanel) return null;
+  return toCssColor(hslToRgb({ h, s: Math.min(s * 0.6, 0.35), l: 0.08 + (1 - l) * 0.7 }, bg.a));
+}
+
+/**
+ * Readable replacement for text on `backdrop` in the dark reader, or null when it already reads.
+ * Neutral text is lightness-inverted so hierarchy survives (dark grey becomes light grey). Coloured
+ * text such as links keeps its hue and gets lighter. Text on a very dark backdrop needs AA (4.5:1);
+ * on brand-coloured backdrops the author's own pairing is trusted down to 3:1.
+ */
+export function darkTextFor(text: Rgba, backdrop: Rgba): string | null {
+  const page = composite(backdrop, { r: 255, g: 255, b: 255, a: 1 });
+  const ink = composite(text, page);
+  const need = relativeLuminance(page) < 0.05 ? 4.5 : MIN_TEXT_CONTRAST;
+  if (contrastRatio(ink, page) >= need) return null;
+  const { h, s, l } = rgbToHsl(ink);
+  const candidate =
+    s < 0.3
+      ? hslToRgb({ h, s, l: Math.min(0.93, Math.max(0.62, 1 - l + 0.05)) })
+      : hslToRgb({ h, s: Math.min(s, 0.8), l: 0.75 });
+  if (contrastRatio(candidate, page) >= need) return toHex(candidate);
+  return relativeLuminance(page) < 0.4 ? DARK_INK : MAIL_INK;
+}

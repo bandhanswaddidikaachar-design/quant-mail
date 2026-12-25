@@ -5449,3 +5449,38 @@ a:hover {
     display: grid;
   }
 }
+
+/* QM-UX (audit ux-2): at phone width the Quanty tone strip wraps instead of pushing 'Custom' past the viewport, and follow-up chips wrap their text inside the viewport. */
+@media (max-width: 767px) {
+  .qm-ai-toolbar {
+    flex-wrap: wrap !important;
+    overflow-x: visible;
+  }
+
+  .qm-chat-followups,
+  .qm-quanty-shortcuts {
+    min-width: 0;
+  }
+
+  .qm-chat-followup-chip {
+    max-width: 100%;
+    white-space: normal;
+    text-align: left;
+    overflow-wrap: anywhere;
+  }
+}
+
+
+/* QM-UX: the Quanty shortcut grid is two columns; let each column shrink so the second chip stays inside 390px. */
+@media (max-width: 767px) {
+  .qm-quanty-shortcuts {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .qm-quanty-shortcuts .qm-chat-followup-chip {
+    min-width: 0;
+    width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+

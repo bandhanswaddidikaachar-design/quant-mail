@@ -10,6 +10,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock3,
+  FileText,
   Flag,
   FolderInput,
   Inbox,
@@ -24,6 +25,7 @@ import {
   RefreshCw,
   Search,
   SearchX,
+  Send,
   ShieldAlert,
   SquarePen,
   ShieldCheck,
@@ -63,6 +65,7 @@ import { dateGroupHeaders } from '@/lib/date-groups';
 import { compactCount, nextRowIndex, rovingTabIndex, tabKeyTarget } from '@/lib/list-focus';
 import { searchChipClearLabel, searchChipText } from '@/lib/search-chip';
 import { previewWithoutLinkQueries } from '@/lib/snippet-links';
+import { updatedLabel } from '@/lib/updated-label';
 import type { MailChipId } from '@/lib/mail-header';
 import { snoozeUndoGroups } from '@/lib/snooze-undo';
 import { undoGroupsFor } from '@/lib/mail-undo';
@@ -228,6 +231,49 @@ function SwipePreview({ action, thread, ready, offset }: {
       <span>{label}</span>
     </div>
   );
+}
+
+/** Icons for the phone Quick views chips, matching the native Inbox (envelope, star, document, plane). */
+const CHIP_ICONS: Record<MailChipId, typeof Inbox> = {
+  INBOX: Inbox,
+  UNREAD: Mail,
+  STARRED: Star,
+  DRAFTS: FileText,
+  SENT: Send,
+};
+
+function MailChipIcon({ id }: { id: MailChipId }) {
+  const Icon = CHIP_ICONS[id];
+  return <Icon size={18} aria-hidden />;
+}
+
+/**
+ * Leading icon of the phone header title, by list subtitle (MailApp `listSubtitle`: a folder `short`
+ * name, or 'label' / 'view' / 'category' / 'all folders'). The folder glyphs are the ones the folder
+ * tree uses (MailApp FOLDERS). Decorative: the h1 carries the name.
+ */
+const FOLDER_TITLE_ICONS: Record<string, typeof Inbox> = {
+  inbox: Inbox,
+  flagged: Flag,
+  sent: Send,
+  drafts: FileText,
+  snoozed: Clock3,
+  archive: Archive,
+  spam: ShieldAlert,
+  trash: Trash2,
+  label: Tag,
+  view: ListFilter,
+  category: Tag,
+  'all folders': Search,
+};
+
+export function folderTitleIcon(subtitle: string): typeof Inbox {
+  return FOLDER_TITLE_ICONS[subtitle.toLowerCase()] ?? Mail;
+}
+
+function FolderTitleIcon({ folder }: { folder: string }) {
+  const Icon = folderTitleIcon(folder);
+  return <Icon size={22} className="mail-phone-title-icon" aria-hidden />;
 }
 
 function sameLabels(a: string[] | undefined, b: string[] | undefined): boolean {
@@ -510,6 +556,19 @@ export default function MailList({
   const refreshInFlight = useRef(false);
   const syncing = loading || refreshing || refreshPending;
   const listError = error || (refreshFailed ? 'Could not refresh this list.' : null);
+
+  // "Updated ..." under the phone header: when this list last finished loading without an error.
+  const hasPhoneHeader = Boolean(phoneHeader);
+  const [updatedAt, setUpdatedAt] = useState<number | null>(null);
+  const [clock, setClock] = useState(() => Date.now());
+  useEffect(() => {
+    if (!syncing && !listError) setUpdatedAt(Date.now());
+  }, [syncing, listError, threads]);
+  useEffect(() => {
+    if (!hasPhoneHeader) return;
+    const timer = window.setInterval(() => setClock(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasPhoneHeader]);
   const sides = resolveSwipePreferences({ swipeLeft, swipeRight, swipeActions });
 
   const refresh = useCallback(async () => {
@@ -1923,16 +1982,23 @@ export default function MailList({
                       {phoneHeader.avatarLabel}
                     </button>
                     <div className="mail-phone-title">
-                      <h1 className="mail-phone-title-text">{title}</h1>
-                      <button
-                        type="button"
-                        className="mail-phone-folders"
-                        onClick={phoneHeader.onOpenFolders}
-                        aria-label={phoneHeader.account ? `Open folders. ${phoneHeader.account}` : 'Open folders'}
-                      >
-                        {phoneHeader.account ? <span className="mail-phone-account">{phoneHeader.account}</span> : null}
-                        <ChevronDown size={14} aria-hidden />
-                      </button>
+                      <div className="mail-phone-title-row">
+                        <FolderTitleIcon folder={subtitle} />
+                        <h1 className="mail-phone-title-text">{title}</h1>
+                        <button
+                          type="button"
+                          className="mail-phone-folders"
+                          onClick={phoneHeader.onOpenFolders}
+                          aria-label="Open folders"
+                        >
+                          <ChevronDown size={18} aria-hidden />
+                        </button>
+                      </div>
+                      {phoneHeader.account || updatedLabel(updatedAt, clock, syncing) ? (
+                        <span className="mail-phone-account">
+                          {[phoneHeader.account, updatedLabel(updatedAt, clock, syncing)].filter(Boolean).join(' \u00b7 ')}
+                        </span>
+                      ) : null}
                     </div>
                     <button
                       type="button"
@@ -2016,6 +2082,7 @@ export default function MailList({
                       aria-pressed={phoneHeader.activeChip === chip.id}
                       onClick={() => phoneHeader.onChip(chip.id)}
                     >
+                      <MailChipIcon id={chip.id} />
                       {chip.label}
                     </button>
                   ))}
@@ -2483,7 +2550,8 @@ export default function MailList({
                       void toggleThreadStar(thread);
                     }}
                   >
-                    <Star size={15} fill={thread.flagged ? 'currentColor' : 'none'} aria-hidden />
+                    <Star size={15} fill={thread.flagged ? 'currentColor' : 'none'} className="thread-star-star" aria-hidden />
+                    <Flag size={22} fill={thread.flagged ? 'currentColor' : 'none'} className="thread-star-flag" aria-hidden />
                   </button>
                 </div>
                 </div>

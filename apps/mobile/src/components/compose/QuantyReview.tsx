@@ -252,10 +252,13 @@ export function MeetingReview({ accountId, sources, onEvent, onCompose }: {
     setError('');
     setBusy(true);
     try {
-      const id = await createQuantyMeeting(event);
-      setCreated({ id, start: event.start, timeZone: event.timeZone });
+      const made = await createQuantyMeeting(event, contact ? [contact] : [], accountId);
+      setCreated({ id: made.eventId, start: event.start, timeZone: event.timeZone });
       setPicking(false);
       setBody(`Can we meet for ${event.title} on ${fields.date} at ${fields.time} (${event.timeZone}) for ${fields.duration} minutes?`);
+      // The server saved the attendee on the event and wrote an editable draft. Nothing was sent.
+      if (made.invitationDraftId) setDraftId(made.invitationDraftId);
+      else if (made.invitationDraftError) setError(`Event saved. ${made.invitationDraftError} Save the invitation draft below.`);
       notifyCalendarChanged();
     } catch {
       setError('Could not confirm this event. Check your calendar before trying again.');
@@ -289,7 +292,7 @@ export function MeetingReview({ accountId, sources, onEvent, onCompose }: {
   );
   return (
     <View style={styles.card}>
-      <Text style={styles.title}>{created ? 'Event created · Only on your calendar' : 'Review meeting'}</Text>
+      <Text style={styles.title}>{created ? (contact && draftId ? 'Event created · Invitation not sent' : 'Event created · Only on your calendar') : 'Review meeting'}</Text>
       {created ? (
         <>
           <Text style={styles.label}>{fields.title} · {fields.date} {fields.time} ({created.timeZone}) · {fields.duration} min</Text>
@@ -306,7 +309,7 @@ export function MeetingReview({ accountId, sources, onEvent, onCompose }: {
             : <Text style={styles.note}>Enter a title, valid date, time and duration.</Text>}
         </>
       )}
-      <Text style={styles.note}>No invitations are sent. A contact is only used for an optional email draft.</Text>
+      <Text style={styles.note}>No invitations are sent. A chosen contact is saved as an attendee and gets an editable email draft that you review and send yourself.</Text>
       {draftId ? (
         <>
           <Text style={styles.label} accessibilityLiveRegion="polite">Invitation saved to Drafts. Not sent.</Text>
@@ -318,7 +321,7 @@ export function MeetingReview({ accountId, sources, onEvent, onCompose }: {
             <Text style={styles.link}>{picking ? 'Close contact picker' : contact ? `To: ${contact.email} · Change` : 'Choose a contact (optional)'}</Text>
           </TouchableOpacity>
           {picking ? <ContactPicker sources={sources} onPick={(c) => { setContact(c); setPicking(false); }} /> : null}
-          {!created ? <Action label={busy ? 'Creating…' : 'Create event for me only'} disabled={busy || !event} onPress={create} />
+          {!created ? <Action label={busy ? 'Creating…' : contact ? 'Create event and invitation draft' : 'Create event for me only'} disabled={busy || !event} onPress={create} />
             : contact && !picking ? (
               <>
                 <TextInput multiline value={body} editable={!busy} style={[styles.field, styles.invitation]} onChangeText={setBody}

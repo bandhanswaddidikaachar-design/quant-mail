@@ -7,6 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from './sqlite-pragmas.js';
 import { RouteError, badRequest, decodeSegment, notFound, type DomainRoutes, type RouteContext } from './route-context.js';
 import { isValidEmail } from './people-engine.js';
 import {
@@ -366,7 +367,7 @@ export class MailRulesStore {
     this.db = new DatabaseSync(path);
     this.clock = options.now ?? (() => new Date());
     this.db.exec('PRAGMA foreign_keys = ON;');
-    if (path !== ':memory:') this.db.exec('PRAGMA journal_mode = WAL;');
+    configureSqliteConnection(this.db, path);
     this.db.exec(SCHEMA_SQL);
   }
 

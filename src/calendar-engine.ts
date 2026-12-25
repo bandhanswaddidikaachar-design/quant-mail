@@ -9,6 +9,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from './sqlite-pragmas.js';
 import { RouteError } from './route-context.js';
 import type { ParsedIcsEvent } from './ics.js';
 
@@ -950,10 +951,7 @@ export class CalendarStore {
     this.db = new DatabaseSync(path);
     this.clock = options.now ?? (() => new Date());
     this.exportLimit = options.exportLimit !== undefined && options.exportLimit > 0 ? options.exportLimit : EXPORT_LIMIT;
-    if (path !== ':memory:') {
-      this.db.exec('PRAGMA journal_mode = WAL;');
-      this.db.exec('PRAGMA busy_timeout = 5000;');
-    }
+    configureSqliteConnection(this.db, path);
     this.db.exec(SCHEMA_SQL);
   }
 

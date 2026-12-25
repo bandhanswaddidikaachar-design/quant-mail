@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
+import { configureSqliteConnection } from './sqlite-pragmas.js';
 
 /**
  * QuantMail built-in persistence layer.
@@ -142,7 +143,30 @@ export interface SqliteThreadQueryFilters {
   /** ISO timestamp; last_message_at < before. */
   before?: string;
   limit?: number;
+  /** Legacy OFFSET paging. Ignored when `cursor` is set. */
   offset?: number;
+  /** Opaque keyset cursor from a previous `listThreadsPage` call (`nextCursor`). */
+  cursor?: string;
+}
+
+export interface SqliteThreadPage {
+  threads: SqliteThreadRecord[];
+  /** Pass back as `cursor` for the next page; null when there are no more rows. */
+  nextCursor: string | null;
+}
+
+export interface SqliteMessagePageOptions {
+  /** Page size, 1..1000 (default 200). */
+  limit?: number;
+  /** Opaque cursor from a previous `listMessagesByThreadPage` call; returns the next older page. */
+  cursor?: string;
+}
+
+export interface SqliteMessagePage {
+  /** Oldest first (newest last), like `listMessagesByThread`. */
+  messages: SqliteMessageRecord[];
+  /** Cursor for the next older page; null when the oldest message is included. */
+  nextCursor: string | null;
 }
 
 export type SqliteThreadReportReason = 'SPAM' | 'PHISHING' | 'ABUSE' | 'OTHER';
@@ -192,6 +216,10 @@ export interface SqliteMessageRecord {
   htmlBody?: string | null;
   attachments: unknown;
   phishingSignals: unknown;
+  /** Provider's own message id (Gmail id, Graph id, IMAP uid key). NULL for mail that did not come from a linked account sync. */
+  providerMessageId?: string | null;
+  /** Set when the provider reports the message deleted or removed. Hidden from listings, never hard-deleted. */
+  removedAt?: string | null;
   /** Full phishing scan report (JSON). When omitted on upsert, the stored value is kept. */
   phishing?: unknown;
   /** Classification result (JSON). When omitted on upsert, the stored value is kept. */
@@ -765,6 +793,84 @@ function toFtsQuery(query: string): string {
   return tokens.map((token) => `"${token.replace(/"/g, '""')}"`).join(' ');
 }
 
+/** Default and maximum page sizes for messages in one thread. */
+export const DEFAULT_THREAD_MESSAGE_LIMIT = 200;
+const MAX_THREAD_MESSAGE_LIMIT = 1_000;
+
+/**
+ * Composite indexes for the hot read paths, verified with EXPLAIN QUERY PLAN.
+ * Applied after the column migrations because they cover `pinned`, which older
+ * databases only gain through ALTER TABLE. IF NOT EXISTS makes them safe to run
+ * on every open of an existing database.
+ */
+export const HOT_PATH_INDEXES: ReadonlyArray<{ name: string; sql: string }> = [
+  // Thread list per folder, keyset order (pinned, last_message_at, thread_id), no temp sort.
+  {
+    name: 'idx_threads_owner_folder_keyset',
+    sql: 'CREATE INDEX IF NOT EXISTS idx_threads_owner_folder_keyset ON threads(owner_id, folder, pinned DESC, last_message_at DESC, thread_id DESC)',
+  },
+  // Thread list across folders (search with excludeFolders, mentions, owner hydration).
+  {
+    name: 'idx_threads_owner_keyset',
+    sql: 'CREATE INDEX IF NOT EXISTS idx_threads_owner_keyset ON threads(owner_id, pinned DESC, last_message_at DESC, thread_id DESC)',
+  },
+  // Unread count per folder becomes a covering index range count.
+  {
+    name: 'idx_threads_owner_folder_unread',
+    sql: 'CREATE INDEX IF NOT EXISTS idx_threads_owner_folder_unread ON threads(owner_id, folder, unread)',
+  },
+  // Messages by thread with the id tie-breaker used by keyset paging.
+  {
+    name: 'idx_messages_thread_keyset',
+    sql: 'CREATE INDEX IF NOT EXISTS idx_messages_thread_keyset ON messages(thread_id, sent_at, id)',
+  },
+];
+
+interface ThreadCursor {
+  pinned: number;
+  lastMessageAt: string;
+  threadId: string;
+}
+
+interface MessageCursor {
+  sentAt: string;
+  id: string;
+}
+
+function encodeCursor(kind: 't' | 'm', parts: Array<string | number>): string {
+  return Buffer.from(JSON.stringify({ v: 1, k: kind, p: parts }), 'utf8').toString('base64url');
+}
+
+function decodeCursorParts(kind: 't' | 'm', cursor: string): unknown[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+  } catch {
+    throw new SqliteStoreError('INVALID_CURSOR', 'Cursor is malformed');
+  }
+  const record = parsed as { v?: unknown; k?: unknown; p?: unknown } | null;
+  if (!record || record.v !== 1 || record.k !== kind || !Array.isArray(record.p)) {
+    throw new SqliteStoreError('INVALID_CURSOR', 'Cursor is malformed');
+  }
+  return record.p;
+}
+
+function decodeThreadCursor(cursor: string): ThreadCursor {
+  const [pinned, lastMessageAt, threadId] = decodeCursorParts('t', cursor);
+  if ((pinned !== 0 && pinned !== 1) || typeof lastMessageAt !== 'string' || typeof threadId !== 'string') {
+    throw new SqliteStoreError('INVALID_CURSOR', 'Cursor is malformed');
+  }
+  return { pinned, lastMessageAt, threadId };
+}
+
+function decodeMessageCursor(cursor: string): MessageCursor {
+  const [sentAt, id] = decodeCursorParts('m', cursor);
+  if (typeof sentAt !== 'string' || typeof id !== 'string') {
+    throw new SqliteStoreError('INVALID_CURSOR', 'Cursor is malformed');
+  }
+  return { sentAt, id };
+}
+
 function clamp(value: number | undefined, min: number, max: number, fallback: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
   return Math.min(max, Math.max(min, Math.floor(value)));
@@ -781,12 +887,11 @@ export class SqliteMailStore {
     this.path = config.path ?? config.filename ?? ':memory:';
     this.db = new DatabaseSync(this.path);
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec(`PRAGMA busy_timeout = ${clamp(config.busyTimeoutMs, 0, 600_000, 5_000)};`);
-    // WAL is a no-op for :memory: databases but required for persistent files.
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA synchronous = NORMAL;');
+    // busy_timeout, then WAL + synchronous=NORMAL for persistent files (no-ops for :memory:).
+    configureSqliteConnection(this.db, this.path, { busyTimeoutMs: clamp(config.busyTimeoutMs, 0, 600_000, 5_000) });
     this.db.exec(SCHEMA_SQL);
     this.applyColumnMigrations();
+    this.applyIndexMigrations();
     this.fts5Available = this.initializeFts5(config.enableFts5 !== false);
   }
 
@@ -802,6 +907,18 @@ export class SqliteMailStore {
     // Attachment metadata/content for drafts and scheduled sends, so restored jobs send what the user composed.
     this.addColumnIfMissing('drafts', 'attachments_json', 'TEXT');
     this.addColumnIfMissing('scheduled_sends', 'attachments_json', 'TEXT');
+    // Provider message identity for linked-account sync (NULL = unknown, pre-migration rows).
+    // removed_at marks provider-side deletions; rows are hidden, never hard-deleted.
+    this.addColumnIfMissing('messages', 'provider_message_id', 'TEXT');
+    this.addColumnIfMissing('messages', 'removed_at', 'TEXT');
+    this.db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_messages_provider_id ON messages(owner_id, account_id, provider_message_id)',
+    );
+  }
+
+  /** Additive, idempotent index migrations for the hot read paths (see HOT_PATH_INDEXES). */
+  private applyIndexMigrations(): void {
+    for (const index of HOT_PATH_INDEXES) this.db.exec(index.sql);
   }
 
   private addColumnIfMissing(table: string, column: string, definition: string): void {
@@ -859,7 +976,9 @@ export class SqliteMailStore {
   upsertAccount(account: SqliteAccountRecord): void {
     const createdAt = account.createdAt || nowIso();
     const updatedAt = account.updatedAt || createdAt;
-    const result = this.db
+    let result: { changes: number | bigint };
+    try {
+      result = this.db
       .prepare(
         `INSERT INTO accounts (account_id, owner_id, provider, email, display_name, encrypted_credentials_json,
            aliases_json, status, sync_cursor_json, created_at, updated_at)
@@ -884,9 +1003,16 @@ export class SqliteMailStore {
         JSON.stringify(account.aliases ?? []),
         account.status ?? 'CONNECTED',
         JSON.stringify(account.syncCursor ?? {}),
-        createdAt,
-        updatedAt,
-      );
+          createdAt,
+          updatedAt,
+        );
+    } catch (err: unknown) {
+      // Another accountId already holds this owner's address: UNIQUE(owner_id, email).
+      if (err instanceof Error && err.message.includes('UNIQUE constraint failed')) {
+        throw new SqliteStoreError('ACCOUNT_CONFLICT', 'Mailbox is already linked under another account');
+      }
+      throw err;
+    }
     if (!result.changes) throw new SqliteStoreError('ACCOUNT_CONFLICT', 'Account identity cannot be changed');
   }
 
@@ -984,15 +1110,42 @@ export class SqliteMailStore {
     return row ? rowToThread(row) : null;
   }
 
+  /**
+   * Threads ordered by (pinned DESC, last_message_at DESC, thread_id DESC).
+   * With `cursor` this is keyset paging; without it the legacy `offset` applies.
+   */
   listThreads(filters: SqliteThreadQueryFilters = {}): SqliteThreadRecord[] {
+    return this.listThreadsPage(filters).threads;
+  }
+
+  /**
+   * Keyset-paged thread list. Pass `nextCursor` back as `filters.cursor` with the
+   * same filters to get the next page. Ties on last_message_at are broken by
+   * thread_id, so rows are never skipped or repeated, and threads inserted with a
+   * newer timestamp while paging land before the cursor instead of shifting pages.
+   */
+  listThreadsPage(filters: SqliteThreadQueryFilters = {}): SqliteThreadPage {
     const { where, params } = this.buildThreadWhere(filters);
     const limit = clamp(filters.limit, 1, 1_000, 50);
-    const offset = clamp(filters.offset, 0, 1_000_000, 0);
-    const hasAttachmentsColumn = `EXISTS (SELECT 1 FROM messages ma WHERE ma.thread_id = threads.thread_id
+    let offset = clamp(filters.offset, 0, 1_000_000, 0);
+    if (filters.cursor) {
+      const after = decodeThreadCursor(filters.cursor);
+      where.push('(pinned, last_message_at, thread_id) < (?, ?, ?)');
+      params.push(after.pinned, after.lastMessageAt, after.threadId);
+      offset = 0;
+    }
+    const hasAttachmentsColumn = `EXISTS (SELECT 1 FROM messages ma WHERE ma.thread_id = threads.thread_id AND ma.removed_at IS NULL
            AND (CASE WHEN json_valid(ma.attachments_json) THEN json_array_length(ma.attachments_json) ELSE 0 END) > 0) AS has_attachments`;
-    const sql = `SELECT threads.*, ${hasAttachmentsColumn} FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY pinned DESC, last_message_at DESC LIMIT ? OFFSET ?`;
-    const rows = this.db.prepare(sql).all(...params, limit, offset) as Row[];
-    return rows.map(rowToThread);
+    const sql = `SELECT threads.*, ${hasAttachmentsColumn} FROM threads ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY pinned DESC, last_message_at DESC, thread_id DESC LIMIT ? OFFSET ?`;
+    const rows = this.db.prepare(sql).all(...params, limit + 1, offset) as Row[];
+    const hasMore = rows.length > limit;
+    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const last = pageRows[pageRows.length - 1];
+    const nextCursor =
+      hasMore && last
+        ? encodeCursor('t', [toNumber(last.pinned) ? 1 : 0, toText(last.last_message_at), toText(last.thread_id)])
+        : null;
+    return { threads: pageRows.map(rowToThread), nextCursor };
   }
 
   /** Every persisted thread across all owners (boot hydration; not capped). */
@@ -1136,7 +1289,7 @@ export class SqliteMailStore {
     }
     if (typeof filters.hasAttachments === 'boolean') {
       where.push(
-        `${filters.hasAttachments ? '' : 'NOT '}EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id
+        `${filters.hasAttachments ? '' : 'NOT '}EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND m.removed_at IS NULL
            AND json_array_length(m.attachments_json) > 0)`,
       );
     }
@@ -1147,14 +1300,14 @@ export class SqliteMailStore {
       const terms = filters.mentions.map((t) => t.trim().toLowerCase()).filter((t) => t.length > 0);
       if (terms.length > 0) {
         const clauses = terms.map(() => `lower(m.body_text) LIKE ? ESCAPE '\\'`).join(' OR ');
-        where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND (${clauses}))`);
+        where.push(`EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND m.removed_at IS NULL AND (${clauses}))`);
         for (const term of terms) params.push(likePattern(term));
       }
     }
     if (filters.from && filters.from.trim()) {
       const like = likePattern(filters.from.trim().toLowerCase());
       where.push(
-        `(lower(primary_sender) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id
+        `(lower(primary_sender) LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM messages m WHERE m.thread_id = threads.thread_id AND m.removed_at IS NULL
            AND (lower(m.from_address) LIKE ? ESCAPE '\\' OR lower(COALESCE(m.from_name, '')) LIKE ? ESCAPE '\\')))`,
       );
       params.push(like, like, like);
@@ -1207,11 +1360,12 @@ export class SqliteMailStore {
         `INSERT INTO messages (id, thread_id, owner_id, account_id, rfc_message_id, in_reply_to,
            references_json, from_address, from_name, to_addresses_json, cc_addresses_json, reply_to_json,
            subject, body_text, body_html, attachments_json, phishing_signals_json, folder, category, focus,
-           unread, sent_at, created_at, updated_at, phishing_json, classification_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           unread, sent_at, created_at, updated_at, phishing_json, classification_json, provider_message_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            phishing_json = COALESCE(excluded.phishing_json, messages.phishing_json),
            classification_json = COALESCE(excluded.classification_json, messages.classification_json),
+           provider_message_id = COALESCE(excluded.provider_message_id, messages.provider_message_id),
            thread_id = excluded.thread_id,
            owner_id = excluded.owner_id,
            account_id = excluded.account_id,
@@ -1262,7 +1416,39 @@ export class SqliteMailStore {
         updatedAt,
         message.phishing === undefined ? null : jsonText(message.phishing, 'null'),
         message.classification === undefined ? null : jsonText(message.classification, 'null'),
+        message.providerMessageId ?? null,
       );
+  }
+
+  /**
+   * Owner- and account-scoped lookup by the provider's own id. Returns the live row (not removed)
+   * or null. Never crosses owners or accounts, even when the provider id is the same.
+   */
+  findMessageByProviderId(ownerId: string, accountId: string, providerMessageId: string): SqliteMessageRecord | null {
+    const row = this.db
+      .prepare(
+        'SELECT * FROM messages WHERE owner_id = ? AND account_id = ? AND provider_message_id = ? AND removed_at IS NULL LIMIT 1',
+      )
+      .get(ownerId, accountId, providerMessageId) as Row | undefined;
+    return row ? rowToMessage(row) : null;
+  }
+
+  /**
+   * Marks the matching live message removed (hidden from listings). Scoped to owner + account +
+   * provider id. Never deletes the row. Returns true when a live row was marked.
+   */
+  markMessageRemovedByProviderId(
+    ownerId: string,
+    accountId: string,
+    providerMessageId: string,
+    removedAt: string,
+  ): boolean {
+    const result = this.db
+      .prepare(
+        'UPDATE messages SET removed_at = ? WHERE owner_id = ? AND account_id = ? AND provider_message_id = ? AND removed_at IS NULL',
+      )
+      .run(removedAt, ownerId, accountId, providerMessageId) as { changes?: number | bigint };
+    return Number(result.changes ?? 0) > 0;
   }
 
   getMessage(id: string): SqliteMessageRecord | null {
@@ -1293,9 +1479,47 @@ export class SqliteMailStore {
     return row ? toText(row.owner_id) : null;
   }
 
-  listMessagesByThread(threadId: string): SqliteMessageRecord[] {
+  /**
+   * Messages of a thread, oldest first. Without options this returns every
+   * message, as it always has. Passing `limit` and/or `cursor` opts into the
+   * paged read (`listMessagesByThreadPage`, default 200 newest).
+   */
+  listMessagesByThread(threadId: string, options?: SqliteMessagePageOptions): SqliteMessageRecord[] {
+    if (options && (options.limit !== undefined || options.cursor)) {
+      return this.listMessagesByThreadPage(threadId, options).messages;
+    }
+    return this.listAllMessagesByThread(threadId);
+  }
+
+  /**
+   * Keyset page of a thread's messages ordered by (sent_at, id). The first page
+   * holds the newest messages; `nextCursor` walks toward older ones. Messages
+   * that arrive while paging are newer than every cursor, so they never shift
+   * or repeat rows on later pages.
+   */
+  listMessagesByThreadPage(threadId: string, options: SqliteMessagePageOptions = {}): SqliteMessagePage {
+    const limit = clamp(options.limit, 1, MAX_THREAD_MESSAGE_LIMIT, DEFAULT_THREAD_MESSAGE_LIMIT);
+    const where = ['thread_id = ?', 'removed_at IS NULL'];
+    const params: SqlParam[] = [threadId];
+    if (options.cursor) {
+      const before = decodeMessageCursor(options.cursor);
+      where.push('(sent_at, id) < (?, ?)');
+      params.push(before.sentAt, before.id);
+    }
     const rows = this.db
-      .prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY sent_at ASC')
+      .prepare(`SELECT * FROM messages WHERE ${where.join(' AND ')} ORDER BY sent_at DESC, id DESC LIMIT ?`)
+      .all(...params, limit + 1) as Row[];
+    const hasMore = rows.length > limit;
+    const pageRows = (hasMore ? rows.slice(0, limit) : rows).reverse();
+    const oldest = pageRows[0];
+    const nextCursor = hasMore && oldest ? encodeCursor('m', [toText(oldest.sent_at), toText(oldest.id)]) : null;
+    return { messages: pageRows.map(rowToMessage), nextCursor };
+  }
+
+  /** Every message of a thread, oldest first, uncapped (boot hydration and full thread restore). */
+  listAllMessagesByThread(threadId: string): SqliteMessageRecord[] {
+    const rows = this.db
+      .prepare('SELECT * FROM messages WHERE thread_id = ? AND removed_at IS NULL ORDER BY sent_at ASC, id ASC')
       .all(threadId) as Row[];
     return rows.map(rowToMessage);
   }
@@ -1310,7 +1534,7 @@ export class SqliteMailStore {
 
     if (!trimmed) {
       const rows = this.db
-        .prepare('SELECT * FROM messages WHERE owner_id = ? ORDER BY sent_at DESC LIMIT ?')
+        .prepare('SELECT * FROM messages WHERE owner_id = ? AND removed_at IS NULL ORDER BY sent_at DESC LIMIT ?')
         .all(ownerId, max) as Row[];
       return rows.map(rowToMessage);
     }
@@ -1323,7 +1547,7 @@ export class SqliteMailStore {
             .prepare(
               `SELECT m.* FROM messages m
                JOIN messages_fts f ON f.rowid = m.rowid
-               WHERE messages_fts MATCH ? AND m.owner_id = ?
+               WHERE messages_fts MATCH ? AND m.owner_id = ? AND m.removed_at IS NULL
                ORDER BY m.sent_at DESC LIMIT ?`,
             )
             .all(ftsQuery, ownerId, max) as Row[];
@@ -1339,6 +1563,7 @@ export class SqliteMailStore {
       .prepare(
         `SELECT * FROM messages
          WHERE owner_id = ?
+           AND removed_at IS NULL
            AND (subject LIKE ? ESCAPE '\\' OR body_text LIKE ? ESCAPE '\\' OR from_address LIKE ? ESCAPE '\\')
          ORDER BY sent_at DESC LIMIT ?`,
       )
@@ -2165,6 +2390,10 @@ export class SqliteMailStore {
     return this.listThreads(filters);
   }
 
+  async listThreadsPageAsync(filters: SqliteThreadQueryFilters = {}): Promise<SqliteThreadPage> {
+    return this.listThreadsPage(filters);
+  }
+
   async updateThreadAsync(
     threadId: string,
     ownerId: string,
@@ -2185,8 +2414,22 @@ export class SqliteMailStore {
     return this.getMessage(id);
   }
 
-  async listMessagesByThreadAsync(threadId: string): Promise<SqliteMessageRecord[]> {
-    return this.listMessagesByThread(threadId);
+  async listMessagesByThreadAsync(
+    threadId: string,
+    options?: SqliteMessagePageOptions,
+  ): Promise<SqliteMessageRecord[]> {
+    return this.listMessagesByThread(threadId, options);
+  }
+
+  async listMessagesByThreadPageAsync(
+    threadId: string,
+    options: SqliteMessagePageOptions = {},
+  ): Promise<SqliteMessagePage> {
+    return this.listMessagesByThreadPage(threadId, options);
+  }
+
+  async listAllMessagesByThreadAsync(threadId: string): Promise<SqliteMessageRecord[]> {
+    return this.listAllMessagesByThread(threadId);
   }
 
   async searchMessagesAsync(ownerId: string, query: string, limit = 50): Promise<SqliteMessageRecord[]> {
@@ -2496,6 +2739,8 @@ function rowToMessage(row: Row): SqliteMessageRecord {
     phishingSignals: parseJson<unknown>(row.phishing_signals_json, []),
     phishing: parseJson<unknown>(row.phishing_json, undefined),
     classification: parseJson<unknown>(row.classification_json, undefined),
+    providerMessageId: toOptionalText(row.provider_message_id),
+    removedAt: toOptionalText(row.removed_at),
     folder: toText(row.folder),
     category: toText(row.category),
     focus: toText(row.focus),

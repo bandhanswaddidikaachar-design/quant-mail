@@ -25,6 +25,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
@@ -32,6 +33,8 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   MAIL_CATEGORIES,
   aiReplySuggestions,
+  getOwnerId,
+  getStoredUser,
   type MailAttachment,
   type MailCategory,
   type MailDraft,
@@ -41,7 +44,26 @@ import {
 import { fetchAttachmentBlob, filesErrorMessage } from '@/lib/api-files';
 import { avatarInitials, avatarTone } from '@/lib/avatar';
 import { sanitizeMailHtml } from '@/lib/html-sanitizer';
-import { fixUnreadableText } from '@/lib/mail-frame-contrast';
+import {
+  addTrustedSender,
+  canAutoLoadImages,
+  isTrustedSender,
+  loadTrustedSenders,
+  normalizeSenderAddress,
+  removeTrustedSender,
+  type KeyValueStorage,
+} from '@/lib/trusted-image-senders';
+import { adaptToDark, fixUnreadableText } from '@/lib/mail-frame-contrast';
+import {
+  DARK_CANVAS,
+  DARK_INK,
+  DARK_LINK,
+  DARK_QUOTE_RULE,
+  DARK_QUOTE_TEXT,
+  MAIL_INK,
+  isDarkThemeAttribute,
+} from '@/lib/mail-contrast';
+import { folderLabel, recipientSummary } from '@/lib/reader-gmail';
 import {
   EMPTY_EXPANSION,
   attachmentKey,
@@ -53,7 +75,6 @@ import {
   messageActionRoutes,
   messageSnippet,
   reconcileExpansion,
-  recipientLine,
   splitQuotedText,
   toggleMessage,
   type DetectedEventLike,
@@ -158,17 +179,23 @@ function formatFullStamp(iso: string): string {
  * The CSP is defense in depth behind sanitizeMailHtml and the sandbox: no scripts, frames,
  * forms or fetches, and remote images only once the reader chose to show them.
  */
-const DOC_WRAPPER = (inner: string, allowRemoteImages: boolean, hideQuoted = false): string => `<!DOCTYPE html><html><head><meta charset="utf-8" />
+const DOC_WRAPPER = (inner: string, allowRemoteImages: boolean, hideQuoted = false, dark = false): string => {
+  // Mail is authored for white paper. In the dark theme the page is a dark canvas (as in Gmail's
+  // dark view) and adaptToDark maps the mail's own light panels and dark text to match.
+  const p = dark
+    ? { canvas: DARK_CANVAS, ink: DARK_INK, link: DARK_LINK, rule: DARK_QUOTE_RULE, quote: DARK_QUOTE_TEXT, scheme: 'dark' }
+    : { canvas: '#ffffff', ink: MAIL_INK, link: '#0b72b8', rule: '#d5d9dd', quote: '#5b6169', scheme: 'light' };
+  return `<!DOCTYPE html><html><head><meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src cid: data:${allowRemoteImages ? ' https: http:' : ''}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'" />
 <meta name="referrer" content="no-referrer" />
 <base target="_blank" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <style>
-  html { margin: 0; padding: 0; background: #ffffff; }
+  html { margin: 0; padding: 0; background: ${p.canvas}; color-scheme: ${p.scheme}; }
   body { margin: 0; }
   body {
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    font-size: 14px; line-height: 1.6; color: #16181c; padding: 16px 18px 20px;
+    font-size: 14px; line-height: 1.6; color: ${p.ink}; padding: 16px 18px 20px;
     overflow-wrap: anywhere;
   }
   /* "width:100%" plus padding is common in mail HTML and overflows the frame by the padding,
@@ -176,10 +203,11 @@ const DOC_WRAPPER = (inner: string, allowRemoteImages: boolean, hideQuoted = fal
   div, section, header, footer, main, article, aside, p, center { box-sizing: border-box; }
   img { max-width: 100%; height: auto; }
   table { max-width: 100%; }
-  a { color: #0b72b8; }
+  a { color: ${p.link}; }
   pre { white-space: pre-wrap; font-family: ui-monospace, Menlo, monospace; font-size: 12.5px; }
-  blockquote { margin: 0 0 0 12px; padding-left: 12px; border-left: 2px solid #d5d9dd; color: #5b6169; }
+  blockquote { margin: 0 0 0 12px; padding-left: 12px; border-left: 2px solid ${p.rule}; color: ${p.quote}; }
 ${hideQuoted ? `  ${HIDE_QUOTED_CSS}\n` : ''}</style></head><body>${inner}</body></html>`;
+};
 
 interface RenderedBody {
   mode: 'html' | 'text';
@@ -190,7 +218,7 @@ interface RenderedBody {
   hasQuoted: boolean;
 }
 
-function bodyFor(message: StoredMailMessage, allowRemoteImages: boolean, showQuoted: boolean): RenderedBody {
+function bodyFor(message: StoredMailMessage, allowRemoteImages: boolean, showQuoted: boolean, dark = false): RenderedBody {
   if (message.htmlBody && message.htmlBody.trim()) {
     const { safeHtml, blockedTrackersCount } = sanitizeMailHtml(message.htmlBody, {
       blockRemoteImages: !allowRemoteImages,
@@ -198,7 +226,7 @@ function bodyFor(message: StoredMailMessage, allowRemoteImages: boolean, showQuo
     const hasQuoted = hasQuotedHtml(safeHtml);
     return {
       mode: 'html',
-      content: DOC_WRAPPER(safeHtml, allowRemoteImages, hasQuoted && !showQuoted),
+      content: DOC_WRAPPER(safeHtml, allowRemoteImages, hasQuoted && !showQuoted, dark),
       blockedImages: blockedTrackersCount,
       hasQuoted,
     };
@@ -265,7 +293,7 @@ function matchBackground(frame: HTMLIFrameElement, doc: Document): void {
  * the message itself still cannot run any script or submit forms. Content wider than the
  * frame (fixed-width newsletters) is scaled down instead of scrolling sideways.
  */
-function MailFrame({ title, srcDoc }: { title: string; srcDoc: string }) {
+function MailFrame({ title, srcDoc, dark }: { title: string; srcDoc: string; dark: boolean }) {
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   const [height, setHeight] = useState(240);
 
@@ -288,9 +316,15 @@ function MailFrame({ title, srcDoc }: { title: string; srcDoc: string }) {
       // only grow. The body's rendered box shrinks too, and reflects the zoom applied above.
       const next = Math.ceil(body.getBoundingClientRect().height);
       if (next > 0) setHeight((prev) => (Math.abs(prev - next) > 1 ? next : prev));
-      matchBackground(frame, doc);
-      // Run after the background is matched so text is judged against what is really painted.
-      fixUnreadableText(doc);
+      if (dark) {
+        // Adapt first so the painted-background match below sees the dark equivalents.
+        adaptToDark(doc);
+        matchBackground(frame, doc);
+      } else {
+        matchBackground(frame, doc);
+        // Run after the background is matched so text is judged against what is really painted.
+        fixUnreadableText(doc);
+      }
     };
 
     const onLoad = (): void => {
@@ -312,7 +346,7 @@ function MailFrame({ title, srcDoc }: { title: string; srcDoc: string }) {
       frame.removeEventListener('load', onLoad);
       observer?.disconnect();
     };
-  }, [srcDoc]);
+  }, [srcDoc, dark]);
 
   return (
     <iframe
@@ -326,6 +360,15 @@ function MailFrame({ title, srcDoc }: { title: string; srcDoc: string }) {
       style={{ height }}
     />
   );
+}
+
+/** localStorage can throw (private mode, blocked storage); trust then simply stays off. */
+function trustStorage(): KeyValueStorage | null {
+  try {
+    return typeof window === 'undefined' ? null : window.localStorage;
+  } catch {
+    return null;
+  }
 }
 
 function auditClass(thread: MailThreadSummary): 'safe' | 'warn' | 'danger' {
@@ -374,6 +417,22 @@ export default function ThreadView({
   const [auditExpanded, setAuditExpanded] = useState(false);
   const [replyFocused, setReplyFocused] = useState(false);
   const [imagesAllowedFor, setImagesAllowedFor] = useState<Set<string>>(() => new Set());
+  // Senders the reader chose to always show images for. Loaded after mount (localStorage is
+  // client-only) and scoped to the signed-in owner.
+  const [trustedSenders, setTrustedSenders] = useState<ReadonlySet<string>>(() => new Set());
+  const ownerId = getOwnerId();
+  const selfEmail = getStoredUser()?.email ?? '';
+  // The reader follows the app theme: dark unless the light theme is chosen explicitly.
+  const [darkReader, setDarkReader] = useState(true);
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const root = document.documentElement;
+    const sync = (): void => setDarkReader(isDarkThemeAttribute(root.getAttribute('data-theme')));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(root, { attributes: true, attributeFilter: ['data-theme'] });
+    return () => observer.disconnect();
+  }, []);
   const [expansion, setExpansion] = useState<ExpansionState>(EMPTY_EXPANSION);
   const [detailsOpen, setDetailsOpen] = useState<Set<string>>(() => new Set());
   const [quotedShown, setQuotedShown] = useState<Set<string>>(() => new Set());
@@ -455,6 +514,45 @@ export default function ThreadView({
   const allowImages = useCallback((messageId: string) => {
     setImagesAllowedFor((prev) => new Set(prev).add(messageId));
   }, []);
+
+  useEffect(() => {
+    const storage = trustStorage();
+    setTrustedSenders(storage ? loadTrustedSenders(storage, ownerId) : new Set());
+  }, [ownerId]);
+
+  const trustSender = useCallback(
+    (address: string, messageId: string) => {
+      const storage = trustStorage();
+      if (!storage) {
+        notify('Could not save this preference in your browser.', 'error');
+        return;
+      }
+      const next = addTrustedSender(storage, ownerId, address);
+      if (!isTrustedSender(next, address)) {
+        notify('Could not save this preference in your browser.', 'error');
+        return;
+      }
+      setTrustedSenders(next);
+      setImagesAllowedFor((prev) => new Set(prev).add(messageId));
+    },
+    [ownerId, notify],
+  );
+
+  const untrustSender = useCallback(
+    (address: string) => {
+      const storage = trustStorage();
+      if (!storage) return;
+      const next = removeTrustedSender(storage, ownerId, address);
+      if (isTrustedSender(next, address)) {
+        notify('Could not save this preference in your browser.', 'error');
+        return;
+      }
+      setTrustedSenders(next);
+      // Messages already opened under the old setting go back to blocked.
+      setImagesAllowedFor(new Set());
+    },
+    [ownerId, notify],
+  );
 
   useEffect(() => {
     if (!threadId || smartRepliesOff) {
@@ -942,7 +1040,22 @@ export default function ThreadView({
 
       <div ref={readerScrollRef} className="reader-scroll">
         <header className="reader-mobile-subject">
-          <h1 className="reader-mobile-title">{subject}</h1>
+          <div className="reader-mobile-title-row">
+            <h1 className="reader-mobile-title">{subject}</h1>
+            <button
+              type="button"
+              className={`reader-star${thread.flagged ? ' is-on' : ''}`}
+              aria-pressed={thread.flagged}
+              aria-label={thread.flagged ? 'Remove star' : 'Star conversation'}
+              title={thread.flagged ? 'Remove star' : 'Star conversation'}
+              onClick={() => onPatch({ flagged: !thread.flagged }, thread.flagged ? 'Flag removed' : 'Thread flagged')}
+            >
+              <Star size={20} aria-hidden fill={thread.flagged ? 'currentColor' : 'none'} />
+            </button>
+          </div>
+          <div className="reader-folder-chip-row">
+            <span className="reader-folder-chip">{folderLabel(thread.folder)}</span>
+          </div>
           <div className="reader-sub">
             <span>{thread.participants.join(', ') || thread.primarySender}</span>
             <span aria-hidden>-</span>
@@ -1036,16 +1149,24 @@ export default function ThreadView({
             const isLatest = index === messages.length - 1;
             const open = expansionView.expanded.has(message.id);
             const detailsShown = detailsOpen.has(message.id);
-            const imagesAllowed = imagesAllowedFor.has(message.id);
+            const autoImages =
+              isTrustedSender(trustedSenders, message.from.address) &&
+              canAutoLoadImages(thread?.phishingVerdict, thread?.highestPhishingRiskScore);
+            const imagesAllowed = autoImages || imagesAllowedFor.has(message.id);
+            // Offered only for a plain address, and never on conversations the audit flags.
+            const canTrustSender =
+              normalizeSenderAddress(message.from.address) !== null &&
+              !isTrustedSender(trustedSenders, message.from.address) &&
+              canAutoLoadImages(thread?.phishingVerdict, thread?.highestPhishingRiskScore);
             const quotedOpen = quotedShown.has(message.id);
-            const rendered = open ? bodyFor(message, imagesAllowed, quotedOpen) : null;
+            const rendered = open ? bodyFor(message, imagesAllowed, quotedOpen, darkReader) : null;
             const messageAttachments = message.attachments ?? [];
             const attachmentCount = messageAttachments.length;
             const senderName = message.from.name?.trim() || '';
             const senderLabel = senderName || message.from.address;
             const showAddress = Boolean(senderName) && senderName.toLowerCase() !== message.from.address.toLowerCase();
             const panelId = `${readerId}-msg-${message.id}`;
-            const toLine = recipientLine(message.to);
+            const toLine = recipientSummary(message.to, selfEmail);
             const ccList = message.cc ?? [];
             const routes = messageActionRoutes(isLatest, {
               hasMessageAction: Boolean(onMessageAction),
@@ -1104,6 +1225,17 @@ export default function ThreadView({
                       <Reply size={16} aria-hidden />
                     </button>
                   ) : null}
+                  {open ? (
+                    <button
+                      type="button"
+                      className="msg-head-more"
+                      aria-label="More actions"
+                      title="More actions"
+                      onClick={() => setMoreOpen(true)}
+                    >
+                      <MoreHorizontal size={16} aria-hidden />
+                    </button>
+                  ) : null}
                 </div>
                 {open && rendered ? (
                   <div id={panelId} className="msg-panel">
@@ -1112,6 +1244,7 @@ export default function ThreadView({
                       <button
                         type="button"
                         className="msg-details-toggle"
+                        aria-label={detailsShown ? 'Hide details' : 'Show details'}
                         aria-expanded={detailsShown}
                         aria-controls={`${panelId}-details`}
                         onClick={() =>
@@ -1123,7 +1256,8 @@ export default function ThreadView({
                           })
                         }
                       >
-                        {detailsShown ? 'Hide details' : 'Details'}
+                        <span className="msg-details-label">{detailsShown ? 'Hide details' : 'Details'}</span>
+                        <ChevronDown size={14} aria-hidden className={`msg-details-chevron${detailsShown ? ' is-open' : ''}`} />
                       </button>
                     </div>
                     {detailsShown ? (
@@ -1148,7 +1282,7 @@ export default function ThreadView({
                           <div
                             className="msg-images-blocked"
                             role="status"
-                            style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '6px 0', fontSize: 12, color: 'var(--text)' }}
+                            style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, margin: '6px 0', fontSize: 12, color: 'var(--text)', overflowWrap: 'anywhere' }}
                           >
                             <ShieldCheck size={12} aria-hidden />
                             <span>
@@ -1158,10 +1292,31 @@ export default function ThreadView({
                             <button type="button" className="btn ghost sm" onClick={() => allowImages(message.id)}>
                               Show images
                             </button>
+                            {canTrustSender ? (
+                              <button
+                                type="button"
+                                className="btn ghost sm"
+                                onClick={() => trustSender(message.from.address, message.id)}
+                              >
+                                Always show from {message.from.address}
+                              </button>
+                            ) : null}
                           </div>
                         ) : null}
-                        <div className="msg-body-html frame-wrap">
-                          <MailFrame title={`Message body from ${message.from.address}`} srcDoc={rendered.content} />
+                        {autoImages ? (
+                          <div
+                            className="msg-images-trusted"
+                            style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 8, margin: '6px 0', fontSize: 12, color: 'var(--text)', overflowWrap: 'anywhere' }}
+                          >
+                            <ShieldCheck size={12} aria-hidden />
+                            <span>Images are shown automatically for {message.from.address}.</span>
+                            <button type="button" className="btn ghost sm" onClick={() => untrustSender(message.from.address)}>
+                              Stop always showing
+                            </button>
+                          </div>
+                        ) : null}
+                        <div className={`msg-body-html frame-wrap${darkReader ? ' is-dark' : ''}`}>
+                          <MailFrame title={`Message body from ${message.from.address}`} srcDoc={rendered.content} dark={darkReader} />
                         </div>
                       </>
                     ) : (
@@ -1441,6 +1596,26 @@ export default function ThreadView({
           </div>
         </div>
       </div>
+
+      {replyFocused ? null : (
+        <div className="reader-dock" role="group" aria-label="Reply to this conversation">
+          <button type="button" className="reader-dock-btn" onClick={focusReply}>
+            <Reply size={18} aria-hidden />
+            <span>Reply</span>
+          </button>
+          {onForward ? (
+            <button type="button" className="reader-dock-btn" onClick={onForward}>
+              <Forward size={18} aria-hidden />
+              <span>Forward</span>
+            </button>
+          ) : null}
+          {onReplyAll ? (
+            <button type="button" className="reader-dock-icon" onClick={onReplyAll} aria-label="Reply all" title="Reply all">
+              <ReplyAll size={18} aria-hidden />
+            </button>
+          ) : null}
+        </div>
+      )}
 
       {moreOpen ? (
         <>

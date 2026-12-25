@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createReviewedMeeting, draftIdOf, meetingWindow, restoreArchived, savedMeeting, sourceDestination } from './workspace';
+import { createReviewedMeeting, draftIdOf, meetingWindow, normalizeMeetingAttendees, restoreArchived, savedMeeting, sourceDestination } from './workspace';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -57,18 +57,52 @@ describe('Quanty meeting review', () => {
     expect(draftIdOf({ draftId: '  ' })).toBeUndefined();
   });
 
-  it('writes only the reviewed organizer fields and reads flat MCP structured content', async () => {
+  it('writes only organizer fields when no valid attendees are selected', async () => {
     const fields = { title: 'Planning', ...meetingWindow('2027-01-02', '10:00', '45', 'UTC')! };
     const event = { ...fields, calendarId: 'cal', id: 'saved' };
     const fetch = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ result: { structuredContent: { event } } }));
     vi.stubGlobal('fetch', fetch);
-    const review = { ...fields, attendees: ['not-included@example.test'] };
-    await expect(createReviewedMeeting(review)).resolves.toEqual(event);
+    await expect(createReviewedMeeting({ ...fields, attendees: [{ email: 'invalid-email' }] })).resolves.toEqual(event);
     expect(fetch).toHaveBeenCalledTimes(1);
     const [url, init] = fetch.mock.calls[0];
     expect(url).toBe('/mcp');
     expect(JSON.parse(String(init.body)).params).toEqual({
       name: 'calendar_create_event', arguments: { ...fields, description: 'Added from Quanty' },
+    });
+  });
+
+  it('sends validated attendees with invitationDraft=true and preserves both server draft and partial draft errors', async () => {
+    const fields = { title: 'Planning', ...meetingWindow('2027-01-02', '10:00', '45', 'UTC')! };
+    const event = { ...fields, calendarId: 'cal', id: 'saved' };
+    const fetchOk = vi.fn(async (_url: string, _init: RequestInit) => Response.json({
+      result: { structuredContent: { event, invitationDraft: { draftId: 'drf_inv_1' } } },
+    }));
+    vi.stubGlobal('fetch', fetchOk);
+    const attendees = [
+      { email: 'priya@acme.example', name: 'Priya Rao' },
+      { email: 'PRIYA@ACME.EXAMPLE', name: 'Dup' },
+      { email: 'bad' },
+    ];
+    expect(normalizeMeetingAttendees(attendees)).toEqual([{ email: 'priya@acme.example', name: 'Priya Rao' }]);
+    await expect(createReviewedMeeting({ ...fields, attendees, accountId: 'acc_1' })).resolves.toEqual({
+      ...event, invitationDraftId: 'drf_inv_1',
+    });
+    expect(JSON.parse(String(fetchOk.mock.calls[0][1].body)).params).toEqual({
+      name: 'calendar_create_event',
+      arguments: {
+        ...fields,
+        description: 'Added from Quanty',
+        attendees: [{ email: 'priya@acme.example', name: 'Priya Rao' }],
+        invitationDraft: true,
+        accountId: 'acc_1',
+      },
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({
+      result: { structuredContent: { event, invitationDraftError: { code: 'DRAFT_FAILED', message: 'Draft store full' } } },
+    })));
+    await expect(createReviewedMeeting({ ...fields, attendees })).resolves.toEqual({
+      ...event, invitationDraftError: 'Draft store full',
     });
   });
 

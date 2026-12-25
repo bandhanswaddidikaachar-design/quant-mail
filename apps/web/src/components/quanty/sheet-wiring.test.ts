@@ -165,3 +165,17 @@ describe('QuantyPillButton', () => {
     expect(pill).not.toMatch(/useState|useEffect/);
   });
 });
+
+describe('drawer stop and pending copy (#1391)', () => {
+  it('shows a generic working row with a visible Stop, not a fake step', () => {
+    expect(drawer).toContain('Working on your request…');
+    expect(drawer).not.toContain('Checking your workspace');
+    expect(drawer).toContain('aria-label="Stop generating"');
+  });
+
+  it('never claims the server cancelled or rolled back on Stop', () => {
+    expect(drawer).toContain('Stopped waiting. Quanty may still finish this request.');
+    expect(drawer).not.toContain('Stopped. Nothing was changed.');
+    expect(drawer).not.toMatch(/rolled back|was cancelled on the server/i);
+  });
+});

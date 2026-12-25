@@ -18,6 +18,14 @@ type Origin =
   | { screen: 'Mail'; navigate: MailNavigator; subjectFor: (id: string) => string | undefined }
   | { screen: 'ThreadDetail'; navigate: ThreadNavigator; threadId: string };
 
+/**
+ * Route params for opening a saved draft. Only the ids travel: ComposeScreen loads the draft
+ * (GET /v1/mail/drafts/:id) and saves back with PATCH, so a stale list row can never overwrite it.
+ */
+export function draftComposeParams(draft: { draftId: string; accountId: string }): NonNullable<RootStackParamList['Compose']> {
+  return { draftId: draft.draftId, accountId: draft.accountId };
+}
+
 /** Search and Settings are sibling tabs from Mail, but nested destinations from a stack detail. */
 export function quantyNavigation(origin: Origin, onClose: () => void, accountId?: string) {
   const navigate: DetailNavigator = origin.navigate;

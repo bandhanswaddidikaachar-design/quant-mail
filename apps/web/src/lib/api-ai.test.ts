@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { archiveQuantyCleanup, chatWithQuanty } from './api-ai';
+import { archiveQuantyCleanup, chatWithQuanty, draftToAddresses } from './api-ai';
 
 function respond(body: unknown, status = 200) {
   const fetch = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify(body), { status }));
@@ -72,6 +72,35 @@ describe('Quanty chat boundary', () => {
     await expect(chatWithQuanty({ messages })).resolves.toMatchObject({ ok: false });
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline')));
     await expect(chatWithQuanty({ messages })).resolves.toMatchObject({ ok: false, code: 'AI_UNAVAILABLE' });
+  });
+
+  it('parses validated typed draft recipients and prefers them over legacy comma-joined to', async () => {
+    respond({
+      ...ok,
+      draft: {
+        to: 'legacy@example.test, broken',
+        recipients: [
+          { email: 'Priya@Acme.Example', name: 'Priya Rao', personId: 'p1' },
+          { email: 'priya@acme.example', name: 'Duplicate' },
+          { email: 'not-an-email', name: 'Bad' },
+          { email: 'sam@acme.example' },
+        ],
+        subject: 'Follow-up',
+        body: 'Hi team',
+      },
+    });
+    const res = await chatWithQuanty({ messages });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.draft?.recipients).toEqual([
+      { email: 'Priya@Acme.Example', name: 'Priya Rao', personId: 'p1' },
+      { email: 'sam@acme.example' },
+    ]);
+    expect(draftToAddresses(res.draft!)).toEqual(['Priya@Acme.Example', 'sam@acme.example']);
+    expect(draftToAddresses({ to: 'a@example.test, <b@example.test>; invalid, A@EXAMPLE.TEST' })).toEqual([
+      'a@example.test',
+      'b@example.test',
+    ]);
   });
 });
 

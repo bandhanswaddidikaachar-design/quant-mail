@@ -1,3 +1,6 @@
+import { accountErrorMessage, isProviderReauthCode, syncFailureText } from './account-errors';
+import { oauthClientForShell } from './desktop-bridge';
+
 export const MAIL_CATEGORIES = ['PRIMARY', 'UPDATES', 'SOCIAL', 'PROMOTIONS', 'FORUMS'] as const;
 export type MailCategory = (typeof MAIL_CATEGORIES)[number];
 
@@ -555,7 +558,17 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
     const envelope = parsed as { error?: { code?: string; message?: string; retryAfterSeconds?: number } } | undefined;
     // A stored token the server no longer accepts (expired, revoked, forged) must not
     // leave the UI on a stale mailbox. Drop it and let the app reopen sign-in.
-    if (response.status === 401 && currentToken && currentToken === getSessionToken() && typeof window !== 'undefined') {
+    // A provider re-authorization (ACCOUNT_NEEDS_REAUTH / OAUTH_REFRESH_*) is about one mailbox,
+    // never the QuantMail session. Keep the session so the user can reconnect in Settings → Accounts.
+    const errorCode = envelope?.error?.code;
+    const providerReauth = isProviderReauthCode(errorCode);
+    if (
+      response.status === 401 &&
+      !providerReauth &&
+      currentToken &&
+      currentToken === getSessionToken() &&
+      typeof window !== 'undefined'
+    ) {
       clearSession();
       window.dispatchEvent(new CustomEvent(UNAUTHORIZED_EVENT));
     }
@@ -564,10 +577,13 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       const header = Number(response.headers.get('retry-after'));
       retryAfter = Number.isFinite(header) && header > 0 ? header : undefined;
     }
+    if (providerReauth) {
+      throw new ApiError('Reconnect this mailbox.', response.status, 'ACCOUNT_NEEDS_REAUTH', retryAfter);
+    }
     throw new ApiError(
       envelope?.error?.message ?? `Request failed with status ${response.status}`,
       response.status,
-      envelope?.error?.code ?? 'REQUEST_FAILED',
+      errorCode ?? 'REQUEST_FAILED',
       retryAfter,
     );
   }
@@ -674,7 +690,7 @@ export async function startAccountOAuth(
 ): Promise<{ ok: true; provider: string; authUrl: string }> {
   const result = await request<{ ok: true; provider: string; authUrl: string }>(`/v1/accounts/oauth/${provider}/start`, {
     method: 'POST',
-    body: { client: 'web' },
+    body: { client: oauthClientForShell() },
   });
   const expectedOrigin = provider === 'google' ? 'https://accounts.google.com' : 'https://login.microsoftonline.com';
   if (!result?.ok || result.provider !== provider || !result.authUrl || new URL(result.authUrl).origin !== expectedOrigin) {
@@ -709,6 +725,7 @@ async function runAccountSync(accountId: string, action: 'sync' | 'resume'): Pro
       status?: string;
       errors?: string[];
       syncError?: string;
+      error?: { code?: string; message?: string };
       syncResult?: { syncedCount?: number; hasMore?: boolean; finishedAt?: string };
       account?: { accountId?: string; status?: string };
     }
@@ -717,8 +734,13 @@ async function runAccountSync(accountId: string, action: 'sync' | 'resume'): Pro
     body: { maxMessages: 50 },
   });
   const status = data?.status ?? data?.account?.status;
-  if (status === 'NEEDS_REAUTH' || data?.errors?.includes('ACCOUNT_NEEDS_REAUTH')) {
+  const bodyCode = data?.error?.code ?? data?.syncError ?? data?.errors?.[0];
+  if (status === 'NEEDS_REAUTH' || data?.errors?.includes('ACCOUNT_NEEDS_REAUTH') || isProviderReauthCode(bodyCode)) {
     throw new ApiError('Reconnect this mailbox.', 409, 'ACCOUNT_NEEDS_REAUTH');
+  }
+  if (data?.ok === false) {
+    // HTTP 200 with ok:false is a failure. Surface the server's reason instead of pretending it synced.
+    throw new ApiError(syncFailureText(bodyCode), 200, 'SYNC_FAILED');
   }
   const count = data?.syncedCount ?? data?.syncResult?.syncedCount ?? data?.ingested;
   const responseId = data?.accountId ?? data?.account?.accountId;
@@ -751,17 +773,48 @@ export async function disconnectAccount(accountId: string): Promise<void> {
   await request(withOwner(`/v1/accounts/${encodeURIComponent(accountId)}`), { method: 'DELETE' });
 }
 
-export async function connectAccount(input: {
+export interface ConnectAccountInput {
   provider: MailProviderType;
+  email: string;
+  displayName?: string;
+  /** Credentials are nested under `credentials` (flat credentials are rejected by the server). */
+  credentials: AccountCredentials;
+  /** Pass the existing accountId to replace IMAP credentials in place (same mailbox identity). */
+  accountId?: string;
+}
+
+export async function connectAccount(input: ConnectAccountInput): Promise<MailAccount> {
+  const { accountId: targetId, ...rest } = input;
+  const body: Record<string, unknown> = {
+    ownerId,
+    ...rest,
+    provider: input.provider,
+    credentials: { ...input.credentials },
+  };
+  if (targetId) body.accountId = targetId;
+  const data = await request<{ ok?: boolean; account?: MailAccount; error?: { code?: string; message?: string } }>(
+    '/v1/accounts',
+    { method: 'POST', body },
+  );
+  if (data?.ok === false || !data?.account) {
+    const code = data?.error?.code ?? 'ACCOUNT_SAVE_FAILED';
+    throw new ApiError(accountErrorMessage({ code, message: data?.error?.message }), 200, code);
+  }
+  return data.account;
+}
+
+/**
+ * Replaces the credentials of an existing CUSTOM_IMAP account in place.
+ * POST /v1/accounts with the same email and accountId keeps the accountId, threads and aliases,
+ * clears NEEDS_REAUTH, and forces a full resync when server or username changed.
+ */
+export async function replaceImapCredentials(input: {
+  accountId: string;
   email: string;
   displayName?: string;
   credentials: AccountCredentials;
 }): Promise<MailAccount> {
-  const data = await request<{ account: MailAccount }>('/v1/accounts', {
-    method: 'POST',
-    body: { ownerId, ...input },
-  });
-  return data.account;
+  return connectAccount({ provider: 'CUSTOM_IMAP', ...input });
 }
 
 export async function listDrafts(): Promise<MailDraft[]> {
