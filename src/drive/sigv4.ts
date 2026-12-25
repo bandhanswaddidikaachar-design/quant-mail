@@ -8,6 +8,8 @@ export interface SigV4PresignInput {
   method: string;
   /** Host header value, e.g. "examplebucket.s3.amazonaws.com". */
   host: string;
+  /** URL scheme. Defaults to https. Plain http is used only for a loopback dev store. */
+  scheme?: 'http' | 'https';
   /** Already-encoded canonical URI path, e.g. "/test.txt" or "/bucket/owner/file". */
   canonicalUri: string;
   accessKeyId: string;
@@ -129,7 +131,7 @@ export function presignSigV4(input: SigV4PresignInput): SigV4PresignResult {
   const kSigning = deriveSigningKey(input.secretAccessKey, dateStamp, input.region, input.service);
   const signature = createHmac('sha256', kSigning).update(stringToSign, 'utf8').digest('hex');
 
-  const url = `https://${input.host}${input.canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+  const url = `${input.scheme ?? 'https'}://${input.host}${input.canonicalUri}?${canonicalQuery}&X-Amz-Signature=${signature}`;
   return {
     url,
     amzDate,

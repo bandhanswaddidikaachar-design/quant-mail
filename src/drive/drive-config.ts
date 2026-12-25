@@ -46,7 +46,32 @@ export function readDriveConfig(env: DriveEnv = process.env): DriveConfig | null
   return { accountId, accessKeyId, secretAccessKey, bucket };
 }
 
-export function r2Host(config: Pick<DriveConfig, 'accountId'>): string {
+/**
+ * Optional dev-only endpoint override (QUANTDRIVE_R2_ENDPOINT). Accepted only for https://, or for
+ * http:// on the loopback host (127.0.0.1 / localhost), so an override can never send signed
+ * requests to a plain-HTTP remote host. Anything else is ignored and the production host is used.
+ */
+export function r2EndpointOverride(env: DriveEnv = process.env): URL | null {
+  const raw = env['QUANTDRIVE_R2_ENDPOINT']?.trim() ?? '';
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const loopback = url.hostname === '127.0.0.1' || url.hostname === 'localhost';
+  const allowed = url.protocol === 'https:' || (url.protocol === 'http:' && loopback);
+  return allowed ? url : null;
+}
+
+/**
+ * Signing host for R2 requests. The override changes only the host; the path stays path-style
+ * (/<bucket>/<key>), which is what MinIO and other S3-compatible stores expect.
+ */
+export function r2Host(config: Pick<DriveConfig, 'accountId'>, env: DriveEnv = process.env): string {
+  const override = r2EndpointOverride(env);
+  if (override) return override.host;
   return `${config.accountId}.r2.cloudflarestorage.com`;
 }
 
@@ -74,11 +99,14 @@ export interface PresignR2Options {
 }
 
 export function presignR2(config: DriveConfig, opts: PresignR2Options): SigV4PresignResult {
-  const host = r2Host(config);
+  const override = r2EndpointOverride(process.env);
+  const host = r2Host(config, process.env);
+  const scheme = override?.protocol === 'http:' ? 'http' : 'https';
   const canonicalUri = `/${encodeS3Path(config.bucket)}/${encodeS3Path(opts.key)}`;
   return presignSigV4({
     method: opts.method,
     host,
+    scheme,
     canonicalUri,
     accessKeyId: config.accessKeyId,
     secretAccessKey: config.secretAccessKey,
