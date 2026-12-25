@@ -33,9 +33,10 @@ async function stop(app: QuantMailServerInstance): Promise<void> {
   await app.close();
 }
 
-function raw(messageId: string, subject: string, body: string): string {
+function raw(messageId: string, subject: string, body: string, extraHeaders: string[] = []): string {
   return [
     `Message-ID: <${messageId}>`,
+    ...extraHeaders,
     'From: Bank <statements@bank.example>',
     'To: alice@example.test',
     `Subject: ${subject}`,
@@ -219,5 +220,99 @@ describe('provider removal and identity across a server restart (A2b)', () => {
     const listedBody = (await listed.json()) as { threads: Array<{ messages?: unknown[]; unread: boolean }> };
     expect(listedBody.threads.some((t) => (t.messages ?? []).some((m: any) => m?.providerMessageId === 'm1'))).toBe(false);
     await stop(third);
+  });
+
+  it('heals a stale thread summary row when a partial removal fails and is retried in the same process', async () => {
+    const gmailMessage = (id: string, extraHeaders: string[] = [], labelIds: string[] = ['INBOX', 'UNREAD']) => ({
+      id,
+      labelIds,
+      raw: Buffer.from(raw(`${id}@x`, 'Quarterly report', `Body for ${id}`, extraHeaders)).toString('base64url'),
+    });
+    const json = (data: unknown) => Response.json(data);
+    let phase: 'initial' | 'deleted' = 'initial';
+    const accountFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/profile')) return json({ historyId: '200' });
+      if (url.pathname.endsWith('/messages')) {
+        return json(phase === 'initial' ? { messages: [{ id: 'g1' }, { id: 'g2' }] } : { messages: [] });
+      }
+      if (url.pathname.endsWith('/history')) {
+        return json(phase === 'initial'
+          ? { historyId: '200', history: [] }
+          : { historyId: '210', history: [{ messagesDeleted: [{ message: { id: 'g2' } }] }] });
+      }
+      if (url.pathname.endsWith('/g1')) return json(gmailMessage('g1', [], ['INBOX']));
+      if (url.pathname.endsWith('/g2')) return json(gmailMessage('g2', ['In-Reply-To: <g1@x>'], ['INBOX', 'UNREAD']));
+      throw new Error(`unexpected fetch ${url.href}`);
+    };
+    const dbPath = freshDb();
+    const first = await boot(dbPath, accountFetch);
+    const token = first.developerApi.createApiKey(OWNER, { name: 'partial test' }).token;
+    const auth = { authorization: `Bearer ${token}`, 'content-type': 'application/json' };
+    const port = (first.server.address() as { port: number }).port;
+    const call = async (path: string, method = 'GET', body?: unknown) => {
+      const res = await fetch(`http://127.0.0.1:${port}${path}`, {
+        method, headers: auth, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      return { status: res.status, body: await res.json() as Record<string, any> };
+    };
+    const linked = await call('/v1/accounts', 'POST', {
+      provider: 'GMAIL_OAUTH', ownerId: OWNER, email: 'linked@example.test',
+      credentials: { accessToken: 'fixture-access-token', clientId: 'fixture-client' },
+    });
+    expect(linked.status).toBe(201);
+    const accountId = linked.body.account.accountId as string;
+    const initial = await call(`/v1/accounts/${accountId}/sync`, 'POST', { ownerId: OWNER });
+    expect(initial.status).toBe(200);
+    expect(initial.body).toMatchObject({ ok: true, ingested: 2 });
+    const threads = first.inbox.listThreads(OWNER);
+    expect(threads).toHaveLength(1);
+    const thread0 = threads[0]!;
+    const threadId = thread0.threadId;
+    // g1 is read, g2 is unread in the same thread.
+    const g1 = thread0.messages.find((m) => m.providerMessageId === 'g1')!;
+    const g2 = thread0.messages.find((m) => m.providerMessageId === 'g2')!;
+    expect(g1.unread).toBe(false);
+    expect(g2.unread).toBe(true);
+    expect(thread0).toMatchObject({ messageCount: 2, unread: true });
+
+    // First removal pass: every durable write fails (disk full / SQLITE_BUSY). Memory hides g2, but
+    // the thread summary row stays at messageCount 2 / unread 1 when the unguarded tombstone throws.
+    const store = first.sqliteStore!;
+    const fail = () => { throw new Error('SQLITE_BUSY'); };
+    const spies = [
+      vi.spyOn(store, 'upsertThread').mockImplementation(fail),
+      vi.spyOn(store, 'upsertMessage').mockImplementation(fail),
+      vi.spyOn(store, 'markMessageRemovedByProviderId').mockImplementation(fail),
+    ];
+    phase = 'deleted';
+    const blocked = await call(`/v1/accounts/${accountId}/sync`, 'POST', { ownerId: OWNER });
+    expect(blocked.status).toBe(500);
+    expect(blocked.body.syncError).toBe('IMPORT_SAVE_FAILED');
+    expect(first.accountSync.getAccount(accountId, OWNER)?.syncCursor).toMatchObject({ historyId: '200', lastError: 'IMPORT_SAVE_FAILED' });
+    expect(first.inbox.getThread(threadId, OWNER)).toMatchObject({ messageCount: 1, unread: false });
+    expect(store.getThread(threadId)).toMatchObject({ messageCount: 2, unread: true });
+    expect(store.getMessage(g2.id)?.removedAt ?? null).toBeNull();
+    for (const spy of spies) spy.mockRestore();
+
+    // Same-process retry after the store recovers: memory removes 0, the tombstone lands, and the
+    // stale thread summary row is repaired from the in-memory thread.
+    const retry = await call(`/v1/accounts/${accountId}/sync`, 'POST', { ownerId: OWNER });
+    expect(retry.status).toBe(200);
+    expect(retry.body).toMatchObject({ ok: true });
+    expect(first.inbox.getThread(threadId, OWNER)).toMatchObject({ messageCount: 1, unread: false });
+    expect(store.getThread(threadId)).toMatchObject({ messageCount: 1, unread: false });
+    expect(store.getMessage(g2.id)?.removedAt).toEqual(expect.any(String));
+    await stop(first);
+
+    const second = await boot(dbPath, accountFetch);
+    const thread = second.inbox.getThread(threadId, OWNER);
+    expect(thread).toMatchObject({ messageCount: 1, unread: false });
+    expect(thread?.messages).toEqual([
+      expect.objectContaining({ id: g1.id, providerMessageId: 'g1', unread: false }),
+    ]);
+    expect(second.sqliteStore!.getThread(threadId)).toMatchObject({ messageCount: 1, unread: false });
+    expect(second.sqliteStore!.getMessage(g2.id)?.removedAt).toEqual(expect.any(String));
+    await stop(second);
   });
 });

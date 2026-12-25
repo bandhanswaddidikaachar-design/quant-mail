@@ -36,6 +36,7 @@ export class AccountSyncCoordinator {
     private readonly inbox: SmartInboxEngine,
     private readonly ensureDurable: (result: IngestEmailResult) => void,
     private readonly persistRemoval: (ownerId: string, accountId: string, providerMessageId: string) => void = () => {},
+    private readonly repairRemovalThreads: (ownerId: string, accountId: string, providerMessageId: string) => void = () => {},
   ) {}
 
   invalidate(ownerId: string, accountId: string): void {
@@ -72,6 +73,9 @@ export class AccountSyncCoordinator {
           // and the next pass retries the removal. Runs even when memory had nothing to hide.
           try {
             this.persistRemoval(ownerId, accountId, ref.providerMessageId);
+            // Repair the thread summary row too: when a prior pass failed mid-way, the in-memory
+            // thread already has the correct count/unread, but the stored summary may be stale.
+            this.repairRemovalThreads(ownerId, accountId, ref.providerMessageId);
           } catch {
             throw new MultiAccountSyncError('IMPORT_SAVE_FAILED', 'Could not save removed message', 500);
           }
