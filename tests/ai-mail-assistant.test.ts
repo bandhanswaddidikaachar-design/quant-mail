@@ -812,7 +812,12 @@ describe('handleAiMailRequest', () => {
       ok: true,
       reply: 'You have 1 unread security email with an OTP code.',
       sources: [{ kind: 'thread', id: 'th_real_1', title: 'Security OTP' }],
-      draft: { to: 'bhavna@quantrinity.in', subject: 'Re: Security OTP', body: 'Thanks, received!' },
+      draft: {
+        to: 'bhavna@quantrinity.in',
+        recipients: [{ email: 'bhavna@quantrinity.in', name: 'Bhavna', personId: 'c_1' }],
+        subject: 'Re: Security OTP',
+        body: 'Thanks, received!',
+      },
       detectedEvents: [],
       detectedOtp: '482917',
       searchQuery: 'Security OTP',
@@ -824,6 +829,80 @@ describe('handleAiMailRequest', () => {
       body: { messages: [{ role: 'user', content: 'Hi again' }] },
     });
     expect(downRes.status).toBe(503);
+  });
+
+  it('types chat draft recipients to validated addresses the model was actually shown', async () => {
+    routeCtx = {
+      ownerId: 'owner_chat_recipients',
+      loadThread: () => null,
+      loadWorkspaceContext: () => ({
+        module: 'mail',
+        activeThread: {
+          threadId: 'th_real_1',
+          subject: 'Security OTP',
+          messages: [{ from: 'Bhavna <bhavna@quantrinity.in>', to: ['ops@quantrinity.in'], body: 'Please send the invoice.' }],
+        },
+        recentThreads: [],
+        upcomingEvents: [],
+        recentFiles: [],
+        contactsCount: 2,
+        recentContacts: [
+          { id: 'c_1', displayName: 'Bhavna', email: 'bhavna@quantrinity.in' },
+          { id: 'c_2', displayName: 'No Email' },
+        ],
+      }),
+      assistant: makeAssistant(),
+    };
+
+    const cases: Array<{ rawTo: unknown; expected: Array<{ email: string; name?: string; personId?: string }> | undefined }> = [
+      // Valid known contact address: typed with personId and name, and comma-joined `to` for older clients.
+      {
+        rawTo: ['Bhavna <BHAVNA@quantrinity.in>'],
+        expected: [{ email: 'bhavna@quantrinity.in', name: 'Bhavna', personId: 'c_1' }],
+      },
+      // Known only from the active thread's participants: typed without personId.
+      { rawTo: ['ops@quantrinity.in'], expected: [{ email: 'ops@quantrinity.in' }] },
+      // Multiple, deduplicated, and an invented address dropped.
+      {
+        rawTo: ['bhavna@quantrinity.in', 'ops@quantrinity.in', 'hallucinated@evil.example', 'bhavna@quantrinity.in'],
+        expected: [
+          { email: 'bhavna@quantrinity.in', name: 'Bhavna', personId: 'c_1' },
+          { email: 'ops@quantrinity.in' },
+        ],
+      },
+      // Only invented or malformed addresses: no recipient at all.
+      { rawTo: ['ceo@evil.example', 'not-an-email'], expected: undefined },
+      { rawTo: 'ceo@evil.example, bhavna@quantrinity.in', expected: [{ email: 'bhavna@quantrinity.in', name: 'Bhavna', personId: 'c_1' }] },
+    ];
+
+    for (const [index, tc] of cases.entries()) {
+      handler = (_req, res) =>
+        sendChat(res, JSON.stringify({ reply: 'Draft ready.', draft: { to: tc.rawTo, subject: 'Re: invoice', body: 'Attaching now.' } }));
+      const res = await aiCall('/v1/ai/chat', {
+        body: { messages: [{ role: 'user', content: 'Draft a reply to Bhavna about the invoice' }] },
+      });
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as { draft: { to?: string; recipients?: Array<{ email: string; name?: string; personId?: string }> } };
+      expect(json.draft.recipients, `case ${index}`).toEqual(tc.expected);
+      if (tc.expected) expect(json.draft.to).toBe(tc.expected.map((r) => r.email).join(', '));
+      else expect(json.draft.to).toBeUndefined();
+    }
+
+    // An address the user typed is allowed; one that only appears in model or assistant text is not.
+    handler = (_req, res) =>
+      sendChat(res, JSON.stringify({ reply: 'Draft ready.', draft: { to: ['new.person@example.org', 'guess@example.org'], subject: 'Hi', body: 'Hello' } }));
+    const typed = await aiCall('/v1/ai/chat', {
+      body: {
+        messages: [
+          { role: 'assistant', content: 'Should I use guess@example.org?' },
+          { role: 'user', content: 'No, write to new.person@example.org instead' },
+        ],
+      },
+    });
+    expect(typed.status).toBe(200);
+    const typedJson = (await typed.json()) as { draft: { recipients?: unknown; to?: string } };
+    expect(typedJson.draft.recipients).toEqual([{ email: 'new.person@example.org' }]);
+    expect(typedJson.draft.to).toBe('new.person@example.org');
   });
 });
 

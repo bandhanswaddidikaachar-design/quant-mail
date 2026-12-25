@@ -90,6 +90,8 @@ export interface CalendarRoutes extends DomainRoutes {
     filters: { start: unknown; end: unknown; calendarId?: string | null; q?: string | null },
   ): EventOccurrence[];
   createEvent(ownerId: string, body: Record<string, unknown>): CalendarEvent;
+  /** Read-only iCalendar for one owned event (REQUEST carries the real UID for RSVP-capable invitation drafts). */
+  eventIcs(ownerId: string, eventId: string, method: 'REQUEST' | 'PUBLISH'): string;
 }
 
 const PREFIX = '/v1/calendar/';
@@ -517,6 +519,9 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
       const organizer = organizerFor(ownerId);
       const rec = store.createEvent(ownerId, body, organizer);
       return toPublicEvent(rec);
+    },
+    eventIcs(ownerId: string, eventId: string, method: 'REQUEST' | 'PUBLISH'): string {
+      return ics([store.getEventRecord(ownerId, eventId)], method);
     },
     close(): void {
       store.close();
