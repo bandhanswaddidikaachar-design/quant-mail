@@ -8,7 +8,7 @@ import { localTimeZone } from '../calendar/cal-utils';
 import { usePicker, type QuantyActions } from './useQuantyActions';
 import { createReviewedMeeting, draftIdOf, invitationDraft, meetingLabel, meetingWindow } from './workspace';
 
-interface MeetingProps extends Pick<QuantyDrawerProps, 'accountId' | 'onWorkspaceChanged' | 'onNavigateModule' | 'onClose' | 'onOpenFolder'> {
+interface MeetingProps extends Pick<QuantyDrawerProps, 'accountId' | 'onWorkspaceChanged' | 'onNavigateModule' | 'onOpenCompose' | 'onClose' | 'onOpenFolder'> {
   actions: QuantyActions;
   turnId: string;
   suggestion?: QuantyDetectedEvent;
@@ -26,7 +26,7 @@ async function findPeople(q: string): Promise<Person[]> {
 }
 
 export function MeetingCard({
-  actions, turnId, suggestion, people, accountId, onWorkspaceChanged, onNavigateModule, onClose, onOpenFolder,
+  actions, turnId, suggestion, people, accountId, onWorkspaceChanged, onNavigateModule, onOpenCompose, onClose, onOpenFolder,
 }: MeetingProps) {
   const [query, setQuery] = useState('');
   const [person, setPerson] = useState<Person>();
@@ -47,17 +47,31 @@ export function MeetingCard({
   const busy = actions.pending !== null;
   const working = actions.pending === turnId;
 
+  const validAttendee = Boolean(person?.email && isValidEmail(person.email));
+
   function confirmEvent() {
     if (!valid || !times || saved) return;
-    const reviewed = { title: title.trim(), ...times };
+    const reviewed = {
+      title: title.trim(),
+      ...times,
+      ...(validAttendee && person?.email ? { attendees: [{ email: person.email.trim(), name: person.title }], accountId } : {}),
+    };
     void actions.run(turnId, async (signal) => {
       setError('');
       const event = await createReviewedMeeting(reviewed);
       signal.throwIfAborted();
       if (!event) throw new Error('Unconfirmed event');
       setSaved(event);
-      if (person) setInvitation(`Hi ${person.title},\n\nCan you join me for ${event.title}?`);
       onWorkspaceChanged?.('calendar');
+      if (event.invitationDraftId) {
+        setDraftId(event.invitationDraftId);
+        onWorkspaceChanged?.('mail');
+      } else {
+        if (event.invitationDraftError) {
+          setError(`The event is saved, but the invitation draft could not be prepared: ${event.invitationDraftError}`);
+        }
+        if (person) setInvitation(`Hi ${person.title},\n\nCan you join me for ${event.title}?`);
+      }
     }, () => setError('Could not confirm the event. Check Calendar before trying again.'));
   }
 
@@ -93,7 +107,19 @@ export function MeetingCard({
           }}>View in Calendar</button>
           {person && (draftId ? (
             <div className="qm-chat-saved-row" role="status">
-              Invitation saved to Drafts
+              Invitation saved to Drafts. Not sent.
+              {typeof onOpenCompose === 'function' && (
+                <button
+                  type="button"
+                  className="qm-chat-pill-btn primary"
+                  onClick={() => {
+                    onOpenCompose({ draftId, ...(accountId ? { accountId } : {}) });
+                    onClose();
+                  }}
+                >
+                  Open in composer
+                </button>
+              )}
               {onOpenFolder && <button type="button" className="qm-chat-pill-btn" onClick={() => { onClose(); onOpenFolder('DRAFTS'); }}>Open Drafts</button>}
             </div>
           ) : person.email && isValidEmail(person.email) ? (
@@ -150,7 +176,11 @@ export function MeetingCard({
                 onChange={(e) => setDuration(e.target.value)} />
             </label>
           </div>
-          <span className="qm-review-note">{when || timeZone} · Only on your calendar. No invitations will be sent.</span>
+          <span className="qm-review-note">
+            {when || timeZone} · {validAttendee
+              ? 'Saves to Calendar and prepares an editable invitation draft. Nothing is sent automatically.'
+              : 'Only on your calendar. No invitations will be sent.'}
+          </span>
           {date && time && duration && !times && <span role="alert">Choose a valid local time and a duration of 1–1,440 minutes.</span>}
           <button type="button" className="qm-chat-pill-btn primary" disabled={busy || !valid} onClick={confirmEvent}>
             {working ? 'Saving…' : 'Save to Calendar'}

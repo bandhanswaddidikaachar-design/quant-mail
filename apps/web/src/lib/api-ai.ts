@@ -6,6 +6,7 @@
  * Failures are returned as structured values so callers keep the `code` and `retryAfter`.
  */
 import { ApiError, apiBase, clearSession, getSessionToken, request, UNAUTHORIZED_EVENT } from '@/lib/api';
+import { isValidEmail } from '@/lib/api-compose';
 
 export type AiFailureCode =
   | 'AI_UNAVAILABLE'
@@ -323,10 +324,40 @@ export interface QuantyChatSource {
   email?: string;
 }
 
+export interface QuantyDraftRecipient {
+  email: string;
+  name?: string;
+  personId?: string;
+}
+
 export interface QuantyChatDraft {
   to?: string;
+  recipients?: QuantyDraftRecipient[];
   subject: string;
   body: string;
+}
+
+/** Prefer server-grounded typed recipients, falling back to valid addresses in legacy `to`. */
+export function draftToAddresses(draft: Pick<QuantyChatDraft, 'to' | 'recipients'>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (raw: string) => {
+    const email = raw.trim().replace(/^<|>$/g, '');
+    const key = email.toLowerCase();
+    if (!email || !isValidEmail(email) || seen.has(key)) return;
+    seen.add(key);
+    out.push(email);
+  };
+  if (Array.isArray(draft.recipients) && draft.recipients.length > 0) {
+    for (const r of draft.recipients) {
+      if (r && typeof r.email === 'string') push(r.email);
+    }
+    if (out.length > 0) return out;
+  }
+  if (typeof draft.to === 'string') {
+    for (const part of draft.to.split(/[,;\n]/)) push(part);
+  }
+  return out;
 }
 
 export interface QuantyChatSuccess {
@@ -437,10 +468,28 @@ export async function chatWithQuanty(input: QuantyChatInput, signal?: AbortSigna
 
   let draft: QuantyChatDraft | undefined;
   if (isRecord(parsed['draft']) && typeof parsed['draft']['body'] === 'string' && parsed['draft']['body'].trim()) {
+    const rawRecipients = parsed['draft']['recipients'];
+    const recipients: QuantyDraftRecipient[] = [];
+    const seenRecipients = new Set<string>();
+    if (Array.isArray(rawRecipients)) {
+      for (const entry of rawRecipients) {
+        if (!isRecord(entry) || typeof entry['email'] !== 'string') continue;
+        const email = entry['email'].trim();
+        const key = email.toLowerCase();
+        if (!isValidEmail(email) || seenRecipients.has(key)) continue;
+        seenRecipients.add(key);
+        recipients.push({
+          email,
+          ...(typeof entry['name'] === 'string' && entry['name'].trim() ? { name: entry['name'].trim() } : {}),
+          ...(typeof entry['personId'] === 'string' && entry['personId'].trim() ? { personId: entry['personId'].trim() } : {}),
+        });
+      }
+    }
     draft = {
       ...(typeof parsed['draft']['to'] === 'string' && parsed['draft']['to'].trim()
         ? { to: parsed['draft']['to'].trim() }
         : {}),
+      ...(recipients.length > 0 ? { recipients } : {}),
       subject: typeof parsed['draft']['subject'] === 'string' ? parsed['draft']['subject'].trim() : '',
       body: parsed['draft']['body'].trim(),
     };
