@@ -2310,17 +2310,21 @@ export class SmartInboxEngine {
     return thread;
   }
 
-  getStats() {
-    let messageCount = 0;
+  getStats(ownerId?: string) {
+    const owned = (item: { ownerId: string }) => ownerId === undefined || item.ownerId === ownerId;
+    let threads = 0;
+    let messages = 0;
     for (const thread of this.threads.values()) {
-      messageCount += thread.messageCount;
+      if (!owned(thread) || this.removedOnlyThreadIds.has(thread.threadId)) continue;
+      threads++;
+      messages += thread.messageCount;
     }
     return {
-      threads: this.threads.size,
-      messages: messageCount,
-      drafts: this.drafts.size,
-      scheduledSends: [...this.scheduledSends.values()].filter((j) => j.status === 'SCHEDULED').length,
-      learnedOverrides: this.listSenderCategoryOverrides().length,
+      threads,
+      messages,
+      drafts: [...this.drafts.values()].filter(owned).length,
+      scheduledSends: [...this.scheduledSends.values()].filter((j) => owned(j) && j.status === 'SCHEDULED').length,
+      learnedOverrides: this.listSenderCategoryOverrides(ownerId).length,
     };
   }
 

@@ -3294,27 +3294,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
-      // GET /health
+      // Public liveness probe: never expose mailbox totals or outbound queue state.
       if (method === 'GET' && pathname === '/health') {
-        const inboxStats = inbox.getStats();
         sendJson(res, 200, {
           status: 'ok',
           service: 'quant-mail',
           version: '0.1.0',
-          stats: {
-            accounts: accountSync.listAccounts().length,
-            ...inboxStats,
-          },
-          ...(directMx || retryStore
-            ? {
-                outbound: {
-                  ...(directMx ? { directMx: directMx.status() } : {}),
-                  ...(retryStore ? { retryQueue: retryStore.size } : {}),
-                },
-              }
-            : {}),
           timestamp: new Date().toISOString(),
-        });
+        }, { 'cache-control': 'no-store' });
         return;
       }
 
@@ -3530,6 +3517,18 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           });
           return;
         }
+      }
+
+      // Keep stats separate from the public probe, including in auth-optional development mode.
+      if (method === 'GET' && pathname === '/v1/health/stats') {
+        if (!authenticatedOwnerId) {
+          sendJson(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
+          return;
+        }
+        sendJson(res, 200, {
+          stats: { accounts: accountSync.listAccounts(authenticatedOwnerId).length, ...inbox.getStats(authenticatedOwnerId) },
+        }, { 'cache-control': 'private, no-store' });
+        return;
       }
 
       // An authenticated caller can only act as itself: any client-supplied ownerId
