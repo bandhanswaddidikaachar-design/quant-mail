@@ -4380,7 +4380,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         const body = parseOwnedBody<{ client?: unknown }>(await readRawBody(req));
         if (!body || typeof body !== 'object' || Array.isArray(body) ||
-            (body.client !== undefined && body.client !== 'web' && body.client !== 'mobile')) {
+            (body.client !== undefined && body.client !== 'web' && body.client !== 'mobile' && body.client !== 'desktop')) {
           throw new QuantMailServerError('INVALID_OAUTH_CLIENT', 'Expected web or mobile', 400);
         }
         try {
@@ -4407,7 +4407,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         const code = parsedUrl.searchParams.get('code') ?? '';
         const state = parsedUrl.searchParams.get('state') ?? '';
-        const mobile = accountOAuth.callbackClient(providerParam, state) === 'mobile';
+        const mobile = accountOAuth.callbackClient(providerParam, state) !== 'web';
         const deepLink = `quantmail://accounts/oauth?provider=${providerParam}`;
         let location: string;
         try {

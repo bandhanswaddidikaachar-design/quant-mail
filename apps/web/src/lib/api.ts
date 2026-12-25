@@ -1,4 +1,5 @@
 import { accountErrorMessage, isProviderReauthCode, syncFailureText } from './account-errors';
+import { oauthClientForShell } from './desktop-bridge';
 
 export const MAIL_CATEGORIES = ['PRIMARY', 'UPDATES', 'SOCIAL', 'PROMOTIONS', 'FORUMS'] as const;
 export type MailCategory = (typeof MAIL_CATEGORIES)[number];
@@ -689,7 +690,7 @@ export async function startAccountOAuth(
 ): Promise<{ ok: true; provider: string; authUrl: string }> {
   const result = await request<{ ok: true; provider: string; authUrl: string }>(`/v1/accounts/oauth/${provider}/start`, {
     method: 'POST',
-    body: { client: 'web' },
+    body: { client: oauthClientForShell() },
   });
   const expectedOrigin = provider === 'google' ? 'https://accounts.google.com' : 'https://login.microsoftonline.com';
   if (!result?.ok || result.provider !== provider || !result.authUrl || new URL(result.authUrl).origin !== expectedOrigin) {
