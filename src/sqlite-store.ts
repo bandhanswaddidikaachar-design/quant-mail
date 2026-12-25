@@ -701,6 +701,13 @@ END;
 type Row = Record<string, unknown>;
 type SqlParam = string | number | null;
 
+/**
+ * SQL predicate for a thread that has tombstoned copies and no live copy: the row is kept for
+ * its tombstones but must not appear in thread lists. Threads with no message rows are not matched.
+ */
+const REMOVED_ONLY_THREAD_SQL = `(EXISTS (SELECT 1 FROM messages rm WHERE rm.thread_id = threads.thread_id AND rm.removed_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM messages lm WHERE lm.thread_id = threads.thread_id AND lm.removed_at IS NULL))`;
+
 function nowIso(): string {
   return new Date().toISOString();
 }
@@ -1251,6 +1258,8 @@ export class SqliteMailStore {
       where.push('owner_id = ?');
       params.push(filters.ownerId);
     }
+    // A thread whose every stored copy was provider-removed keeps its row (for the tombstones) but is not listed.
+    where.push(`NOT ${REMOVED_ONLY_THREAD_SQL}`);
     if (filters.accountId) {
       where.push('EXISTS (SELECT 1 FROM json_each(account_ids_json) WHERE json_each.value = ?)');
       params.push(filters.accountId);
@@ -1360,12 +1369,13 @@ export class SqliteMailStore {
         `INSERT INTO messages (id, thread_id, owner_id, account_id, rfc_message_id, in_reply_to,
            references_json, from_address, from_name, to_addresses_json, cc_addresses_json, reply_to_json,
            subject, body_text, body_html, attachments_json, phishing_signals_json, folder, category, focus,
-           unread, sent_at, created_at, updated_at, phishing_json, classification_json, provider_message_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           unread, sent_at, created_at, updated_at, phishing_json, classification_json, provider_message_id, removed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            phishing_json = COALESCE(excluded.phishing_json, messages.phishing_json),
            classification_json = COALESCE(excluded.classification_json, messages.classification_json),
            provider_message_id = COALESCE(excluded.provider_message_id, messages.provider_message_id),
+           removed_at = COALESCE(excluded.removed_at, messages.removed_at),
            thread_id = excluded.thread_id,
            owner_id = excluded.owner_id,
            account_id = excluded.account_id,
@@ -1417,6 +1427,7 @@ export class SqliteMailStore {
         message.phishing === undefined ? null : jsonText(message.phishing, 'null'),
         message.classification === undefined ? null : jsonText(message.classification, 'null'),
         message.providerMessageId ?? null,
+        message.removedAt ?? null,
       );
   }
 
@@ -1514,6 +1525,14 @@ export class SqliteMailStore {
     const oldest = pageRows[0];
     const nextCursor = hasMore && oldest ? encodeCursor('m', [toText(oldest.sent_at), toText(oldest.id)]) : null;
     return { messages: pageRows.map(rowToMessage), nextCursor };
+  }
+
+  /** True when the thread has tombstoned copies and no live copy left (hidden from thread lists). */
+  hasOnlyRemovedMessages(threadId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT ${REMOVED_ONLY_THREAD_SQL} AS hidden FROM threads WHERE thread_id = ?`)
+      .get(threadId) as Row | undefined;
+    return toNumber(row?.hidden) === 1;
   }
 
   /** Every message of a thread, oldest first, uncapped (boot hydration and full thread restore). */

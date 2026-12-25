@@ -1396,6 +1396,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       classification,
       phishing,
       unread: row.unread ?? thread.unread,
+      ...(row.providerMessageId ? { providerMessageId: row.providerMessageId } : {}),
       createdAt: row.createdAt,
     };
   };
@@ -1622,7 +1623,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     const row = sqliteStore.getThread(threadId);
     if (!row || row.ownerId !== ownerId) return;
     const messages = sqliteStore.listMessagesByThread(threadId).map((m) => recordToMessage(m, row));
-    inbox.restoreThread(recordToThread(row, messages));
+    inbox.restoreThread(recordToThread(row, messages), messages, { removedOnly: sqliteStore.hasOnlyRemovedMessages(threadId) });
   };
 
   /** Loads a sqlite-persisted thread into the inbox engine when it is not in memory yet. */
@@ -1699,7 +1700,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (inbox.getThread(row.threadId)) continue;
         try {
           const messages = store.listMessagesByThread(row.threadId).map((m) => recordToMessage(m, row));
-          inbox.restoreThread(recordToThread(row, messages));
+          inbox.restoreThread(recordToThread(row, messages), messages, { removedOnly: store.hasOnlyRemovedMessages(row.threadId) });
           counts.threads += 1;
         } catch (error) {
           counts.failed += 1;
