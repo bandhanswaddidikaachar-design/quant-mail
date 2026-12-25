@@ -607,6 +607,53 @@ describe('Quant ID OIDC provider', () => {
     expect(refreshedPayload['name']).toBe('quantyoidc');
   }, 30_000);
 
+  it('accepts only the exact registered search redirect URI for quanty-agent', async () => {
+    const SEARCH_REDIRECT = 'https://search.quantrinity.in/';
+    const searchOptions = {
+      ...quantIdOptions,
+      clients: quantIdOptions.clients.map((c) =>
+        c.client_id === 'quanty-agent' ? { ...c, redirect_uris: ['https://quanty.test/auth/callback', SEARCH_REDIRECT] } : c,
+      ),
+    };
+    const base = await startServer({ requireAuth: true, quantId: searchOptions });
+    await signup(base, 'quantsearch');
+    const { challenge } = pkcePair();
+    const authParams = (redirectUri: string) => ({
+      client_id: 'quanty-agent',
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      scope: 'openid profile',
+      state: 'state-s',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+    });
+
+    const callback = await authorize(base, authParams(SEARCH_REDIRECT), {
+      identifier: 'quantsearch',
+      redirectUri: SEARCH_REDIRECT,
+    });
+    expect(callback.searchParams.get('error')).toBeNull();
+    expect(callback.searchParams.get('code')).toBeTruthy();
+
+    const lookalikes = [
+      'https://search.quantrinity.in',
+      'https://search.quantrinity.in/callback',
+      'https://search.quantrinity.in/?next=1',
+      'https://search.quantrinity.in:8443/',
+      'https://search.quantrinity.in.evil.test/',
+      'https://evil.search.quantrinity.in/',
+      'https://search.quantrinity.in@evil.test/',
+      'http://search.quantrinity.in/',
+    ];
+    for (const uri of lookalikes) {
+      const res = await fetch(`${base}/oidc/auth?${new URLSearchParams(authParams(uri)).toString()}`, {
+        redirect: 'manual',
+      });
+      expect(res.status, uri).toBe(400);
+      expect(res.headers.get('location'), uri).toBeNull();
+    }
+  }, 30_000);
+
   it('renders the interaction page as clean UTF-8 without double-encoded mojibake', async () => {
     const base = await startServer();
     const { challenge } = pkcePair();
