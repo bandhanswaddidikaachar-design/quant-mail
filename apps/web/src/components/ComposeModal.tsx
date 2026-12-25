@@ -1204,6 +1204,16 @@ export default function ComposeModal({
             >
               {expanded ? <Minimize2 size={14} aria-hidden /> : <Maximize2 size={14} aria-hidden />}
             </button>
+            <button
+              type="button"
+              className="qc-btn qc-title-discard"
+              onClick={handleDiscard}
+              disabled={sending}
+              aria-label="Discard draft"
+              title="Discard draft"
+            >
+              Discard
+            </button>
             <button type="button" className="qc-icon-btn" onClick={requestClose} aria-label="Close" title="Close">
               <X size={14} aria-hidden />
             </button>

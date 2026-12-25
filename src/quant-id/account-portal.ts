@@ -176,6 +176,15 @@ function portalCsrfToken(csrfSecret: string, accountId: string): string {
   return createHmac('sha256', csrfSecret).update(`csrf:${accountId}`, 'utf8').digest('base64url');
 }
 
+/**
+ * The auth-security store keeps timestamps in unix seconds. The portal renders milliseconds, so
+ * callers convert at the boundary with this helper. Passing seconds straight through renders
+ * every date as 1970-01-21.
+ */
+export function unixSecondsToMs(seconds: number): number {
+  return Number.isFinite(seconds) ? Math.trunc(seconds) * 1000 : 0;
+}
+
 function formatTimestamp(value: number | null | undefined): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
   const date = new Date(value);
@@ -836,8 +845,8 @@ input:not([type="hidden"]):focus,select:focus,textarea:focus{
 .avatar-fallback{
   width:96px;height:96px;border-radius:50%;flex-shrink:0;
   display:inline-flex;align-items:center;justify-content:center;
-  background:linear-gradient(135deg,#7C5CFF,#4F8BFF 55%,#22D3EE);
-  color:#0B0D12;font-size:30px;font-weight:700;letter-spacing:.02em;
+  background:#2A3142;
+  color:#F9FAFB;font-size:30px;font-weight:700;letter-spacing:.02em;
 }
 .kv{display:grid;grid-template-columns:minmax(90px,140px) minmax(0,1fr);gap:6px 14px;margin:0 0 14px;font-size:13.5px}
 .kv dt{color:#9CA3AF}

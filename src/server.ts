@@ -30,7 +30,7 @@ import {
   type QuantIdHandler,
   type QuantIdOptions,
 } from './quant-id/config.js';
-import { listPortalActivity, readAvatar } from './quant-id/account-portal.js';
+import { listPortalActivity, readAvatar, unixSecondsToMs } from './quant-id/account-portal.js';
 import { createAiMailAssistant, handleAiMailRequest, type QuantyChatWorkspaceContext } from './ai-mail-assistant.js';
 import { createQuantyWorkspaceTools, type QuantyWorkspaceAdapter } from './quanty-workspace.js';
 import { AccountOAuthError, AccountOAuthManager, isOAuthProviderId } from './account-oauth.js';
@@ -2935,8 +2935,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
                 return authSecurityStore.listPasskeys(accountId).map((passkey) => ({
                   id: passkey.id,
                   name: passkey.name,
-                  createdAt: passkey.createdAt,
-                  lastUsedAt: passkey.lastUsedAt,
+                  createdAt: unixSecondsToMs(passkey.createdAt),
+                  lastUsedAt: passkey.lastUsedAt == null ? null : unixSecondsToMs(passkey.lastUsedAt),
                 }));
               } catch {
                 return [];
@@ -2971,8 +2971,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
                 return authSecurityStore.listActiveSessions(accountId, t).map((session) => ({
                   id: session.id,
                   label: describeUserAgent(session.userAgent) ?? session.clientLabel ?? 'Unknown device',
-                  createdAt: session.createdAt,
-                  lastSeenAt: session.lastSeenAt,
+                  createdAt: unixSecondsToMs(session.createdAt),
+                  lastSeenAt: unixSecondsToMs(session.lastSeenAt),
                   kind: 'browser' as const,
                   current: false,
                 }));
