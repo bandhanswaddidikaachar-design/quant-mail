@@ -820,6 +820,136 @@ function vcardToInput(lines: VLine[]): Raw {
 }
 
 // ---------------------------------------------------------------------------
+// vCard 4.0 (RFC 6350) — additive read/write alongside vCard 3.0
+// ---------------------------------------------------------------------------
+
+export type VcardVersion = '3.0' | '4.0';
+
+export interface ParsedVcardContact {
+  /** Card UID (with leading `urn:uuid:` stripped when present). */
+  uid?: string;
+  /** Declared vCard version (defaults to '3.0' when absent or unrecognized). */
+  version: VcardVersion;
+  /** Create/update input fields compatible with PeopleStore.create / PeopleStore.update. */
+  fields: Record<string, unknown>;
+  /** Optional inline PHOTO converted to a data URL (if supported image mime). */
+  photoDataUrl?: string;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const TEL_URI_SAFE_RE = /^[+\d][\d().-]*$/;
+const PHOTO_MIME_BY_TYPE: Record<string, PhotoMime> = {
+  PNG: 'image/png',
+  'IMAGE/PNG': 'image/png',
+  JPEG: 'image/jpeg',
+  JPG: 'image/jpeg',
+  'IMAGE/JPEG': 'image/jpeg',
+  WEBP: 'image/webp',
+  'IMAGE/WEBP': 'image/webp',
+};
+
+/** Serializes one contact as an RFC 6350 vCard 4.0 document (CRLF, 75-octet folded). */
+export function contactToVcard4(c: Contact, uidOverride?: string): string {
+  const rawUid = (uidOverride ?? c.id).replace(CONTROL_CHARS, '').trim() || c.id;
+  const uidValue = rawUid.toLowerCase().startsWith('urn:uuid:')
+    ? rawUid
+    : UUID_RE.test(rawUid)
+      ? `urn:uuid:${rawUid}`
+      : rawUid;
+  const lines: string[] = [
+    'BEGIN:VCARD',
+    'VERSION:4.0',
+    'PRODID:-//QuantMail//People//EN',
+    'KIND:individual',
+    `UID:${uidValue}`,
+    `FN:${vEsc(c.displayName)}`,
+    `N:${vEsc(c.surname ?? '')};${vEsc(c.givenName ?? '')};;;`,
+  ];
+  if (c.nickname) lines.push(`NICKNAME:${vEsc(c.nickname)}`);
+  if (c.company || c.department) lines.push(`ORG:${vEsc(c.company ?? '')};${vEsc(c.department ?? '')}`);
+  if (c.jobTitle) lines.push(`TITLE:${vEsc(c.jobTitle)}`);
+  for (const e of c.emails) {
+    const t = e.type === 'work' ? ';TYPE=work' : e.type === 'home' ? ';TYPE=home' : '';
+    lines.push(`EMAIL${t}:${vEsc(e.address)}`);
+  }
+  for (const p of c.phones) {
+    const t = p.type === 'mobile' ? 'cell' : p.type === 'work' ? 'work,voice' : p.type === 'home' ? 'home,voice' : 'voice';
+    if (TEL_URI_SAFE_RE.test(p.number)) {
+      lines.push(`TEL;VALUE=uri;TYPE="${t}":tel:${p.number}`);
+    } else {
+      lines.push(`TEL;TYPE="${t}":${vEsc(p.number)}`);
+    }
+  }
+  for (const a of c.addresses) {
+    const t = a.type === 'work' ? 'work' : a.type === 'home' ? 'home' : 'other';
+    lines.push(
+      `ADR;TYPE=${t}:;;${vEsc(a.street ?? '')};${vEsc(a.city ?? '')};${vEsc(a.region ?? '')};${vEsc(a.postalCode ?? '')};${vEsc(a.country ?? '')}`,
+    );
+  }
+  if (c.birthday) lines.push(`BDAY:${c.birthday.replace(/-/g, '')}`);
+  if (c.website) lines.push(`URL:${c.website}`);
+  if (c.notes) lines.push(`NOTE:${vEsc(c.notes)}`);
+  if (c.categories.length > 0) lines.push(`CATEGORIES:${c.categories.map(vEsc).join(',')}`);
+  if (c.favorite) lines.push('X-QUANTMAIL-FAVORITE:TRUE');
+  lines.push(`REV:${vcardRev(c.updatedAt)}`, 'END:VCARD');
+  return lines.map(foldVcardLine).join('\r\n') + '\r\n';
+}
+
+/** Serializes a contact as either vCard 3.0 or vCard 4.0. */
+export function contactToVcardVersion(c: Contact, version: VcardVersion, uidOverride?: string): string {
+  if (version === '4.0') return contactToVcard4(c, uidOverride);
+  if (!uidOverride || uidOverride === c.id) return contactToVcard(c);
+  const cleanUid = uidOverride.replace(CONTROL_CHARS, '').trim();
+  if (!cleanUid) return contactToVcard(c);
+  return contactToVcard({ ...c, id: cleanUid });
+}
+
+function extractPhotoDataUrl(l: VLine): string | undefined {
+  const val = l.value.trim();
+  if (/^data:image\/(png|jpeg|webp);base64,/i.test(val)) return val;
+  const media = (l.params.MEDIATYPE ?? [])[0] ?? '';
+  const type = (l.params.TYPE ?? []).find((t) => PHOTO_MIME_BY_TYPE[t] !== undefined) ?? '';
+  const mime = PHOTO_MIME_BY_TYPE[media] ?? PHOTO_MIME_BY_TYPE[type];
+  const encoding = (l.params.ENCODING ?? [])[0] ?? '';
+  if (mime && (encoding === 'B' || encoding === 'BASE64' || !val.includes(':'))) {
+    const clean = val.replace(/\s+/g, '');
+    if (clean.length > 0) return `data:${mime};base64,${clean}`;
+  }
+  return undefined;
+}
+
+/**
+ * Parses vCard 4.0 (and 3.0) text into structured contacts suitable for CardDAV PUT/import.
+ * Preserves UID and inline PHOTO metadata in addition to PeopleStore fields.
+ */
+export function parseVcard4(vcf: string): ParsedVcardContact[] {
+  const cards = parseVcardText(vcf);
+  const out: ParsedVcardContact[] = [];
+  for (const lines of cards) {
+    let version: VcardVersion = '3.0';
+    let uid: string | undefined;
+    let photoDataUrl: string | undefined;
+    for (const l of lines) {
+      if (l.name === 'VERSION') {
+        const v = l.value.trim();
+        if (v.startsWith('4.')) version = '4.0';
+      } else if (l.name === 'UID') {
+        const raw = vUnesc(l.value).replace(CONTROL_CHARS, '').trim();
+        if (raw) uid = raw.replace(/^urn:uuid:/i, '');
+      } else if (l.name === 'PHOTO' && !photoDataUrl) {
+        photoDataUrl = extractPhotoDataUrl(l);
+      }
+    }
+    const fields = vcardToInput(lines);
+    const parsed: ParsedVcardContact = { version, fields };
+    if (uid) parsed.uid = uid;
+    if (photoDataUrl) parsed.photoDataUrl = photoDataUrl;
+    out.push(parsed);
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
 

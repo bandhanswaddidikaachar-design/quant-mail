@@ -116,6 +116,7 @@ import { createFilesRoutes } from './files-routes.js';
 import { createMailRulesRoutes } from './mail-rules.js';
 import { createSearchRoutes } from './search-routes.js';
 import { registerDriveRoutes } from './drive/index.js';
+import { createAppPasswordAuthenticator, createDavRoutes, isDavPath } from './dav-routes.js';
 import { IdempotencyError, IdempotencyStore, hashIdempotentRequest, normalizeIdempotencyKey } from './idempotency.js';
 import { SendRateLimitError, createSendRateLimiter, parseSendLimit, type SendRateLimiterOptions } from './send-rate-limit.js';
 import { WebhookReplayCache, WebhookReplayError } from './webhook-replay.js';
@@ -2536,6 +2537,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     peopleDbPath: domainDbPath('people.sqlite', dbPath, domainDataDir, join, dirname),
   });
   const driveRoutes = registerDriveRoutes({ mailDbPath: dbPath, dataDir: domainDataDir });
+  const davRoutes = createDavRoutes({
+    calendarDbPath: domainDbPath('calendar.sqlite', dbPath, domainDataDir, join, dirname),
+    peopleDbPath: domainDbPath('people.sqlite', dbPath, domainDataDir, join, dirname),
+    davDbPath: domainDbPath('dav.sqlite', dbPath, domainDataDir, join, dirname),
+    trustProxy: process.env['QUANTMAIL_TRUST_PROXY'] === 'true',
+    requireTls: process.env['NODE_ENV'] === 'production' && process.env['QUANTMAIL_DAV_ALLOW_HTTP'] !== 'true',
+    authenticate: createAppPasswordAuthenticator({
+      verifyApiKey: (token) => developerApi.verifyApiKey(token),
+      resolveOwner: (ownerId) => {
+        const user = getUserById(ownerId);
+        const aliases = accountSync.listAccounts(ownerId).map((a) => a.email.toLowerCase());
+        if (!user && aliases.length === 0) return null;
+        return {
+          ownerId,
+          email: user?.email ?? aliases[0] ?? ownerId,
+          ...(user?.handle ? { handle: user.handle } : {}),
+          ...(user?.displayName ? { displayName: user.displayName } : {}),
+          aliases,
+        };
+      },
+    }),
+  });
   const domainRoutes: DomainRoutes[] = [calendarRoutes, peopleRoutes, filesRoutes, rulesRoutes, searchRoutes, driveRoutes];
   const DOMAIN_PATH = /^\/v1\/(calendar|people|files|search|drive|mail\/rules)(\/|$)/;
 
@@ -3213,6 +3236,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           await handler.handle(req, res, rawPath);
           return;
         }
+      }
+
+      // CalDAV / CardDAV (/.well-known/caldav, /.well-known/carddav, /dav/*) uses HTTP Basic app passwords.
+      if (isDavPath(rawPath) && (await davRoutes.handle(req, res, rawPath))) {
+        return;
       }
 
       // GET / or /index.html — QuantMail web client
@@ -6177,6 +6205,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       } catch {
         // already closed
       }
+    }
+    try {
+      davRoutes.close();
+    } catch {
+      // already closed
     }
     await new Promise<void>((resolve, reject) => {
       server.close((err) => {
