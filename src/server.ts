@@ -1396,6 +1396,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       classification,
       phishing,
       unread: row.unread ?? thread.unread,
+      ...(row.providerMessageId ? { providerMessageId: row.providerMessageId } : {}),
       createdAt: row.createdAt,
     };
   };
@@ -1573,6 +1574,36 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
   };
   accountSync.setAccountPersistence(persistAccount);
 
+  /** Writes a provider removal's tombstone to SQLite; throws on failure so the sync pass retries. */
+  const persistRemoval = (ownerId: string, accountId: string, providerMessageId: string): void => {
+    if (!sqliteStore) return;
+    sqliteStore.markMessageRemovedByProviderId(ownerId, accountId, providerMessageId, new Date().toISOString());
+  };
+
+  /**
+   * Re-writes thread summary rows for a removal: the in-memory thread already reflects the
+   * removal (count/unread), so this heals a summary row left stale by a prior failed pass.
+   * Looks the thread up by provider id in storage, because the removed copy is no longer
+   * in the in-memory thread. Throws on failure so the sync pass retries instead of
+   * advancing the cursor.
+   */
+  const repairRemovalThreads = (ownerId: string, accountId: string, providerMessageId: string): void => {
+    if (!sqliteStore || !ownerId.trim() || !accountId.trim() || !providerMessageId.trim()) return;
+    const rows = sqliteStore.db
+      .prepare(
+        'SELECT DISTINCT thread_id FROM messages WHERE owner_id = ? AND account_id = ? AND provider_message_id = ?',
+      )
+      .all(ownerId, accountId, providerMessageId) as Array<{ thread_id?: unknown }>;
+    for (const row of rows) {
+      const threadId = typeof row.thread_id === 'string' ? row.thread_id : '';
+      if (!threadId) continue;
+      const thread = inbox.getThread(threadId, ownerId);
+      if (!thread) continue;
+      const existing = sqliteStore.getThread(threadId);
+      sqliteStore.upsertThread(threadToRecord(thread, existing?.createdAt));
+    }
+  };
+
   const accountImports = new AccountSyncCoordinator(accountSync, inbox, ({ thread, message }) => {
     if (!sqliteStore) return;
     try {
@@ -1597,7 +1628,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     } catch {
       throw new MultiAccountSyncError('IMPORT_SAVE_FAILED', 'Could not save imported message', 500);
     }
-  });
+  }, persistRemoval, repairRemovalThreads);
 
   /** Re-registers a persisted account row in the sync engine (same accountId). */
   const restoreAccountFromRecord = (row: SqliteAccountRecord): RedactedMailAccount =>
@@ -1622,7 +1653,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     const row = sqliteStore.getThread(threadId);
     if (!row || row.ownerId !== ownerId) return;
     const messages = sqliteStore.listMessagesByThread(threadId).map((m) => recordToMessage(m, row));
-    inbox.restoreThread(recordToThread(row, messages));
+    inbox.restoreThread(recordToThread(row, messages), messages, { removedOnly: sqliteStore.hasOnlyRemovedMessages(threadId) });
   };
 
   /** Loads a sqlite-persisted thread into the inbox engine when it is not in memory yet. */
@@ -1699,7 +1730,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         if (inbox.getThread(row.threadId)) continue;
         try {
           const messages = store.listMessagesByThread(row.threadId).map((m) => recordToMessage(m, row));
-          inbox.restoreThread(recordToThread(row, messages));
+          inbox.restoreThread(recordToThread(row, messages), messages, { removedOnly: store.hasOnlyRemovedMessages(row.threadId) });
           counts.threads += 1;
         } catch (error) {
           counts.failed += 1;
