@@ -20,6 +20,7 @@ import {
   type MailAccount,
   type MailProviderType,
 } from './api';
+import { isProviderReauthCode, syncFailureText } from './account-errors';
 import type { MailPrefs } from './api-mail';
 
 export {
@@ -489,31 +490,7 @@ function toCheck(value: unknown): ConnectionCheck | undefined {
   return undefined;
 }
 
-const CONNECTION_ERRORS: Record<string, string> = {
-  AUTH_FAILED: 'the server rejected the username or app password',
-  TIMEOUT: 'the server did not answer in time',
-  CONNECT_FAILED: 'could not reach the server; check the host and port',
-  TLS_FAILED: 'a secure connection could not be set up; check the port',
-  NOT_CONFIGURED: 'server details are missing',
-  ERROR: 'the server returned an error',
-};
-
-const OAUTH_ERRORS: Record<string, string> = {
-  OAUTH_NOT_CONFIGURED: 'Sign-in with this provider is not set up on QuantMail yet.',
-  OAUTH_TOKEN_INVALID: 'The provider sign-in has expired. Connect the account again.',
-  OAUTH_TIMEOUT: 'The provider did not answer in time. Try again.',
-};
-
-/** Turns a connection error code such as IMAP_AUTH_FAILED into a sentence. Unknown text passes through. */
-export function connectionErrorText(code: string | undefined): string {
-  if (!code) return 'Connection failed.';
-  if (OAUTH_ERRORS[code]) return OAUTH_ERRORS[code];
-  const match = /^(IMAP|SMTP)_([A-Z_]+)$/.exec(code);
-  if (match && CONNECTION_ERRORS[match[2]]) {
-    return `${match[1] === 'IMAP' ? 'Incoming mail (IMAP)' : 'Outgoing mail (SMTP)'}: ${CONNECTION_ERRORS[match[2]]}.`;
-  }
-  return code;
-}
+export { connectionErrorText } from './account-errors';
 
 /** Probes IMAP/SMTP with the given details before connecting. Nothing is saved. */
 export async function probeMailbox(input: MailboxConnectionInput): Promise<ConnectionTestResult> {
@@ -557,10 +534,14 @@ export interface ResumeResult {
 }
 
 export async function resumeAccount(accountId: string): Promise<ResumeResult> {
-  const data = await request<{ account?: LinkedAccount; ingested?: number; syncError?: string }>(
-    `/v1/accounts/${enc(accountId)}/resume`,
-    { method: 'POST', body: {} },
-  );
+  const data = await request<{
+    ok?: boolean;
+    account?: LinkedAccount;
+    ingested?: number;
+    syncError?: string;
+    error?: { code?: string };
+  }>(`/v1/accounts/${enc(accountId)}/resume`, { method: 'POST', body: {} });
+  assertSyncOk(data);
   return {
     account: data?.account ?? null,
     ingested: typeof data?.ingested === 'number' ? data.ingested : 0,
@@ -568,8 +549,20 @@ export async function resumeAccount(accountId: string): Promise<ResumeResult> {
   };
 }
 
+/** A 200 with ok:false is a failed sync. A 409 ACCOUNT_NEEDS_REAUTH arrives as an ApiError from `request`. */
+function assertSyncOk(data: { ok?: boolean; syncError?: string; error?: { code?: string } } | undefined): void {
+  if (data?.ok !== false) return;
+  const code = data.error?.code ?? data.syncError;
+  if (isProviderReauthCode(code)) throw new ApiError('Reconnect this mailbox.', 409, 'ACCOUNT_NEEDS_REAUTH');
+  throw new ApiError(syncFailureText(code), 200, 'SYNC_FAILED');
+}
+
 export async function syncAccount(accountId: string): Promise<void> {
-  await request(`/v1/accounts/${enc(accountId)}/sync`, { method: 'POST', body: {} });
+  const data = await request<{ ok?: boolean; syncError?: string; error?: { code?: string } }>(
+    `/v1/accounts/${enc(accountId)}/sync`,
+    { method: 'POST', body: {} },
+  );
+  assertSyncOk(data);
 }
 
 export async function disconnectAccount(accountId: string): Promise<void> {

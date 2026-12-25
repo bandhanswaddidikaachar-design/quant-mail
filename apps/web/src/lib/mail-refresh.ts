@@ -49,6 +49,8 @@ export function syncFailure(error: unknown): string {
       return 'Reconnect this mailbox in Settings → Accounts.';
     }
     if (error.code === 'OAUTH_NOT_CONFIGURED') return 'Sign-in with this provider is not available on this server yet.';
+    // HTTP 200 with ok:false: the client already turned the server's reason into this message.
+    if (error.status === 200 && error.message) return error.message;
     if (error.code === 'NETWORK_ERROR') return 'Cannot reach QuantMail. Check your connection and retry.';
   }
   return 'Mailbox sync failed. Try again in Settings → Accounts.';
