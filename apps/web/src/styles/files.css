@@ -550,3 +550,42 @@
 @media (prefers-reduced-motion: reduce) and (max-width: 767px) {
   .qf-fab { transition: none; transform: none !important; }
 }
+
+/* Version history and sharing panels (B2a/B2b). Mounted as a full-width row under a file. */
+.qf-versions-host,
+.qf-acl-host { display: block; grid-column: 1 / -1; padding: 0; border-bottom: 1px solid var(--border-soft); }
+.qf-versions,
+.qf-acl {
+  margin: 0;
+  padding: 12px 16px 14px 56px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--card);
+}
+.qf-versions-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.qf-versions-title,
+.qf-acl-title { margin: 0; font-size: 13px; font-weight: 600; }
+.qf-versions-list,
+.qf-acl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.qf-version-row,
+.qf-acl-row {
+  display: grid;
+  grid-template-columns: minmax(140px, 2fr) minmax(120px, 2fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+}
+.qf-version-current { color: var(--brand); font-weight: 600; }
+.qf-versions-error,
+.qf-acl-error { margin: 0; color: var(--danger); font-size: 12px; }
+.qf-versions-notice,
+.qf-acl-notice { margin: 0; color: var(--muted); font-size: 12px; }
+.qf-acl-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.qf-acl-form .qf-input { min-width: 180px; }
+@media (max-width: 767px) {
+  .qf-versions,
+  .qf-acl { padding: 12px 14px; }
+  .qf-version-row,
+  .qf-acl-row { grid-template-columns: 1fr; }
+}

@@ -457,6 +457,66 @@ export async function restoreDriveVersion(fileId: string, versionNum: number): P
   return { file };
 }
 
+/* ------------------------------------------------------------------ */
+/* ACL sharing (B2b). Only the owner may list, grant or revoke.        */
+/* ------------------------------------------------------------------ */
+
+export interface DriveGrant {
+  id: string;
+  fileId: string;
+  principalId: string;
+  role: 'viewer' | 'editor';
+  expiresAt: string | null;
+  createdAt: string;
+}
+
+function normalizeGrant(raw: unknown): DriveGrant | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const g = raw as Record<string, unknown>;
+  if (typeof g['id'] !== 'string' || typeof g['fileId'] !== 'string' || typeof g['principalId'] !== 'string') return null;
+  if (g['role'] !== 'viewer' && g['role'] !== 'editor') return null;
+  return {
+    id: g['id'],
+    fileId: g['fileId'],
+    principalId: g['principalId'],
+    role: g['role'],
+    expiresAt: typeof g['expiresAt'] === 'string' ? g['expiresAt'] : null,
+    createdAt: typeof g['createdAt'] === 'string' ? g['createdAt'] : '',
+  };
+}
+
+function normalizeGrants(raw: unknown): DriveGrant[] {
+  if (!Array.isArray(raw)) throw new ApiError('Sharing response was malformed', 502, 'INVALID_GRANT_LIST');
+  return raw.map(normalizeGrant).filter((g): g is DriveGrant => g !== null);
+}
+
+const aclPath = (fileId: string) => `/v1/drive/files/${encodeURIComponent(fileId)}/acl`;
+
+/** Lists who the file is shared with. Non-owners get 403 (acl_manage is owner-only). */
+export async function listDriveGrants(fileId: string): Promise<DriveGrant[]> {
+  const data = await request<{ grants?: unknown }>(aclPath(fileId));
+  return normalizeGrants(data?.grants);
+}
+
+/** Shares the file with one user as viewer or editor. Granting again updates the role. */
+export async function grantDriveAccess(
+  fileId: string,
+  input: { principalEmail: string; role: 'viewer' | 'editor'; expiresAt?: string | null },
+): Promise<DriveGrant[]> {
+  const body: Record<string, unknown> = { principalType: 'user', principalEmail: input.principalEmail, role: input.role };
+  if (input.expiresAt) body['expiresAt'] = input.expiresAt;
+  const data = await request<{ grants?: unknown }>(aclPath(fileId), { method: 'POST', body });
+  return normalizeGrants(data?.grants);
+}
+
+/** Removes one user's access. */
+export async function revokeDriveAccess(fileId: string, principalId: string): Promise<DriveGrant[]> {
+  const data = await request<{ grants?: unknown }>(`${aclPath(fileId)}/${encodeURIComponent(principalId)}`, {
+    method: 'DELETE',
+  });
+  return normalizeGrants(data?.grants);
+}
+
 /** Starts the browser download through the presigned GET (the server signs Content-Disposition: attachment). */
 export async function downloadDriveFile(file: Pick<DriveFile, 'id' | 'name'>): Promise<void> {
   const { url } = await getDriveDownload(file.id);

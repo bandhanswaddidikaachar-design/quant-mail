@@ -13,6 +13,7 @@ import {
   driveMime,
   filesFromDataTransfer,
   filterDriveFiles,
+  grantDriveAccess,
   isDriveDisabled,
   isFinalUploadError,
   listDriveFiles,
@@ -510,5 +511,31 @@ describe('runDriveUpload review fixes (#1325)', () => {
     expect(calls.filter((c) => c.url.endsWith('/complete'))).toHaveLength(1);
     expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
     expect(isFinalUploadError(new ApiError('x', 409, 'UPLOAD_NOT_FOUND'))).toBe(false);
+  });
+});
+
+describe('grantDriveAccess request body (B2b)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('sends principalEmail, not principalId, so the server resolves the grantee', async () => {
+    const calls = stubFetch(() => ({ body: { grants: [] } }));
+    await grantDriveAccess('f1', { principalEmail: 'bob@quantmail.in', role: 'editor', expiresAt: '2027-01-10T23:59:59.999Z' });
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].url).toContain('/v1/drive/files/f1/acl');
+    expect(calls[0].body).toEqual({
+      principalType: 'user',
+      principalEmail: 'bob@quantmail.in',
+      role: 'editor',
+      expiresAt: '2027-01-10T23:59:59.999Z',
+    });
+    expect(calls[0].body).not.toHaveProperty('principalId');
+  });
+
+  it('omits expiresAt when no expiry is set', async () => {
+    const calls = stubFetch(() => ({ body: { grants: [] } }));
+    await grantDriveAccess('f1', { principalEmail: 'bob@quantmail.in', role: 'viewer' });
+    expect(calls[0].body).not.toHaveProperty('expiresAt');
   });
 });

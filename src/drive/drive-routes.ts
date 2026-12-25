@@ -60,6 +60,8 @@ import {
 } from './drive-multipart.js';
 
 export interface RegisterDriveRoutesOptions {
+  /** Resolves a QuantMail sign-in email to the user id that ACL grants store. Null when no user has it. */
+  resolveUserIdByEmail?: (email: string) => string | null;
   /** Path to drive.sqlite. Defaults to drive.sqlite next to the mail DB / data dir. */
   dbPath?: string;
   /** Data directory override (QUANTMAIL_DATA_DIR). */
@@ -625,10 +627,20 @@ export function registerDriveRoutes(ctx: RegisterDriveRoutesOptions = {}): Drive
     const body = await reqCtx.readJson();
     const principalType = body['principalType'] === undefined ? 'user' : body['principalType'];
     if (principalType !== 'user') throw badRequest('Only user principals are supported', 'INVALID_PRINCIPAL');
-    const rawPrincipal = body['principalId'];
-    if (typeof rawPrincipal !== 'string') throw badRequest('principalId is required', 'INVALID_PRINCIPAL');
+    let rawPrincipal: unknown = body['principalId'];
+    // A grant by email is resolved to the grantee's user id, which is what ACL checks compare against.
+    if (rawPrincipal === undefined && typeof body['principalEmail'] === 'string') {
+      const email = body['principalEmail'].trim().toLowerCase();
+      if (!email || !ctx.resolveUserIdByEmail) throw new RouteError('GRANTEE_NOT_FOUND', 404, 'No QuantMail user with that address');
+      const resolved = ctx.resolveUserIdByEmail(email);
+      if (!resolved) throw new RouteError('GRANTEE_NOT_FOUND', 404, 'No QuantMail user with that address');
+      rawPrincipal = resolved;
+    }
+    if (typeof rawPrincipal !== 'string') throw badRequest('principalId or principalEmail is required', 'INVALID_PRINCIPAL');
     const principalId = safeOwnerId(rawPrincipal);
-    if (principalId === file.ownerId) throw badRequest('Owner already has full access', 'INVALID_PRINCIPAL');
+    if (principalId === file.ownerId || principalId === actorId) {
+      throw badRequest('Owner already has full access', 'INVALID_PRINCIPAL');
+    }
     const role = body['role'];
     if (!isGrantableRole(role)) throw badRequest('role must be viewer or editor', 'INVALID_ROLE');
     const nowDate = now();

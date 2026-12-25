@@ -2,7 +2,7 @@
  * Tests for Drive ACL enforcement across the full role matrix: owner, editor, viewer, and no access
  * (including expiry, revocation, and owner-key preservation when an editor writes a new version).
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { RouteError, type RouteContext } from '../src/route-context.js';
 import { DEFAULT_DRIVE_BUCKET, DRIVE_MULTIPART_MIN_PART_BYTES, registerDriveRoutes, type DriveConfig, type DriveRoutes } from '../src/drive/index.js';
 
@@ -238,5 +238,52 @@ describe('Drive ACL role matrix (owner, editor, viewer, no access)', () => {
     expect((await call(routes, 'alice', 'POST', `/v1/drive/files/${fileId}/acl`, { principalId: 'alice', role: 'editor' })).status).toBe(400);
     expect((await call(routes, 'alice', 'POST', `/v1/drive/files/${fileId}/acl`, { principalType: 'group', principalId: 'eng', role: 'viewer' })).status).toBe(400);
     expect((await call(routes, 'alice', 'POST', `/v1/drive/files/${fileId}/acl`, { principalId: 'bob', role: 'viewer', expiresAt: '2020-01-01T00:00:00.000Z' })).status).toBe(400);
+  });
+});
+
+describe('Drive ACL grant by email (B2b)', () => {
+  const users: Record<string, string> = { 'bob@quantmail.in': 'bob' };
+  let r2: ReturnType<typeof makeFakeR2>;
+  let routes: DriveRoutes;
+
+  beforeEach(() => {
+    r2 = makeFakeR2();
+    routes = registerDriveRoutes({
+      dbPath: ':memory:',
+      config: CFG,
+      fetchImpl: r2.fetchImpl,
+      cleanupIntervalMs: 0,
+      resolveUserIdByEmail: (email: string) => users[email] ?? null,
+    });
+    open.push(routes);
+  });
+
+  async function readyFile(): Promise<string> {
+    const up = await call(routes, 'alice', 'POST', '/v1/drive/uploads', { name: 'brief.md', size: 10, mime: 'text/markdown' });
+    const id = up.body.upload.id as string;
+    await r2.fetchImpl(up.body.url, { method: 'PUT', headers: up.body.headers });
+    expect((await call(routes, 'alice', 'POST', `/v1/drive/uploads/${id}/complete`)).status).toBe(200);
+    return id;
+  }
+
+  it('resolves principalEmail to the grantee user id so that user can read the file', async () => {
+    const fileId = await readyFile();
+    const granted = await call(routes, 'alice', 'POST', `/v1/drive/files/${fileId}/acl`, {
+      principalEmail: 'Bob@QuantMail.in',
+      role: 'viewer',
+    });
+    expect(granted.status).toBe(200);
+    expect(granted.body.grant.principalId).toBe('bob');
+    expect((await call(routes, 'bob', 'GET', `/v1/drive/files/${fileId}/download`)).status).toBe(200);
+  });
+
+  it('returns 404 GRANTEE_NOT_FOUND for an address no user has', async () => {
+    const fileId = await readyFile();
+    const res = await call(routes, 'alice', 'POST', `/v1/drive/files/${fileId}/acl`, {
+      principalEmail: 'nobody@quantmail.in',
+      role: 'viewer',
+    });
+    expect(res.status).toBe(404);
+    expect(res.body.error.code).toBe('GRANTEE_NOT_FOUND');
   });
 });

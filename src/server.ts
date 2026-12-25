@@ -2538,7 +2538,11 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     calendarDbPath: domainDbPath('calendar.sqlite', dbPath, domainDataDir, join, dirname),
     peopleDbPath: domainDbPath('people.sqlite', dbPath, domainDataDir, join, dirname),
   });
-  const driveRoutes = registerDriveRoutes({ mailDbPath: dbPath, dataDir: domainDataDir });
+  const driveRoutes = registerDriveRoutes({
+    mailDbPath: dbPath,
+    dataDir: domainDataDir,
+    resolveUserIdByEmail: (email) => getUserByEmail(email)?.id ?? null,
+  });
   const davRoutes = createDavRoutes({
     calendarDbPath: domainDbPath('calendar.sqlite', dbPath, domainDataDir, join, dirname),
     peopleDbPath: domainDbPath('people.sqlite', dbPath, domainDataDir, join, dirname),

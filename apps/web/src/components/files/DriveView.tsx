@@ -6,9 +6,10 @@
  * server-rendered in tests. The controller is created by FilesApp so uploads keep running while the
  * user switches between Attachments and My Drive.
  */
-import { RotateCcw, CloudUpload, Download, HardDrive, RefreshCw, Trash2, Upload, X } from 'lucide-react';
+import { RotateCcw, CloudUpload, Download, HardDrive, RefreshCw, Trash2, Upload, UserPlus, X } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
 import DriveVersionsPanel from './DriveVersionsPanel';
+import DriveAclPanel from './DriveAclPanel';
 import { ApiError } from '@/lib/api';
 import { formatFileSize } from '@/lib/api-files';
 import {
@@ -443,6 +444,7 @@ function DriveRow({
   onDownload,
   onDelete,
   onShowVersions,
+  onShowShare,
 }: {
   file: DriveFile;
   busy: 'download' | 'delete' | undefined;
@@ -452,6 +454,7 @@ function DriveRow({
   onDownload: (file: DriveFile) => void;
   onDelete: (file: DriveFile) => void;
   onShowVersions: (file: DriveFile) => void;
+  onShowShare: (file: DriveFile) => void;
 }): ReactElement {
   const kind = driveKind(file.mime, file.name);
   return (
@@ -481,6 +484,16 @@ function DriveRow({
           </>
         ) : (
           <>
+            <button
+              type="button"
+              className="qf-icon-btn"
+              aria-label={`Share ${file.name}`}
+              title="Sharing"
+              disabled={file.status !== 'ready' || busy !== undefined}
+              onClick={() => onShowShare(file)}
+            >
+              <UserPlus size={16} />
+            </button>
             <button
               type="button"
               className="qf-icon-btn"
@@ -530,6 +543,8 @@ export default function DriveView({ drive, query, onUpload }: DriveViewProps): R
   const [confirmId, setConfirmId] = useState<string | null>(null);
   // File whose version history is open (B2a). One at a time keeps the list simple.
   const [versionsFileId, setVersionsFileId] = useState<string | null>(null);
+  // File whose sharing panel is open (B2b).
+  const [shareFileId, setShareFileId] = useState<string | null>(null);
   // Row whose delete confirmation was dismissed (Keep or Escape): focus returns to its Delete button.
   const focusBackRef = useRef<string | null>(null);
   const dismissConfirm = useCallback(() => {
@@ -635,6 +650,7 @@ export default function DriveView({ drive, query, onUpload }: DriveViewProps): R
                     drive.remove(target);
                   }}
                   onShowVersions={(target) => setVersionsFileId((current) => (current === target.id ? null : target.id))}
+                  onShowShare={(target) => setShareFileId((current) => (current === target.id ? null : target.id))}
                 />
                 {versionsFileId === file.id ? (
                   <li className="qf-versions-host">
@@ -644,6 +660,11 @@ export default function DriveView({ drive, query, onUpload }: DriveViewProps): R
                       onClose={() => setVersionsFileId(null)}
                       onRestored={() => drive.reload()}
                     />
+                  </li>
+                ) : null}
+                {shareFileId === file.id ? (
+                  <li className="qf-acl-host">
+                    <DriveAclPanel fileId={file.id} fileName={file.name} onClose={() => setShareFileId(null)} />
                   </li>
                 ) : null}
               </Fragment>
