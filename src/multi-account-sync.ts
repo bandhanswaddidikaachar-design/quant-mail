@@ -404,6 +404,13 @@ interface VaultedCursor {
   cursor: SyncCursor;
 }
 
+/** Per-folder checkpoint. Gmail uses `historyId`; Graph uses `deltaToken`. */
+export interface FolderCursor {
+  page?: ProviderPage;
+  historyId?: string;
+  deltaToken?: string;
+}
+
 export interface SyncCursor {
   mailbox?: string;
   page?: ProviderPage;
@@ -423,6 +430,8 @@ export interface SyncCursor {
   requiresFullResync: boolean;
   syncState: 'IDLE' | 'SYNCING' | 'ERROR';
   lastError?: string | null;
+  /** Checkpoints keyed by folder, at most 32. The top-level `mailbox`/`page`/`historyId`/`deltaToken` mirror the last folder synced. */
+  folderCursors?: Record<string, FolderCursor>;
 }
 
 export interface RedactedMailAccount {
@@ -720,6 +729,20 @@ export interface SyncMessageEnvelope {
   flags: string[];
 }
 
+/** A provider message that was deleted or tombstoned. Reported only; the inbox is not updated from it yet. */
+export interface RemovedMessageRef {
+  providerMessageId: string;
+  mailbox: string;
+  reason: 'deleted' | 'removed';
+}
+
+interface ProviderSyncOutcome {
+  messages: SyncMessageEnvelope[];
+  patch: SyncCursorPatch;
+  requiresFullResync: boolean;
+  removed?: RemovedMessageRef[];
+}
+
 export interface LiveSyncOptions {
   /** Injectable fetch implementation (native `fetch` by default) */
   fetchImpl?: typeof fetch;
@@ -733,6 +756,8 @@ export interface LiveSyncOptions {
   signal?: AbortSignal;
   /** Invoked for each message before the cursor advances */
   onMessage?: (message: SyncMessageEnvelope) => void | Promise<void>;
+  /** Invoked for each deleted or tombstoned message, before the cursor advances */
+  onMessageRemoved?: (ref: RemovedMessageRef) => void | Promise<void>;
   /** IMAP client factory override (tests / custom transports) */
   imapClientFactory?: ImapClientFactory;
   /** Internal resume path for non-OAuth accounts retaining their credentials. */
@@ -750,6 +775,8 @@ export interface LiveSyncResult {
   cursor: SyncCursorPatch;
   requiresFullResync: boolean;
   warnings: string[];
+  /** Provider IDs reported removed in this pass. */
+  removedIds?: string[];
   startedAt: string;
   finishedAt: string;
 }
@@ -1835,12 +1862,54 @@ function checkedPage(page: ProviderPage, graph: boolean): ProviderPage {
   return page;
 }
 
+const MAX_FOLDER_CURSORS = 32;
+
+function checkedMessageId(id: unknown): string {
+  providerData(typeof id === 'string' && /^[a-zA-Z0-9_+/=-]{1,1024}$/.test(id));
+  return id;
+}
+
+function checkedFolderCursors(folders: Record<string, FolderCursor>, graph: boolean): Record<string, FolderCursor> {
+  providerData(typeof folders === 'object' && folders !== null && !Array.isArray(folders));
+  const entries = Object.entries(folders);
+  providerData(entries.length <= MAX_FOLDER_CURSORS);
+  for (const [name, folder] of entries) {
+    providerData(name.length > 0 && name.length <= 512);
+    providerData(typeof folder === 'object' && folder !== null);
+    if (folder.page !== undefined) checkedPage(folder.page, graph);
+    if (graph) {
+      if (folder.deltaToken !== undefined) checkedGraphLink(folder.deltaToken);
+    } else if (folder.historyId !== undefined) checkedHistoryId(folder.historyId);
+  }
+  return folders;
+}
+
+/** Own-property lookup. Falls back to the top-level mirror for cursors saved before per-folder state. */
+function folderCursorOf(cursor: SyncCursor, mailbox: string): FolderCursor | undefined {
+  if (cursor.folderCursors && Object.hasOwn(cursor.folderCursors, mailbox)) return cursor.folderCursors[mailbox];
+  if (cursor.mailbox === mailbox) return { page: cursor.page, historyId: cursor.historyId, deltaToken: cursor.deltaToken };
+  return undefined;
+}
+
+function rememberFolderCursor(cursor: SyncCursor, mailbox: string, folder: FolderCursor): void {
+  const folders: Record<string, FolderCursor> = { ...cursor.folderCursors };
+  // Re-insert so the most recently synced folder sorts last; at the cap, evict the least recent one.
+  delete folders[mailbox];
+  if (Object.keys(folders).length >= MAX_FOLDER_CURSORS) delete folders[Object.keys(folders)[0]!];
+  const entry: FolderCursor = {};
+  if (folder.page !== undefined) entry.page = folder.page;
+  if (folder.historyId !== undefined) entry.historyId = folder.historyId;
+  if (folder.deltaToken !== undefined) entry.deltaToken = folder.deltaToken;
+  Object.defineProperty(folders, mailbox, { value: entry, enumerable: true, writable: true, configurable: true });
+  cursor.folderCursors = folders;
+}
+
 function checkedOAuthCursor(cursor: SyncCursor, provider: MailProviderType): SyncCursor {
   const graph = provider === 'OUTLOOK_GRAPH';
   providerData(Number.isSafeInteger(cursor.syncedMessageCount) && cursor.syncedMessageCount >= 0);
   if (cursor.mailbox === undefined) {
     // A failed first pass has diagnostic state but no position from which to resume.
-    providerData(cursor.syncedMessageCount === 0 && !cursor.lastSyncedAt && !cursor.page && !cursor.historyId && !cursor.deltaToken);
+    providerData(cursor.syncedMessageCount === 0 && !cursor.lastSyncedAt && !cursor.page && !cursor.historyId && !cursor.deltaToken && !cursor.folderCursors);
     return cursor;
   }
   providerData(typeof cursor.mailbox === 'string' && cursor.mailbox.length > 0 && cursor.mailbox.length <= 512);
@@ -1849,6 +1918,7 @@ function checkedOAuthCursor(cursor: SyncCursor, provider: MailProviderType): Syn
   if (graph) {
     if (!cursor.page || cursor.deltaToken !== undefined) checkedGraphLink(cursor.deltaToken);
   } else checkedHistoryId(cursor.historyId);
+  if (cursor.folderCursors !== undefined) checkedFolderCursors(cursor.folderCursors, graph);
   return cursor;
 }
 
@@ -2385,10 +2455,15 @@ export class MultiAccountSyncEngine {
 
     if (patch.hasMore !== undefined) cursor.hasMore = patch.hasMore;
     if (patch.mailbox !== undefined) {
+      // Keep the outgoing folder's checkpoint (possibly a legacy top-level one) before the mirror is overwritten.
+      if (cursor.mailbox !== undefined && cursor.mailbox !== patch.mailbox) {
+        rememberFolderCursor(cursor, cursor.mailbox, { page: cursor.page, historyId: cursor.historyId, deltaToken: cursor.deltaToken });
+      }
       cursor.mailbox = patch.mailbox;
       cursor.page = patch.page;
       cursor.historyId = patch.historyId;
       cursor.deltaToken = patch.deltaToken;
+      rememberFolderCursor(cursor, patch.mailbox, { page: patch.page, historyId: patch.historyId, deltaToken: patch.deltaToken });
       requiresFullResync = false;
     }
     if (patch.historyId !== undefined) {
@@ -2667,7 +2742,8 @@ export class MultiAccountSyncEngine {
     const startedAt = this.now().toISOString();
     const maxMessages = clampMaxMessages(options.maxMessages);
     const warnings: string[] = [];
-    const before = { ...record.syncCursor };
+    // Deep copy: `folderCursors` is nested and must survive a rollback unchanged.
+    const before = structuredClone(record.syncCursor);
     record.syncCursor.syncState = 'SYNCING';
     record.updatedAt = startedAt;
 
@@ -2678,6 +2754,12 @@ export class MultiAccountSyncEngine {
         this.assertCurrent(record);
         options.signal?.throwIfAborted();
         await options.onMessage?.(message);
+      }
+      const removed = outcome.removed ?? [];
+      for (const ref of removed) {
+        this.assertCurrent(record);
+        options.signal?.throwIfAborted();
+        await options.onMessageRemoved?.(ref);
       }
       this.assertCurrent(record);
       options.signal?.throwIfAborted();
@@ -2704,6 +2786,7 @@ export class MultiAccountSyncEngine {
         cursor: structuredClone(patch),
         requiresFullResync: outcome.requiresFullResync,
         warnings,
+        removedIds: removed.map((ref) => ref.providerMessageId),
         startedAt,
         finishedAt,
       };
@@ -3173,12 +3256,12 @@ export class MultiAccountSyncEngine {
     options: LiveSyncOptions,
     warnings: string[],
     maxMessages: number,
-  ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
+  ): Promise<ProviderSyncOutcome> {
     switch (record.provider) {
       case 'GMAIL_OAUTH':
-        return this.syncGmail(record, credentials, options, maxMessages);
+        return this.syncGmail(record, credentials, options, maxMessages, warnings);
       case 'OUTLOOK_GRAPH':
-        return this.syncOutlook(record, credentials, options, maxMessages);
+        return this.syncOutlook(record, credentials, options, maxMessages, warnings);
       case 'CUSTOM_IMAP':
         return this.syncImap(record, credentials, options, maxMessages);
       case 'QUANT_MOX':
@@ -3227,18 +3310,21 @@ export class MultiAccountSyncEngine {
     credentials: AccountCredentials,
     options: LiveSyncOptions,
     maxMessages: number,
-  ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
+    warnings: string[],
+  ): Promise<ProviderSyncOutcome> {
     const token = await this.ensureAccessToken(record, credentials, 'GMAIL_OAUTH', options);
     const headers = { authorization: `Bearer ${token.accessToken}`, accept: 'application/json' };
     const base = 'https://gmail.googleapis.com/gmail/v1/users/me';
     const mailbox = options.mailbox?.trim() || 'INBOX';
-    const cursor = record.syncCursor;
-    let requiresFullResync = Boolean(options.forceFullResync || cursor.mailbox !== mailbox);
-    const saved = requiresFullResync ? undefined : cursor.page;
-    let baseline = requiresFullResync ? undefined : cursor.historyId;
+    const folder = options.forceFullResync ? undefined : folderCursorOf(record.syncCursor, mailbox);
+    let requiresFullResync = !folder;
+    const saved = folder?.page;
+    let baseline = folder?.historyId;
     let listing = !baseline || saved?.kind === 'list';
+    const removed = new Map<string, RemovedMessageRef>();
     type Ref = { id: string; labelIds?: string[] };
-    type History = { messages?: Ref[]; messagesAdded?: Array<{ message: Ref }> };
+    type HistoryRef = Array<{ message: Ref }>;
+    type History = { messages?: Ref[]; messagesAdded?: HistoryRef; messagesDeleted?: HistoryRef };
 
     const readPage = async (next?: string): Promise<ProviderPage> => {
       this.assertCurrent(record);
@@ -3253,7 +3339,8 @@ export class MultiAccountSyncEngine {
       url.searchParams.set(listing ? 'labelIds' : 'labelId', mailbox);
       if (!listing) {
         url.searchParams.set('startHistoryId', baseline);
-        url.searchParams.set('historyTypes', 'messageAdded');
+        url.searchParams.append('historyTypes', 'messageAdded');
+        url.searchParams.append('historyTypes', 'messageDeleted');
       }
       if (next) url.searchParams.set('pageToken', next);
       const res = await this.requestText(url.href, { headers }, options);
@@ -3268,7 +3355,14 @@ export class MultiAccountSyncEngine {
       providerData(data.messages === undefined || Array.isArray(data.messages));
       providerData(data.history === undefined || Array.isArray(data.history));
       const refs = listing ? data.messages ?? [] : (data.history ?? []).flatMap((entry) =>
-        entry.messagesAdded?.map((addition) => addition.message) ?? entry.messages ?? []);
+        entry.messagesAdded?.map((addition) => addition.message) ?? (entry.messagesDeleted ? [] : entry.messages ?? []));
+      for (const entry of listing ? [] : data.history ?? []) {
+        for (const { message } of entry.messagesDeleted ?? []) {
+          providerData(message && typeof message === 'object');
+          const providerMessageId = checkedMessageId(message.id);
+          removed.set(providerMessageId, { providerMessageId, mailbox, reason: 'deleted' });
+        }
+      }
       const pending = refs.filter((ref) => {
         providerData(ref && (ref.labelIds === undefined || Array.isArray(ref.labelIds)));
         return !ref.labelIds || ref.labelIds.includes(mailbox);
@@ -3286,6 +3380,7 @@ export class MultiAccountSyncEngine {
       if (!(error instanceof MultiAccountSyncError) || error.code !== 'GMAIL_HISTORY_EXPIRED') throw error;
       baseline = undefined;
       listing = requiresFullResync = true;
+      removed.clear();
       batch = await this.collectBatch(undefined, maxMessages, readPage);
     }
     const messages: SyncMessageEnvelope[] = [];
@@ -3293,6 +3388,11 @@ export class MultiAccountSyncEngine {
       this.assertCurrent(record);
       const url = `${base}/messages/${encodeURIComponent(id)}?format=raw`;
       const res = await this.requestText(url, { headers }, options);
+      // Deleted after listing: skip it so the checkpoint can advance instead of retrying forever.
+      if (res.status === 404) {
+        warnings.push('MESSAGE_NOT_FOUND');
+        continue;
+      }
       if (!res.ok) throw new MultiAccountSyncError('GMAIL_MESSAGE_FETCH_FAILED', 'Gmail message unavailable', 502);
       const data = this.parseJson<{ raw?: string; labelIds?: string[] }>(res.text, 'Gmail message');
       providerData(typeof data.raw === 'string' && /^[A-Za-z0-9_+/-]+={0,2}$/.test(data.raw));
@@ -3303,7 +3403,7 @@ export class MultiAccountSyncEngine {
       messages.push({ ...envelope, unread: data.labelIds?.includes('UNREAD') });
     }
     const patch = { mailbox, historyId: checkedHistoryId(batch.end ?? baseline), page: batch.page, hasMore: Boolean(batch.page) };
-    return { messages, patch, requiresFullResync };
+    return { messages, patch, requiresFullResync, removed: [...removed.values()] };
   }
 
   // ---- Microsoft Graph ----------------------------------------------------
@@ -3313,16 +3413,18 @@ export class MultiAccountSyncEngine {
     credentials: AccountCredentials,
     options: LiveSyncOptions,
     maxMessages: number,
-  ): Promise<{ messages: SyncMessageEnvelope[]; patch: SyncCursorPatch; requiresFullResync: boolean }> {
+    warnings: string[],
+  ): Promise<ProviderSyncOutcome> {
     const token = await this.ensureAccessToken(record, credentials, 'OUTLOOK_GRAPH', options);
     const headers = { authorization: `Bearer ${token.accessToken}`, accept: 'application/json' };
     const mailbox = options.mailbox?.trim() || 'inbox';
     const base = 'https://graph.microsoft.com/v1.0/me';
     const initial = `${base}/mailFolders/${encodeURIComponent(mailbox)}/messages/delta?$select=id,isRead,receivedDateTime&$orderby=receivedDateTime%20desc`;
-    const cursor = record.syncCursor;
-    let requiresFullResync = Boolean(options.forceFullResync || cursor.mailbox !== mailbox);
-    const saved = requiresFullResync ? undefined : cursor.page;
-    let delta = requiresFullResync ? undefined : cursor.deltaToken;
+    const folder = options.forceFullResync ? undefined : folderCursorOf(record.syncCursor, mailbox);
+    let requiresFullResync = !folder;
+    const saved = folder?.page;
+    let delta = folder?.deltaToken;
+    const removed = new Map<string, RemovedMessageRef>();
     const readPage = async (next?: string): Promise<ProviderPage> => {
       this.assertCurrent(record);
       const url = checkedGraphLink(next ?? delta ?? initial);
@@ -3335,8 +3437,14 @@ export class MultiAccountSyncEngine {
         value?: GraphMessage[]; '@odata.nextLink'?: string; '@odata.deltaLink'?: string;
       }>(res.text, 'Graph delta');
       providerData(Array.isArray(data.value));
+      for (const item of data.value) {
+        if ('@removed' in item) {
+          const providerMessageId = checkedMessageId(item.id);
+          removed.set(providerMessageId, { providerMessageId, mailbox, reason: 'removed' });
+        }
+      }
       const pending = data.value.filter((item) => !('@removed' in item)).map((item) => ({
-        id: item.id!, unread: typeof item.isRead === 'boolean' ? !item.isRead : undefined,
+        id: checkedMessageId(item.id), unread: typeof item.isRead === 'boolean' ? !item.isRead : undefined,
       }));
       return checkedPage({ kind: 'graph', pending, next: data['@odata.nextLink'], end: data['@odata.deltaLink'] }, true);
     };
@@ -3347,6 +3455,7 @@ export class MultiAccountSyncEngine {
       if (!(error instanceof MultiAccountSyncError) || error.code !== 'GRAPH_DELTA_EXPIRED') throw error;
       delta = undefined;
       requiresFullResync = true;
+      removed.clear();
       batch = await this.collectBatch(undefined, maxMessages, readPage);
     }
     const messages: SyncMessageEnvelope[] = [];
@@ -3355,13 +3464,18 @@ export class MultiAccountSyncEngine {
       const url = `${base}/messages/${encodeURIComponent(id)}/$value`;
       const res = await this.requestText(url, { headers: { ...headers, accept: 'message/rfc822' } }, options);
       // A JSON projection can silently lose attachments and reply headers. Retry the original checkpoint instead.
+      // Deleted after the delta page: skip it so the checkpoint can advance.
+      if (res.status === 404) {
+        warnings.push('MESSAGE_NOT_FOUND');
+        continue;
+      }
       if (!res.ok || !res.text.trim()) throw new MultiAccountSyncError('GRAPH_MESSAGE_FETCH_FAILED', 'Graph MIME unavailable', 502);
       const envelope = this.buildEnvelope('OUTLOOK_GRAPH', id, res.text, mailbox);
       providerData(envelope?.parsed.from);
       messages.push({ ...envelope, unread });
     }
     const patch = { mailbox, deltaToken: batch.end ?? delta, page: batch.page, hasMore: Boolean(batch.page) };
-    return { messages, patch, requiresFullResync };
+    return { messages, patch, requiresFullResync, removed: [...removed.values()] };
   }
 
   // ---- IMAP4rev1 ----------------------------------------------------------
