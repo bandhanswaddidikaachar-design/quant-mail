@@ -589,3 +589,6 @@
   .qf-version-row,
   .qf-acl-row { grid-template-columns: 1fr; }
 }
+/* Share link: the one-time created link row (B2c). */
+.qf-share-created { display: flex; align-items: center; gap: 8px; }
+.qf-share-created .qf-input { flex: 1; min-width: 0; }

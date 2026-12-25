@@ -14,6 +14,8 @@ import {
   filesFromDataTransfer,
   filterDriveFiles,
   grantDriveAccess,
+  createDriveShare,
+  revokeDriveShare,
   isDriveDisabled,
   isFinalUploadError,
   listDriveFiles,
@@ -537,5 +539,50 @@ describe('grantDriveAccess request body (B2b)', () => {
     const calls = stubFetch(() => ({ body: { grants: [] } }));
     await grantDriveAccess('f1', { principalEmail: 'bob@quantmail.in', role: 'viewer' });
     expect(calls[0].body).not.toHaveProperty('expiresAt');
+  });
+});
+
+describe('share link requests (B2c)', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('create posts the expiry, download flag and optional password, and returns the one-time token', async () => {
+    const calls = stubFetch(() => ({
+      status: 201,
+      body: {
+        share: { id: 's1', fileId: 'f1', role: 'viewer', allowDownload: false, hasPassword: true, expiresAt: '2027-01-01T00:00:00.000Z', revokedAt: null, createdAt: '2026-12-25T00:00:00.000Z' },
+        token: 'qds_abc',
+        resolvePath: '/v1/drive/shares/resolve/qds_abc',
+      },
+    }));
+    const created = await createDriveShare('f1', { expiresInSeconds: 86_400, allowDownload: false, password: 'pw' });
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].url).toContain('/v1/drive/files/f1/shares');
+    expect(calls[0].body).toEqual({ expiresInSeconds: 86_400, allowDownload: false, password: 'pw' });
+    expect(created.token).toBe('qds_abc');
+    expect(created.resolvePath).toBe('/v1/drive/shares/resolve/qds_abc');
+    expect(created.share.hasPassword).toBe(true);
+  });
+
+  it('create leaves out the password field when none is set', async () => {
+    const calls = stubFetch(() => ({
+      status: 201,
+      body: { share: { id: 's2', fileId: 'f1', expiresAt: '2027-01-01T00:00:00.000Z' }, token: 't', resolvePath: '/v1/drive/shares/resolve/t' },
+    }));
+    await createDriveShare('f1', { expiresInSeconds: 604_800, allowDownload: true });
+    expect(calls[0].body).not.toHaveProperty('password');
+  });
+
+  it('rejects a create response without a token', async () => {
+    stubFetch(() => ({ status: 201, body: { share: { id: 's3', fileId: 'f1', expiresAt: 'x' } } }));
+    await expect(createDriveShare('f1', { expiresInSeconds: 60, allowDownload: true })).rejects.toMatchObject({ code: 'INVALID_SHARE_RESPONSE' });
+  });
+
+  it('revoke sends DELETE to the share route', async () => {
+    const calls = stubFetch(() => ({ status: 204 }));
+    await revokeDriveShare('s1');
+    expect(calls[0].method).toBe('DELETE');
+    expect(calls[0].url).toContain('/v1/drive/shares/s1');
   });
 });

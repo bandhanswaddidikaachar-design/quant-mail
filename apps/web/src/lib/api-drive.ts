@@ -775,3 +775,72 @@ export async function runDriveUpload(
     throw cause;
   }
 }
+
+/* ------------------------------------------------------------------ */
+/* Share links (B2c). The token is returned once, at create time.     */
+/* ------------------------------------------------------------------ */
+
+export interface DriveShare {
+  id: string;
+  fileId: string;
+  role: string;
+  allowDownload: boolean;
+  hasPassword: boolean;
+  expiresAt: string;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
+export interface DriveShareCreated {
+  share: DriveShare;
+  /** Shown once. The server keeps only a hash of it. */
+  token: string;
+  /** Public resolve path, for example /v1/drive/shares/resolve/<token>. */
+  resolvePath: string;
+}
+
+function normalizeShare(raw: unknown): DriveShare | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const s = raw as Record<string, unknown>;
+  if (typeof s['id'] !== 'string' || typeof s['fileId'] !== 'string') return null;
+  if (typeof s['expiresAt'] !== 'string') return null;
+  return {
+    id: s['id'],
+    fileId: s['fileId'],
+    role: typeof s['role'] === 'string' ? s['role'] : 'viewer',
+    allowDownload: s['allowDownload'] !== false,
+    hasPassword: s['hasPassword'] === true,
+    expiresAt: s['expiresAt'],
+    revokedAt: typeof s['revokedAt'] === 'string' ? s['revokedAt'] : null,
+    createdAt: typeof s['createdAt'] === 'string' ? s['createdAt'] : '',
+  };
+}
+
+/** Active and revoked links for one file. Only the owner may list them (share_manage). */
+export async function listDriveShares(fileId: string): Promise<DriveShare[]> {
+  const data = await request<{ shares?: unknown }>(`/v1/drive/files/${encodeURIComponent(fileId)}/shares`);
+  if (!Array.isArray(data?.shares)) throw new ApiError('Share list was malformed', 502, 'INVALID_SHARE_LIST');
+  return data.shares.map(normalizeShare).filter((s): s is DriveShare => s !== null);
+}
+
+export async function createDriveShare(
+  fileId: string,
+  input: { expiresInSeconds: number; allowDownload: boolean; password?: string },
+): Promise<DriveShareCreated> {
+  const body: Record<string, unknown> = { expiresInSeconds: input.expiresInSeconds, allowDownload: input.allowDownload };
+  if (input.password) body['password'] = input.password;
+  const data = await request<{ share?: unknown; token?: unknown; resolvePath?: unknown }>(
+    `/v1/drive/files/${encodeURIComponent(fileId)}/shares`,
+    { method: 'POST', body },
+  );
+  const share = normalizeShare(data?.share);
+  if (!share || typeof data?.token !== 'string' || typeof data?.resolvePath !== 'string') {
+    throw new ApiError('Share response was malformed', 502, 'INVALID_SHARE_RESPONSE');
+  }
+  return { share, token: data.token, resolvePath: data.resolvePath };
+}
+
+/** Revokes one link. Returns the file's remaining list so the panel can refresh. */
+export async function revokeDriveShare(shareId: string): Promise<void> {
+  await request(`/v1/drive/shares/${encodeURIComponent(shareId)}`, { method: 'DELETE' });
+}
