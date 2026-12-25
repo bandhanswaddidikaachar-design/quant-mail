@@ -61,7 +61,9 @@ describe('native account adapter', () => {
     } });
     expect(account).not.toHaveProperty('extra');
     expect(account.syncCursor).not.toHaveProperty('historyId');
-    expect(syncSummary(account)).toMatch(/Last synced .*0 messages.*More to sync.*SYNC_FAILED/);
+    expect(syncSummary(account)).toMatch(/Last synced .*0 messages.*More to sync.*Last sync failed/);
+    expect(syncSummary(account)).not.toContain('SYNC_FAILED');
+    expect(syncSummary(account)).not.toContain('not a code');
   });
 
   it('prefers the flat sync fields and accepts older counts', () => {

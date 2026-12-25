@@ -85,13 +85,20 @@ export function canSyncAccount(account?: Account | null): account is Account {
     (account.provider === 'IMAP' || account.provider === 'GMAIL' || account.provider === 'OUTLOOK');
 }
 
+/** Human text for a stored sync error code. */
+export function syncErrorText(code: string): string {
+  return code === 'ACCOUNT_NEEDS_REAUTH' ? 'Needs reconnect' : 'Last sync failed';
+}
+
 export function syncSummary(account: Account): string {
   const cursor = account.syncCursor;
   const timestamp = Date.parse(cursor?.lastSyncedAt ?? '');
   const count = cursor?.syncedMessageCount;
   return [Number.isFinite(timestamp) ? `Last synced ${new Date(timestamp).toLocaleString()}` : 'Not synced yet',
     typeof count === 'number' ? `${count} ${count === 1 ? 'message' : 'messages'}` : '',
-    cursor?.hasMore ? 'More to sync' : '', cursor?.lastError].filter(Boolean).join(' · ');
+    cursor?.hasMore ? 'More to sync' : '',
+    // "Needs reconnect" already comes from the account status; raw codes never reach the UI.
+    cursor?.lastError && cursor.lastError !== 'ACCOUNT_NEEDS_REAUTH' ? syncErrorText(cursor.lastError) : ''].filter(Boolean).join(' · ');
 }
 
 export interface AccountSyncResult {
