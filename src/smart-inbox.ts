@@ -929,6 +929,8 @@ export interface SmartInboxEngineOptions {
  */
 export class SmartInboxEngine {
   private readonly threads = new Map<string, MailThreadSummary>();
+  /** Threads whose every copy was provider-removed. Kept for tombstones, hidden from lists. */
+  private readonly removedOnlyThreadIds = new Set<string>();
   private readonly ownerMessageIdToThreadId = new Map<string, Map<string, string>>();
   private readonly senderOverrides = new Map<string, Map<string, SenderCategoryOverride>>();
   private readonly drafts = new Map<string, MailDraft>();
@@ -1286,11 +1288,14 @@ export class SmartInboxEngine {
         const unreadChanged = input.unread !== undefined && copy.unread !== input.unread;
         const idChanged = providerMessageId !== undefined && copy.providerMessageId !== providerMessageId;
         if (unreadChanged || idChanged) {
-          const live = this.threads.get(existing.thread.threadId)?.messages.find((m) => m.id === copy.id);
-          if (live) {
+          const owning = this.threads.get(existing.thread.threadId);
+          const live = owning?.messages.find((m) => m.id === copy.id);
+          if (owning && live) {
             if (unreadChanged) live.unread = input.unread!;
             if (idChanged) live.providerMessageId = providerMessageId;
-            this.emitThreadChanged(this.threads.get(existing.thread.threadId)!, [live]);
+            // The thread stays unread only while one of its visible copies is unread.
+            if (unreadChanged) owning.unread = owning.messages.some((m) => m.unread);
+            this.emitThreadChanged(owning, [live]);
           }
         }
         const current = this.threads.get(existing.thread.threadId)!;
@@ -1423,6 +1428,7 @@ export class SmartInboxEngine {
       };
       this.threads.set(threadId, newThread);
     } else {
+      this.removedOnlyThreadIds.delete(threadId);
       existingThread.messages.push(storedMessage);
       existingThread.messages.sort((a, b) => Date.parse(a.date) - Date.parse(b.date));
 
@@ -1519,12 +1525,10 @@ export class SmartInboxEngine {
       // Recompute the thread's unread flag from the copies still visible, so a removed unread
       // copy does not leave the thread marked unread.
       thread.unread = thread.messages.some((m) => m.unread);
-      if (thread.messages.length === 0) {
-        // Remove a thread only when every visible copy is gone. Its stored rows stay in the store.
-        thread.messageCount = 0;
-      } else {
-        thread.messageCount = thread.messages.length;
-      }
+      // An empty thread keeps its stored rows (messageCount 0); only the removed copies are tombstoned.
+      thread.messageCount = thread.messages.length;
+      if (thread.messages.length === 0) this.removedOnlyThreadIds.add(thread.threadId);
+      // Emit the removed copies themselves so the write-through hook persists removed_at.
       this.emitThreadChanged(thread, matches);
     }
     return hidden;
@@ -1588,6 +1592,7 @@ export class SmartInboxEngine {
     const results: MailThreadSummary[] = [];
 
     for (const thread of this.threads.values()) {
+      if (this.removedOnlyThreadIds.has(thread.threadId)) continue;
       if (filters.ownerId && thread.ownerId !== filters.ownerId) continue;
       if (filters.accountId && !thread.accountIds.includes(filters.accountId)) continue;
       if (filters.category && thread.category !== filters.category) continue;
@@ -2507,7 +2512,11 @@ export class SmartInboxEngine {
    * Message-ID index is rebuilt so later replies thread correctly. Does not fire write-through
    * hooks. Replaces any in-memory copy with the same id.
    */
-  restoreThread(thread: MailThreadSummary, messages: StoredMailMessage[] = thread.messages ?? []): MailThreadSummary {
+  restoreThread(
+    thread: MailThreadSummary,
+    messages: StoredMailMessage[] = thread.messages ?? [],
+    options: { removedOnly?: boolean } = {},
+  ): MailThreadSummary {
     const ownerId = thread.ownerId?.trim();
     if (!ownerId || !thread.threadId?.trim()) {
       throw new SmartInboxError('INVALID_THREAD', 'restoreThread requires threadId and ownerId', 400);
@@ -2528,6 +2537,8 @@ export class SmartInboxEngine {
       messages: sorted,
     };
     this.threads.set(restored.threadId, restored);
+    if (options.removedOnly && sorted.length === 0) this.removedOnlyThreadIds.add(restored.threadId);
+    else this.removedOnlyThreadIds.delete(restored.threadId);
 
     let ownerIndex = this.ownerMessageIdToThreadId.get(ownerId);
     if (!ownerIndex) {
@@ -2641,8 +2652,9 @@ export class SmartInboxEngine {
     if (!this.onThreadChanged) return;
     try {
       const snapshot = this.cloneThread(thread);
-      const changedIds = messages ? new Set(messages.map((m) => m.id)) : null;
-      const changed = changedIds ? snapshot.messages.filter((m) => changedIds.has(m.id)) : undefined;
+      // Changed copies are cloned from the caller's list, not looked up in the thread, so a copy
+      // that was just removed from the visible thread is still persisted with its removed_at.
+      const changed = messages?.map((m) => this.cloneMessage(m));
       this.onThreadChanged(snapshot, changed);
     } catch (err) {
       console.error('[smart-inbox] onThreadChanged hook failed', {
@@ -2729,20 +2741,24 @@ export class SmartInboxEngine {
       participants: [...thread.participants],
       labels: [...(thread.labels ?? [])],
       hasAttachments: thread.messages.some((m) => (m.attachments?.length ?? 0) > 0),
-      messages: thread.messages.map((m) => ({
-        ...m,
-        references: [...m.references],
-        attachments: cloneAttachments(m.attachments),
-        to: m.to.map((addr) => ({ ...addr })),
-        cc: m.cc.map((addr) => ({ ...addr })),
-        replyTo: m.replyTo.map((addr) => ({ ...addr })),
-        classification: { ...m.classification },
-        phishing: {
-          ...m.phishing,
-          signals: m.phishing.signals.map((s) => ({ ...s })),
-          suspiciousLinks: [...m.phishing.suspiciousLinks],
-        },
-      })),
+      messages: thread.messages.map((m) => this.cloneMessage(m)),
+    };
+  }
+
+  private cloneMessage(m: StoredMailMessage): StoredMailMessage {
+    return {
+      ...m,
+      references: [...m.references],
+      attachments: cloneAttachments(m.attachments),
+      to: m.to.map((addr) => ({ ...addr })),
+      cc: m.cc.map((addr) => ({ ...addr })),
+      replyTo: m.replyTo.map((addr) => ({ ...addr })),
+      classification: { ...m.classification },
+      phishing: {
+        ...m.phishing,
+        signals: m.phishing.signals.map((s) => ({ ...s })),
+        suspiciousLinks: [...m.phishing.suspiciousLinks],
+      },
     };
   }
 }
