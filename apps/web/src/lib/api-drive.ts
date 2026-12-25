@@ -392,6 +392,71 @@ export async function deleteDriveFile(id: string): Promise<void> {
   await request<unknown>(`/v1/drive/files/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
+/* ------------------------------------------------------------------ */
+/* Versions (B2a). Real /v1/drive routes; the server enforces ACLs.    */
+/* ------------------------------------------------------------------ */
+
+export interface DriveVersion {
+  id: string;
+  fileId: string;
+  versionNum: number;
+  size: number;
+  mime: string;
+  createdAt: string;
+  restoredFromVersionId: string | null;
+}
+
+export interface DriveVersionList {
+  fileId: string;
+  currentVersion: number;
+  versions: DriveVersion[];
+}
+
+function normalizeVersion(raw: unknown): DriveVersion | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  if (typeof v['id'] !== 'string' || typeof v['fileId'] !== 'string') return null;
+  if (!Number.isSafeInteger(v['versionNum']) || (v['versionNum'] as number) < 1) return null;
+  if (!Number.isSafeInteger(v['size']) || (v['size'] as number) < 0) return null;
+  return {
+    id: v['id'],
+    fileId: v['fileId'],
+    versionNum: v['versionNum'] as number,
+    size: v['size'] as number,
+    mime: typeof v['mime'] === 'string' ? v['mime'] : 'application/octet-stream',
+    createdAt: typeof v['createdAt'] === 'string' ? v['createdAt'] : '',
+    restoredFromVersionId: typeof v['restoredFromVersionId'] === 'string' ? v['restoredFromVersionId'] : null,
+  };
+}
+
+/** Lists a file's versions, newest first. A file the caller cannot read returns a 404 ApiError. */
+export async function listDriveVersions(fileId: string): Promise<DriveVersionList> {
+  const data = await request<{ fileId?: unknown; currentVersion?: unknown; versions?: unknown }>(
+    `/v1/drive/files/${encodeURIComponent(fileId)}/versions`,
+  );
+  if (!data || !Array.isArray(data.versions)) {
+    throw new ApiError('Versions response was malformed', 502, 'INVALID_VERSION_LIST');
+  }
+  const versions = data.versions.map(normalizeVersion).filter((v): v is DriveVersion => v !== null);
+  versions.sort((a, b) => b.versionNum - a.versionNum);
+  return {
+    fileId,
+    currentVersion: typeof data.currentVersion === 'number' ? data.currentVersion : versions[0]?.versionNum ?? 0,
+    versions,
+  };
+}
+
+/** Restores an older version as a new current version. Editors and owners may restore; viewers get 403. */
+export async function restoreDriveVersion(fileId: string, versionNum: number): Promise<{ file: DriveFile }> {
+  const data = await request<{ file?: unknown }>(
+    `/v1/drive/files/${encodeURIComponent(fileId)}/versions/${versionNum}/restore`,
+    { method: 'POST', body: {} },
+  );
+  const file = normalizeDriveFile(data?.file);
+  if (!file) throw new ApiError('Restore response was malformed', 502, 'INVALID_RESTORE_RESPONSE');
+  return { file };
+}
+
 /** Starts the browser download through the presigned GET (the server signs Content-Disposition: attachment). */
 export async function downloadDriveFile(file: Pick<DriveFile, 'id' | 'name'>): Promise<void> {
   const { url } = await getDriveDownload(file.id);

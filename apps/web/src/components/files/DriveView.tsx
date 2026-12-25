@@ -6,8 +6,9 @@
  * server-rendered in tests. The controller is created by FilesApp so uploads keep running while the
  * user switches between Attachments and My Drive.
  */
-import { CloudUpload, Download, HardDrive, RefreshCw, RotateCcw, Trash2, Upload, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { RotateCcw, CloudUpload, Download, HardDrive, RefreshCw, Trash2, Upload, X } from 'lucide-react';
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import DriveVersionsPanel from './DriveVersionsPanel';
 import { ApiError } from '@/lib/api';
 import { formatFileSize } from '@/lib/api-files';
 import {
@@ -441,6 +442,7 @@ function DriveRow({
   onCancelDelete,
   onDownload,
   onDelete,
+  onShowVersions,
 }: {
   file: DriveFile;
   busy: 'download' | 'delete' | undefined;
@@ -449,6 +451,7 @@ function DriveRow({
   onCancelDelete: () => void;
   onDownload: (file: DriveFile) => void;
   onDelete: (file: DriveFile) => void;
+  onShowVersions: (file: DriveFile) => void;
 }): ReactElement {
   const kind = driveKind(file.mime, file.name);
   return (
@@ -478,6 +481,16 @@ function DriveRow({
           </>
         ) : (
           <>
+            <button
+              type="button"
+              className="qf-icon-btn"
+              aria-label={`Versions of ${file.name}`}
+              title="Version history"
+              disabled={file.status !== 'ready' || busy !== undefined}
+              onClick={() => onShowVersions(file)}
+            >
+              <RotateCcw size={16} />
+            </button>
             <button
               type="button"
               className="qf-icon-btn"
@@ -515,6 +528,8 @@ export interface DriveViewProps {
 /** Content of the scrolling `.qf-list` that FilesApp owns, so scroll chrome and paging stay in one place. */
 export default function DriveView({ drive, query, onUpload }: DriveViewProps): ReactElement {
   const [confirmId, setConfirmId] = useState<string | null>(null);
+  // File whose version history is open (B2a). One at a time keeps the list simple.
+  const [versionsFileId, setVersionsFileId] = useState<string | null>(null);
   // Row whose delete confirmation was dismissed (Keep or Escape): focus returns to its Delete button.
   const focusBackRef = useRef<string | null>(null);
   const dismissConfirm = useCallback(() => {
@@ -607,19 +622,31 @@ export default function DriveView({ drive, query, onUpload }: DriveViewProps): R
           </div>
           <ul className="qf-rows" aria-label="My Drive files">
             {visible.map((file) => (
-              <DriveRow
-                key={file.id}
-                file={file}
-                busy={drive.busy[file.id]}
-                confirming={confirmId === file.id}
-                onAskDelete={setConfirmId}
-                onCancelDelete={dismissConfirm}
-                onDownload={drive.download}
-                onDelete={(target) => {
-                  setConfirmId(null);
-                  drive.remove(target);
-                }}
-              />
+              <Fragment key={file.id}>
+                <DriveRow
+                  file={file}
+                  busy={drive.busy[file.id]}
+                  confirming={confirmId === file.id}
+                  onAskDelete={setConfirmId}
+                  onCancelDelete={dismissConfirm}
+                  onDownload={drive.download}
+                  onDelete={(target) => {
+                    setConfirmId(null);
+                    drive.remove(target);
+                  }}
+                  onShowVersions={(target) => setVersionsFileId((current) => (current === target.id ? null : target.id))}
+                />
+                {versionsFileId === file.id ? (
+                  <li className="qf-versions-host">
+                    <DriveVersionsPanel
+                      fileId={file.id}
+                      fileName={file.name}
+                      onClose={() => setVersionsFileId(null)}
+                      onRestored={() => drive.reload()}
+                    />
+                  </li>
+                ) : null}
+              </Fragment>
             ))}
           </ul>
         </div>
