@@ -220,7 +220,7 @@ describe('DriveStore quota math', () => {
     const tables = (store.db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all() as Array<{ name: string }>).map((r) => r.name);
     expect(tables).toEqual(expect.arrayContaining(['files', 'quota']));
     const cols = (store.db.prepare('PRAGMA table_info(files)').all() as Array<{ name: string }>).map((r) => r.name);
-    expect(cols).toEqual(['id', 'owner_id', 'name', 'size', 'mime', 'status', 'created_at', 'parent_id']);
+    expect(cols).toEqual(['id', 'owner_id', 'name', 'size', 'mime', 'status', 'created_at', 'parent_id', 'current_version_num', 'updated_at']);
     const qcols = (store.db.prepare('PRAGMA table_info(quota)').all() as Array<{ name: string }>).map((r) => r.name);
     expect(qcols).toEqual(['owner_id', 'used', 'reserved', 'limit']);
     store.close();

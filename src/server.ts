@@ -3312,6 +3312,30 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // Public Drive share resolution (capability-token auth, no bearer session required).
+      if (pathname.startsWith('/v1/drive/shares/resolve/')) {
+        const handled = await driveRoutes.handlePublic({
+          method,
+          pathname,
+          query: parsedUrl.searchParams,
+          req,
+          res,
+          readJson: async (maxBytes?: number) => {
+            const body = parseJsonBuffer<unknown>(await readRawBody(req, maxBytes ?? MAX_BODY_BYTES));
+            if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+              throw new QuantMailServerError('INVALID_BODY', 'Request body must be a JSON object', 400);
+            }
+            return body as Record<string, unknown>;
+          },
+          sendJson: (status, payload, extraHeaders) => sendJson(res, status, payload, extraHeaders),
+          sendRaw: (status, body, headers) => {
+            res.writeHead(status, { ...SECURITY_HEADERS, ...headers });
+            res.end(body);
+          },
+        });
+        if (handled) return;
+      }
+
       // Authentication Middleware for protected routes (/v1/*)
       let authenticatedOwnerId: string | undefined = undefined;
       let authenticatedApiKey: ApiKeyRecord | undefined = undefined;

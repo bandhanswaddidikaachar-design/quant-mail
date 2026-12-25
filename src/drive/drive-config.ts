@@ -55,8 +55,17 @@ export function driveObjectKey(ownerId: string, fileId: string): string {
   return `${ownerId}/${fileId}`;
 }
 
+/**
+ * Key for a version uploaded through a multipart session: `<ownerId>/<fileId>/<sessionId>`. Each
+ * version gets its own key, so a new or retried upload can never overwrite the bytes of an existing
+ * version. The legacy `<ownerId>/<fileId>` key stays the object of version 1 for older files.
+ */
+export function driveSessionObjectKey(ownerId: string, fileId: string, sessionId: string): string {
+  return `${ownerId}/${fileId}/${sessionId}`;
+}
+
 export interface PresignR2Options {
-  method: 'GET' | 'PUT' | 'HEAD' | 'DELETE';
+  method: 'GET' | 'PUT' | 'HEAD' | 'DELETE' | 'POST';
   key: string;
   ttlSeconds?: number;
   now?: Date;
