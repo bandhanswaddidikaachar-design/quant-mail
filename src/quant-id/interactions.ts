@@ -375,6 +375,11 @@ function getPendingTotp(deps: QuantIdInteractionDeps, uid: string): QuantIdPendi
   return pending;
 }
 
+function avatarRevOf(deps: QuantIdInteractionDeps, accountId: string): { avatarRev?: number } {
+  const avatar = deps.accounts.avatarInfo?.(accountId);
+  return avatar?.hasAvatar ? { avatarRev: avatar.rev } : {};
+}
+
 /** Accounts of this browser only: the remembered-accounts cookie plus the QuantMail SSO account. */
 function readRemembered(req: IncomingMessage, deps: QuantIdInteractionDeps): RememberedAccount[] {
   const secret = deps.accountsCookieSecret;
@@ -389,6 +394,7 @@ function readRemembered(req: IncomingMessage, deps: QuantIdInteractionDeps): Rem
         email: current.account.email,
         name: current.account.displayName,
         handle: current.account.handle,
+        ...avatarRevOf(deps, current.account.id),
       }).map((entry) => (entry.sub === current.account.id ? { ...entry, lastUsedAt: current.authenticatedAt } : entry));
     }
   }
@@ -564,7 +570,7 @@ body{
 .qid-mark{flex-shrink:0;border-radius:9px}
 .qid-client-badge{
   display:inline-flex;align-items:center;gap:6px;
-  max-width:190px;padding:5px 10px;border-radius:999px;
+  min-width:0;max-width:100%;padding:5px 10px;border-radius:999px;
   background:#1B202C;border:1px solid #2A3142;
   font-size:12px;font-weight:500;color:#D1D5DB;
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
@@ -649,7 +655,6 @@ input:not([type="hidden"]):focus{
 .qid-scope-detail{color:#9CA3AF;font-size:12.5px}
 .qid-note{margin:0 0 12px;font-size:13px;line-height:1.5;color:#9CA3AF}
 .qid-note a{color:#93C5FD}
-.qid-placeholder{margin:0 0 16px;padding:10px 12px;border:1px dashed #B45309;border-radius:8px;font-size:12px;line-height:1.45;color:#FCD34D}
 .qid-links{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 12px;margin:8px 0 0;font-size:13px}
 .qid-links a,.qid-footer a{color:#93C5FD;text-decoration:none}
 .qid-links a{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;padding:0 2px}
@@ -898,11 +903,12 @@ function consentPage(res: ServerResponse, details: InteractionDetails, clientNam
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/switch" data-quantid="switch-form"><button type="submit" class="qid-link-btn">Switch account</button></form></div>`
     : '';
   const destination = returnDestination(details);
+  // PLACEHOLDER: a legal notice about how the app handles this data belongs above the buttons.
+  // Nothing is shown until the owner supplies the wording.
   const body = `${who}
 <p class="qid-lead"><strong>${app}</strong> will get:</p>
 ${list}
 ${destination ? `<p class="qid-note">You will be sent back to <strong>${escapeHtml(destination)}</strong>. You can remove this access at any time in <a href="/account" target="_blank" rel="noopener">your QuantID account</a>.</p>` : ''}
-<p class="qid-placeholder" data-legal-placeholder>[PLACEHOLDER: legal notice about how ${app} handles this data. Not written yet.]</p>
 <div class="qid-actions">
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/confirm" data-quantid="consent-form">
 <button type="submit" class="qid-btn qid-btn-primary">Allow</button>

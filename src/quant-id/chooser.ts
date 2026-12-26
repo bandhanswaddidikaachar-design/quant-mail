@@ -252,6 +252,7 @@ body{
   display:inline-flex;align-items:center;justify-content:center;
   background:linear-gradient(135deg,#7C5CFF,#4F8BFF 55%,#22D3EE);
   color:#0B0D12;font-size:14px;font-weight:700;letter-spacing:.02em;
+  object-fit:cover;
 }
 .acct-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .acct-name{font-size:15px;font-weight:600;color:#F9FAFB;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -347,6 +348,9 @@ export function renderAccountChooserPage(input: {
       const emailEscaped = escapeHtml(account.email);
       const nameEscaped = escapeHtml(account.name || account.email);
       const initials = escapeHtml(initialsFor(account.name, account.email));
+      const avatar = account.avatarRev
+        ? `<img class="acct-avatar" src="/oidc/avatar/${encodeURIComponent(account.sub)}?v=${account.avatarRev}" alt="" width="40" height="40">`
+        : `<span class="acct-avatar" aria-hidden="true">${initials}</span>`;
       const badgeClass = account.active ? 'acct-badge acct-badge-active' : 'acct-badge acct-badge-out';
       const badgeText = account.active ? 'Active' : 'Signed out';
       return `<div class="acct-row" data-account-row>
@@ -354,7 +358,7 @@ export function renderAccountChooserPage(input: {
 <input type="hidden" name="uid" value="${uidEscaped}">
 <input type="hidden" name="account" value="${subEscaped}">
 <button type="submit" class="acct-btn" data-account-choose>
-<span class="acct-avatar" aria-hidden="true">${initials}</span>
+${avatar}
 <span class="acct-meta"><span class="acct-name">${nameEscaped}</span><span class="acct-email">${emailEscaped}</span></span>
 <span class="${badgeClass}">${badgeText}</span>
 </button>

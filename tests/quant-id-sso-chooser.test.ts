@@ -175,7 +175,7 @@ describe('QuantID account chooser and consent', { timeout: 30_000 }, () => {
     expect(consent.html).toContain('data-scope="email"');
     expect(consent.html).not.toContain('data-scope="profile"');
     expect(consent.html).toContain('client.test');
-    expect(consent.html).toContain('data-legal-placeholder');
+    expect(consent.html).not.toContain('PLACEHOLDER');
 
     const done = await browser.act(consent, 'confirm');
     expect(await browser.subject(done.url)).toBe(user.id);
