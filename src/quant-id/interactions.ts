@@ -7,7 +7,9 @@
  * POST /oidc/interaction/:uid/login                checks the QuantMail password
  * POST /oidc/interaction/:uid/passkey/options      issues WebAuthn passkey request options (JSON)
  * POST /oidc/interaction/:uid/passkey              verifies WebAuthn passkey assertion and finishes login
+ * POST /oidc/interaction/:uid/choose               picks (or forgets) an account of this browser
  * POST /oidc/interaction/:uid/confirm              records consent in a Grant
+ * POST /oidc/interaction/:uid/switch               restarts the request at the account chooser
  * POST /oidc/interaction/:uid/abort                ends the request with access_denied
  *
  * POSTs must be at most 16 KiB and come from the issuer's own origin.
@@ -28,6 +30,7 @@ import {
 import type { QuantIdAccount, QuantIdAccountPort } from './config.js';
 import { QUANT_ID_MOUNT } from './config.js';
 import { clientIp, type LoginThrottle } from './rate-limit.js';
+import { consentScopes, describeScope } from './scopes.js';
 import type { TotpStore } from './totp.js';
 
 const MAX_BODY_BYTES = 16 * 1024;
@@ -35,6 +38,8 @@ const UID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:$/;
 const PENDING_TOTP_TTL_MS = 5 * 60 * 1000;
 const MAX_TOTP_FAILURES = 5;
+/** A remembered account stays signed in as long as a provider session would. */
+const SIGNED_IN_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 const PASSKEY_BROWSER_SCRIPT = `'use strict';
 (function () {
@@ -309,6 +314,15 @@ export interface QuantIdInteractionDeps {
   now?: () => number;
   /** Unix seconds; a sign-in remembered before this was revoked and needs the password again. */
   sessionsValidAfter?(accountId: string): number;
+  /** The account the SSO cookie says is signed in to QuantMail in this browser. */
+  browserAccount?(req: IncomingMessage): { account: QuantIdAccount; authenticatedAt: number } | null;
+  /** Ids of accounts signed out in this browser. */
+  signedOut?(req: IncomingMessage): readonly string[];
+  signOutBrowserAccount?(req: IncomingMessage, res: ServerResponse, accountId: string): void;
+  /** Detaches the browser's provider session from the interaction so another account can finish it. */
+  releaseProviderSession?(provider: Provider, req: IncomingMessage, res: ServerResponse, uid: string): Promise<void>;
+  /** Origin of the QuantMail web app, which owns sign-up. */
+  webOrigin?: string;
   /** Called after a login completes (activity logging, SSO cookie, ...). */
   onLoginSuccess?(event: QuantIdLoginEvent): void | Promise<void>;
 }
@@ -361,14 +375,34 @@ function getPendingTotp(deps: QuantIdInteractionDeps, uid: string): QuantIdPendi
   return pending;
 }
 
+/** Accounts of this browser only: the remembered-accounts cookie plus the QuantMail SSO account. */
 function readRemembered(req: IncomingMessage, deps: QuantIdInteractionDeps): RememberedAccount[] {
   const secret = deps.accountsCookieSecret;
   if (!secret) return [];
-  // The cookie alone never proves a sign-in still stands: revocation is recorded server side.
-  return readAccountsCookie(req.headers.cookie, secret).map((entry) => {
+  let accounts = readAccountsCookie(req.headers.cookie, secret);
+  const current = deps.browserAccount?.(req);
+  if (current) {
+    const known = accounts.find((entry) => entry.sub === current.account.id);
+    if (!known || !known.active || (known.lastUsedAt ?? 0) < current.authenticatedAt) {
+      accounts = upsertRememberedAccount(accounts, {
+        sub: current.account.id,
+        email: current.account.email,
+        name: current.account.displayName,
+        handle: current.account.handle,
+      }).map((entry) => (entry.sub === current.account.id ? { ...entry, lastUsedAt: current.authenticatedAt } : entry));
+    }
+  }
+  // A cookie alone never proves a sign-in still stands: check revocation, sign-out and age.
+  const signedOut = new Set(deps.signedOut?.(req) ?? []);
+  return accounts.map((entry) => {
+    if (!entry.active) return entry;
+    const lastUsedAt = entry.lastUsedAt ?? 0;
     const validAfter = deps.sessionsValidAfter?.(entry.sub) ?? 0;
-    const revoked = validAfter > 0 && Math.floor((entry.lastUsedAt ?? 0) / 1000) < validAfter;
-    return entry.active && revoked ? { ...entry, active: false } : entry;
+    const stale =
+      signedOut.has(entry.sub) ||
+      (validAfter > 0 && Math.floor(lastUsedAt / 1000) < validAfter) ||
+      nowMs(deps) - lastUsedAt > SIGNED_IN_MAX_AGE_MS;
+    return stale ? { ...entry, active: false } : entry;
   });
 }
 
@@ -418,12 +452,18 @@ function rememberLogin(
   setRememberedAccountCookie(req, res, deps.accountsCookieSecret, account, avatar);
 }
 
+function signupUrl(deps: QuantIdInteractionDeps, issuer: string, uid: string): string {
+  const back = `${new URL(issuer).origin}${QUANT_ID_MOUNT}/interaction/${uid}`;
+  return `${deps.webOrigin ?? 'https://quantmail.in'}/?auth=signup&continue=${encodeURIComponent(back)}`;
+}
+
 function sendChooserResponse(
   req: IncomingMessage,
   res: ServerResponse,
   clientName: string,
   accounts: RememberedAccount[],
   details: InteractionDetails,
+  createAccountUrl: string,
   status = 200,
 ): void {
   const html = renderAccountChooserPage({
@@ -431,6 +471,7 @@ function sendChooserResponse(
     accounts,
     actionBase: `${QUANT_ID_MOUNT}/interaction/${details.uid}`,
     uid: details.uid,
+    signupUrl: createAccountUrl,
   });
   res.statusCode = status;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -441,7 +482,7 @@ function sendChooserResponse(
   res.setHeader('Referrer-Policy', 'same-origin');
   res.setHeader(
     'Content-Security-Policy',
-    "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    `default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; form-action ${formActionSources(details)}; frame-ancestors 'none'; base-uri 'none'`,
   );
   if ((req.method ?? 'GET').toUpperCase() === 'HEAD') {
     res.end();
@@ -600,6 +641,15 @@ input:not([type="hidden"]):focus{
 }
 .qid-scopes li::before{content:"•";color:#60A5FA;font-weight:700}
 .qid-actions{display:flex;flex-direction:column;gap:0}
+.qid-who{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 16px;padding:4px 8px 4px 14px;border:1px solid #232836;border-radius:999px;font-size:13.5px;color:#E5E7EB}
+.qid-who span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.qid-who form{margin:0;flex-shrink:0}
+.qid-link-btn{min-height:44px;padding:0 8px;border:0;background:transparent;color:#93C5FD;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.qid-link-btn:focus-visible{outline:2px solid #60A5FA;outline-offset:2px;border-radius:4px}
+.qid-scope-detail{color:#9CA3AF;font-size:12.5px}
+.qid-note{margin:0 0 12px;font-size:13px;line-height:1.5;color:#9CA3AF}
+.qid-note a{color:#93C5FD}
+.qid-placeholder{margin:0 0 16px;padding:10px 12px;border:1px dashed #B45309;border-radius:8px;font-size:12px;line-height:1.45;color:#FCD34D}
 .qid-links{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 12px;margin:8px 0 0;font-size:13px}
 .qid-links a,.qid-footer a{color:#93C5FD;text-decoration:none}
 .qid-links a{display:inline-flex;align-items:center;justify-content:center;min-width:44px;min-height:44px;padding:0 2px}
@@ -734,6 +784,7 @@ function loginPage(
   details: InteractionDetails,
   clientName: string,
   passkeyEnabled: boolean,
+  createAccountUrl: string,
   status = 200,
   error?: string,
   prefillIdentifier = '',
@@ -767,7 +818,7 @@ ${passkeySection}
 </div>
 <button type="submit" class="qid-btn qid-btn-primary">Sign in</button>
 </form>
-<p class="qid-links"><a href="https://quantmail.in/?auth=forgot">Forgot password?</a><a href="https://quantmail.in/?auth=signup">Create a QuantID</a></p>
+<p class="qid-links"><a href="https://quantmail.in/?auth=forgot">Forgot password?</a><a href="${escapeHtml(createAccountUrl)}" data-quantid="create-account">Create account</a></p>
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/abort" data-quantid="abort-form"><button type="submit" class="qid-btn qid-btn-ghost">Cancel</button></form>`;
   sendPage(res, status, 'Sign in', body, details, {
     clientName,
@@ -810,28 +861,73 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 }
 
-function consentPage(res: ServerResponse, details: InteractionDetails, clientName: string): void {
+function returnDestination(details: InteractionDetails): string {
+  const redirectUri = details.params['redirect_uri'];
+  if (typeof redirectUri !== 'string' || !URL.canParse(redirectUri)) return '';
+  const url = new URL(redirectUri);
+  return url.protocol === 'https:' || url.protocol === 'http:' ? url.host : 'the app on this device';
+}
+
+function consentPage(res: ServerResponse, details: InteractionDetails, clientName: string, account: QuantIdAccount | null): void {
   const promptDetails = details.prompt.details;
-  const items = [...stringList(promptDetails['missingOIDCScope']), ...stringList(promptDetails['missingOIDCClaims'])];
+  const rows = consentScopes(stringList(promptDetails['missingOIDCScope']), stringList(promptDetails['missingOIDCClaims'])).map(
+    (scope) => ({ scope, ...describeScope(scope) }),
+  );
   const resourceScopes = promptDetails['missingResourceScopes'];
   if (resourceScopes && typeof resourceScopes === 'object') {
     for (const [indicator, scopes] of Object.entries(resourceScopes as Record<string, unknown>)) {
-      for (const scope of stringList(scopes)) items.push(`${scope} (${indicator})`);
+      for (const scope of stringList(scopes)) {
+        const text = describeScope(scope);
+        const host = URL.canParse(indicator) ? new URL(indicator).host : indicator;
+        rows.push({ scope, title: text.title, detail: text.detail ? `${text.detail} (${host})` : host });
+      }
     }
   }
   const uidEscaped = escapeHtml(details.uid);
-  const list = items.length > 0 ? `<ul class="qid-scopes">${items.map((item) => `<li>${escapeHtml(item)}</li>`).join('')}</ul>` : '';
-  const body = `<p class="qid-lead"><strong>${escapeHtml(clientName)}</strong> is asking for access to your QuantID account.</p>
+  const app = escapeHtml(clientName);
+  const list = rows.length
+    ? `<ul class="qid-scopes">${rows
+        .map(
+          (row) =>
+            `<li data-scope="${escapeHtml(row.scope)}"><span><strong>${escapeHtml(row.title)}</strong>${row.detail ? `<br><span class="qid-scope-detail">${escapeHtml(row.detail)}</span>` : ''}</span></li>`,
+        )
+        .join('')}</ul>`
+    : '';
+  const who = account
+    ? `<div class="qid-who"><span data-quantid="consent-account">${escapeHtml(account.email)}</span>
+<form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/switch" data-quantid="switch-form"><button type="submit" class="qid-link-btn">Switch account</button></form></div>`
+    : '';
+  const destination = returnDestination(details);
+  const body = `${who}
+<p class="qid-lead"><strong>${app}</strong> will get:</p>
 ${list}
+${destination ? `<p class="qid-note">You will be sent back to <strong>${escapeHtml(destination)}</strong>. You can remove this access at any time in <a href="/account" target="_blank" rel="noopener">your QuantID account</a>.</p>` : ''}
+<p class="qid-placeholder" data-legal-placeholder>[PLACEHOLDER: legal notice about how ${app} handles this data. Not written yet.]</p>
 <div class="qid-actions">
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/confirm" data-quantid="consent-form">
-<button type="submit" class="qid-btn qid-btn-primary" autofocus>Allow</button>
+<button type="submit" class="qid-btn qid-btn-primary">Allow</button>
 </form>
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/abort" data-quantid="abort-form">
-<button type="submit" class="qid-btn qid-btn-ghost">Deny</button>
+<button type="submit" class="qid-btn qid-btn-ghost">Cancel</button>
 </form>
 </div>`;
-  sendPage(res, 200, 'Allow access', body, details, { clientName });
+  sendPage(res, 200, `Allow ${clientName}?`, body, details, { clientName });
+}
+
+/** Restarts the same authorization request at the account chooser. */
+function switchAccount(res: ServerResponse, details: InteractionDetails): void {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(details.params)) {
+    for (const item of Array.isArray(value) ? value : [value]) {
+      if (typeof item === 'string' || typeof item === 'number') params.append(key, String(item));
+    }
+  }
+  const prompts = (params.get('prompt') ?? '').split(' ').filter((p) => p && p !== 'select_account');
+  params.set('prompt', [...prompts, 'select_account'].join(' '));
+  res.statusCode = 303;
+  res.setHeader('Location', `${QUANT_ID_MOUNT}/auth?${params.toString()}`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.end();
 }
 
 async function readForm(req: IncomingMessage): Promise<URLSearchParams> {
@@ -870,7 +966,9 @@ async function confirmConsent(provider: Provider, req: IncomingMessage, res: Ser
   const clientId = details.params['client_id'];
   if (!accountId || typeof clientId !== 'string') throw new HttpError(400, 'This sign-in request is not ready for consent');
 
-  const existing = details.grantId ? await provider.Grant.find(details.grantId) : undefined;
+  const found = details.grantId ? await provider.Grant.find(details.grantId) : undefined;
+  // Never extend a grant that belongs to another account or app.
+  const existing = found && found.accountId === accountId && found.clientId === clientId ? found : undefined;
   const grant = existing ?? new provider.Grant({ accountId, clientId });
   const promptDetails = details.prompt.details;
   const missingScope = stringList(promptDetails['missingOIDCScope']);
@@ -906,8 +1004,10 @@ async function finishLogin(
   account: QuantIdAccount,
   method: QuantIdLoginEvent['method'],
   amr: string[],
+  authenticatedAt?: number,
 ): Promise<void> {
-  rememberLogin(req, res, deps, account);
+  // Picking a remembered account is not a new authentication, so its timestamp stays.
+  if (method !== 'chooser') rememberLogin(req, res, deps, account);
   if (deps.onLoginSuccess) {
     try {
       await deps.onLoginSuccess({ account, method, req, res });
@@ -915,10 +1015,13 @@ async function finishLogin(
       console.error('[quant-id] login hook failed', error instanceof Error ? error.name : 'unknown');
     }
   }
+  if (details.session?.accountId && details.session.accountId !== account.id) {
+    await deps.releaseProviderSession?.(provider, req, res, details.uid);
+  }
   await provider.interactionFinished(
     req,
     res,
-    { login: { accountId: account.id, amr } },
+    { login: { accountId: account.id, amr, ...(authenticatedAt ? { ts: Math.floor(authenticatedAt / 1000) } : {}) } },
     { mergeWithLastSubmission: false },
   );
 }
@@ -945,6 +1048,7 @@ export async function handleInteractionRequest(
         action === 'totp' ||
         action === 'choose' ||
         action === 'confirm' ||
+        action === 'switch' ||
         action === 'abort' ||
         action === 'passkey');
     const isPost = method === 'POST' && (isSinglePostAction || isPasskeyOptions);
@@ -958,19 +1062,24 @@ export async function handleInteractionRequest(
     const clientName = deps.clientName(String(details.params['client_id'] ?? ''));
     const passkeyEnabled = Boolean(deps.accounts.createPasskeyLoginOptions && deps.accounts.verifyPasskeyLogin);
 
+    const createAccountUrl = signupUrl(deps, provider.issuer, uid);
+
     if (isGet) {
       if (details.prompt.name === 'login') {
-        if (options.selectAccount) {
-          const remembered = readRemembered(req, deps);
-          if (remembered.length > 0) {
-            pendingMap(deps).delete(uid);
-            return sendChooserResponse(req, res, clientName, remembered, details);
-          }
+        if (!options.selectAccount && getPendingTotp(deps, uid)) return totpChallengePage(res, details, clientName);
+        const remembered = readRemembered(req, deps);
+        if (remembered.length > 0 && deps.accountsCookieSecret) {
+          pendingMap(deps).delete(uid);
+          // Keep the QuantMail account listed even after another account signs in there.
+          appendSetCookie(res, writeAccountsCookie(remembered, deps.accountsCookieSecret));
+          return sendChooserResponse(req, res, clientName, remembered, details, createAccountUrl);
         }
-        if (getPendingTotp(deps, uid)) return totpChallengePage(res, details, clientName);
-        return loginPage(res, details, clientName, passkeyEnabled);
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl);
       }
-      if (details.prompt.name === 'consent') return consentPage(res, details, clientName);
+      if (details.prompt.name === 'consent') {
+        const accountId = details.session?.accountId;
+        return consentPage(res, details, clientName, accountId ? deps.accounts.findAccount(accountId) : null);
+      }
       throw new HttpError(400, 'Unsupported sign-in step');
     }
 
@@ -998,12 +1107,8 @@ export async function handleInteractionRequest(
     const form = await readForm(req);
 
     if (action === 'abort') {
-      const pending = pendingMap(deps).get(uid);
+      // Cancel ends this request only; the account stays signed in.
       pendingMap(deps).delete(uid);
-      const signedOut = pending?.accountId ?? details.session?.accountId;
-      if (signedOut && deps.accountsCookieSecret) {
-        markRememberedSignedOutCookie(req, res, deps.accountsCookieSecret, signedOut);
-      }
       await provider.interactionFinished(
         req,
         res,
@@ -1016,7 +1121,7 @@ export async function handleInteractionRequest(
     if (action === 'passkey') {
       if (details.prompt.name !== 'login') throw new HttpError(400, 'This sign-in request is not waiting for passkey verification');
       if (!deps.accounts.verifyPasskeyLogin) {
-        return loginPage(res, details, clientName, passkeyEnabled, 503, 'Passkeys are not enabled on this server');
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 503, 'Passkeys are not enabled on this server');
       }
       const challengeId = form.get('challengeId')?.trim() ?? '';
       const credentialRaw = form.get('credentialJson') ?? '';
@@ -1024,10 +1129,10 @@ export async function handleInteractionRequest(
       try {
         credential = credentialRaw ? JSON.parse(credentialRaw) : null;
       } catch {
-        return loginPage(res, details, clientName, passkeyEnabled, 400, "We couldn't verify that passkey submission");
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 400, "We couldn't verify that passkey submission");
       }
       if (!challengeId || !credential || typeof credential !== 'object') {
-        return loginPage(res, details, clientName, passkeyEnabled, 400, "We couldn't verify that passkey submission");
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 400, "We couldn't verify that passkey submission");
       }
       const verified = await deps.accounts.verifyPasskeyLogin(req, challengeId, credential, issuerOrigin);
       if (!verified.ok) {
@@ -1039,6 +1144,7 @@ export async function handleInteractionRequest(
           details,
           clientName,
           passkeyEnabled,
+          createAccountUrl,
           verified.status === 429 ? 429 : 401,
           verified.message,
         );
@@ -1053,17 +1159,17 @@ export async function handleInteractionRequest(
       if (details.prompt.name !== 'login') throw new HttpError(400, 'This sign-in request is not waiting for a password');
       const identifier = form.get('identifier')?.trim() ?? '';
       const password = form.get('password') ?? '';
-      if (!identifier || !password) return loginPage(res, details, clientName, passkeyEnabled, 400, 'Enter your email/handle and password');
+      if (!identifier || !password) return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 400, 'Enter your email/handle and password');
       // Throttle before scrypt. The account key is the resolved user id, so the email and the
       // handle of one account share a budget; unknown identifiers are keyed by their text.
       const accountKey = deps.accounts.accountIdFor(identifier) ?? `unknown:${identifier.toLowerCase()}`;
       const retryAfter = deps.throttle.check(clientIp(req, deps.trustProxy), accountKey);
       if (retryAfter > 0) {
         res.setHeader('Retry-After', String(retryAfter));
-        return loginPage(res, details, clientName, passkeyEnabled, 429, 'Too many sign-in attempts. Wait a few minutes and try again.');
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 429, 'Too many sign-in attempts. Wait a few minutes and try again.');
       }
       const account = await deps.accounts.authenticate(identifier, password);
-      if (!account) return loginPage(res, details, clientName, passkeyEnabled, 401, 'Invalid email/handle or password');
+      if (!account) return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 401, 'Invalid email/handle or password');
       let totpEnabled = false;
       try {
         totpEnabled = deps.totp?.isEnabled(account.id) === true;
@@ -1089,17 +1195,17 @@ export async function handleInteractionRequest(
       const map = pendingMap(deps);
       const pending = getPendingTotp(deps, uid);
       if (!pending) {
-        return loginPage(res, details, clientName, passkeyEnabled, 401, 'Your verification session expired. Sign in again.');
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 401, 'Your verification session expired. Sign in again.');
       }
       if (pending.failures >= MAX_TOTP_FAILURES) {
         map.delete(uid);
         res.setHeader('Retry-After', '60');
-        return loginPage(res, details, clientName, passkeyEnabled, 429, 'Too many verification attempts. Wait a minute and sign in again.');
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 429, 'Too many verification attempts. Wait a minute and sign in again.');
       }
       const account = deps.accounts.findAccount(pending.accountId);
       if (!account) {
         map.delete(uid);
-        return loginPage(res, details, clientName, passkeyEnabled, 401, 'Your verification session expired. Sign in again.');
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 401, 'Your verification session expired. Sign in again.');
       }
       const mode = (form.get('mode') ?? '').trim().toLowerCase();
       const recoveryInput = (form.get('recovery') ?? '').trim();
@@ -1124,7 +1230,7 @@ export async function handleInteractionRequest(
         if (pending.failures >= MAX_TOTP_FAILURES) {
           map.delete(uid);
           res.setHeader('Retry-After', '60');
-          return loginPage(res, details, clientName, passkeyEnabled, 429, 'Too many verification attempts. Wait a minute and sign in again.');
+          return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 429, 'Too many verification attempts. Wait a minute and sign in again.');
         }
         return totpChallengePage(
           res,
@@ -1161,17 +1267,22 @@ export async function handleInteractionRequest(
         if (secret && choice) {
           const updated = removeRememberedAccount(remembered, choice);
           appendSetCookie(res, writeAccountsCookie(updated, secret));
-          return sendChooserResponse(req, res, clientName, updated, details);
+          // Also sign it out here, or the SSO cookie would list it again.
+          deps.signOutBrowserAccount?.(req, res, choice);
+          return sendChooserResponse(req, res, clientName, updated, details, createAccountUrl);
         }
-        return sendChooserResponse(req, res, clientName, remembered, details);
+        return sendChooserResponse(req, res, clientName, remembered, details, createAccountUrl);
       }
-      if (!choice) return loginPage(res, details, clientName, passkeyEnabled, 400, 'Choose an account to continue');
+      if (!choice) return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 400, 'Choose an account to continue');
       if (choice === '__other__') {
-        return loginPage(res, details, clientName, passkeyEnabled, 200, undefined, '');
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 200, undefined, '');
       }
       const entry = remembered.find((item) => item.sub === choice);
       const account = deps.accounts.findAccount(choice);
-      if (entry && entry.active && account) {
+      // An app that asks for a fresh authentication gets the password step, not a one-click pick.
+      const freshRequired =
+        String(details.params['prompt'] ?? '').split(' ').includes('login') || details.params['max_age'] !== undefined;
+      if (entry && entry.active && account && !freshRequired) {
         let totpEnabled = false;
         try {
           totpEnabled = deps.totp?.isEnabled(account.id) === true;
@@ -1186,14 +1297,15 @@ export async function handleInteractionRequest(
           });
           return totpChallengePage(res, details, clientName);
         }
-        await finishLogin(provider, deps, req, res, details, account, 'chooser', ['pwd']);
+        await finishLogin(provider, deps, req, res, details, account, 'chooser', ['pwd'], entry.lastUsedAt);
         return;
       }
       const prefill = entry?.email ?? entry?.handle ?? '';
-      return loginPage(res, details, clientName, passkeyEnabled, 200, undefined, prefill);
+      return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 200, undefined, prefill);
     }
 
     if (details.prompt.name !== 'consent') throw new HttpError(400, 'This sign-in request is not waiting for consent');
+    if (action === 'switch') return switchAccount(res, details);
     await confirmConsent(provider, req, res, details);
   } catch (error) {
     if (res.headersSent) {
