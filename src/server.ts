@@ -2382,6 +2382,15 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       const cached = inMemoryUsers.get(userId);
       if (cached) cached.passwordHash = newHash;
     },
+    // getQuantIdHandler is declared below; this only runs while serving a request.
+    prepareExternalRevocation: async () => {
+      const load = getQuantIdHandler();
+      if (!load) return () => {};
+      const handler = await load;
+      return (userId) => {
+        handler.revokeAccount(userId);
+      };
+    },
     issueLogin: (user) => {
       const token = createSessionToken(user, jwtSecret);
       const full = getUserById(user.id) ?? user;

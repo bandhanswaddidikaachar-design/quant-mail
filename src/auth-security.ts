@@ -74,6 +74,11 @@ export interface AuthSecurityDeps {
   getUserByHandle(handle: string): AuthSecurityUser | null;
   /** Hashes and stores a new password for the user. */
   setPassword(userId: string, newPassword: string): void | Promise<void>;
+  /**
+   * Readies the sign-ins kept outside this store (Quant ID). Rejects when they cannot be reached,
+   * so nothing is reported as revoked while they survive. The returned function revokes them.
+   */
+  prepareExternalRevocation?(): Promise<(userId: string) => void>;
   /** Issues a session token and the login response body (`{token, user, accounts}`). */
   issueLogin(user: AuthSecurityUser): { token: string; body: Record<string, unknown> };
   sendMail(message: { from: string; to: string[]; subject: string; text: string }): Promise<unknown>;
@@ -547,12 +552,14 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
       return;
     }
 
+    const revokeExternal = await deps.prepareExternalRevocation?.();
     store.deleteResetRequestsForOwner(user.id);
     await deps.setPassword(user.id, newPassword);
     // Sign out every existing session, including tokens issued before the registry existed.
     const t = now();
     store.setSessionsValidAfter(user.id, t);
     store.revokeAllSessions(user.id, t);
+    revokeExternal?.(user.id);
     store.clearCounter(`login:i:${identifierKey(identifier)}`);
     const { token, body: loginBody } = deps.issueLogin(user);
     recordSession(token, req);
@@ -855,16 +862,20 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
       const id = requireSession();
       if (!id) return true;
       // Tokens older than this one are cut off even if they never reached the registry.
+      const revokeExternal = await deps.prepareExternalRevocation?.();
       if (current.iat !== undefined) store.setSessionsValidAfter(id, current.iat);
       const revoked = store.revokeOtherSessions(id, current.jti ?? '', t);
+      revokeExternal?.(id);
       deps.sendJson(res, 200, { revoked });
       return true;
     }
     if (method === 'POST' && pathname === '/v1/auth/sign-out-everywhere') {
       const id = requireSession();
       if (!id) return true;
+      const revokeExternal = await deps.prepareExternalRevocation?.();
       store.setSessionsValidAfter(id, t);
       store.revokeAllSessions(id, t);
+      revokeExternal?.(id);
       deps.sendJson(res, 200, { ok: true });
       return true;
     }
