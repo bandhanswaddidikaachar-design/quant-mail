@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { createQuantMailServer, type QuantMailServerInstance } from '../src/index.js';
+import { createQuantMailServer, InMemoryMoxClient, type QuantMailServerInstance } from '../src/index.js';
 import { guardedLookup, isDisallowedHostLiteral, isPrivateNetworkAddress } from '../src/multi-account-sync.js';
 
 const PASSWORD = 'Correct-Horse-Battery-Staple-2026';
@@ -59,10 +59,11 @@ async function bootDurable() {
   return boot({ authSecret: 'test-auth-secret-security-2026', dbPath: join(dir, 'quantmail.sqlite') });
 }
 
-function call(url: string, path: string, init: { method?: string; body?: unknown; token?: string } = {}) {
+function call(url: string, path: string, init: { method?: string; body?: unknown; token?: string; headers?: Record<string, string> } = {}) {
   return fetch(`${url}${path}`, {
     method: init.method ?? (init.body === undefined ? 'GET' : 'POST'),
     headers: {
+      ...init.headers,
       ...(init.token ? { authorization: `Bearer ${init.token}` } : {}),
       ...(init.body !== undefined ? { 'content-type': 'application/json' } : {}),
     },
@@ -192,6 +193,175 @@ describe('security: API key permissions and ownership', () => {
 
     expect((await call(url, `/v1/api-keys/${victimKey.id}`, { method: 'DELETE', token: victimKey.token })).status).toBe(200);
     expect(app.developerApi.verifyApiKey(victimKey.token).valid).toBe(false);
+  });
+});
+
+describe('security: session approvals, draft-only keys and calendar delivery', () => {
+  const mail = { to: ['other@example.com'], subject: 'Review', body: 'Payload' };
+  const meeting = { title: 'Review', start: '2027-08-01T10:00:00Z', end: '2027-08-01T11:00:00Z', attendees: mail.to };
+  const agent = { 'x-quant-mcp-caller': 'true' };
+  const approvals = '/v1/mcp/approvals';
+  const calendar = '/v1/calendar/events';
+  async function setup() {
+    const moxClient = new InMemoryMoxClient();
+    const { app, url } = await boot({ requireAuth: true, moxClient });
+    const { userId, token } = await signup(url, 'grantuser');
+    const apiKey = app.developerApi.createApiKey(userId, { name: 'automation' }).token;
+    const approve = async (toolName: string, args: unknown) => {
+      const res = await call(url, approvals, { token, body: { toolName, arguments: args } });
+      expect(res.status).toBe(201);
+      return (await res.json() as { grant: { approvalGrantId: string } }).grant.approvalGrantId;
+    };
+    return { url, token, apiKey, approve, moxClient };
+  }
+
+  it('prevents API keys from minting, approving, reading or revoking grants and binds pending requests to the payload', async () => {
+    const { url, token, apiKey, moxClient } = await setup();
+    const invoke = (args: unknown) => call(url, '/mcp/invoke', { token: apiKey, body: { tool: 'mail_send', arguments: args } });
+    const pending = await invoke(mail);
+    const { approvalId } = (await pending.json() as { approvalCard: { approvalId: string } }).approvalCard;
+    for (const body of [{ toolName: 'mail_send', arguments: mail }, { approvalId }, undefined]) {
+      expect((await call(url, approvals, { token: apiKey, body })).status).toBe(403);
+    }
+    expect((await call(url, `${approvals}/${approvalId}`, { token: apiKey, method: 'DELETE' })).status).toBe(403);
+    expect((await call(url, approvals, { token, body: { toolName: 'mail_send' } })).status).toBe(400);
+    const grant = await call(url, approvals, { token, body: { approvalId } });
+    const { approvalGrantId } = (await grant.json() as { grant: { approvalGrantId: string } }).grant;
+    expect((await invoke({ ...mail, body: 'swapped', approvalGrantId })).status).toBe(403);
+    expect((await invoke({ ...mail, approvalGrantId })).status).toBe(200);
+    expect(moxClient.deliveries).toHaveLength(1);
+  });
+
+  it('sends the draft files the approval card listed, never ones added later', async () => {
+    const { url, token, moxClient } = await setup();
+    const file = (filename: string) => ({ filename, contentBase64: 'c2VjcmV0' });
+    const run = async (afterApproval?: unknown) => {
+      const created = await call(url, '/v1/mail/drafts', { token, body: { ...mail, attachments: [file('seen.txt')] } });
+      const { draftId } = (await created.json() as { draft: { draftId: string } }).draft;
+      const send = (args: unknown) => call(url, '/mcp/invoke', { token, body: { tool: 'mail_send', arguments: args } });
+      const args = { ...mail, draftId };
+      const { approvalCard } = await (await send(args)).json() as { approvalCard: { approvalId: string; summary: string } };
+      expect(approvalCard.summary).toContain('seen.txt');
+      const approved = await call(url, approvals, { token, body: { approvalId: approvalCard.approvalId } });
+      const { approvalGrantId } = (await approved.json() as { grant: { approvalGrantId: string } }).grant;
+      if (afterApproval) await call(url, `/v1/mail/drafts/${draftId}`, { token, method: 'PATCH', body: afterApproval });
+      expect((await send({ ...args, approvalGrantId })).status).toBe(200);
+      return (await call(url, `/v1/mail/drafts/${draftId}`, { token })).status;
+    };
+    expect(await run()).toBe(404);
+    expect(await run({ attachments: [file('later.txt')] })).toBe(200);
+    expect(moxClient.deliveries).toHaveLength(2);
+    expect(JSON.stringify(moxClient.deliveries)).toContain('seen.txt');
+    expect(JSON.stringify(moxClient.deliveries)).not.toContain('later.txt');
+  });
+
+  it('allows only reads and draft edits with read_draft keys on REST and both MCP transports', async () => {
+    const { url, token: session, moxClient } = await setup();
+    const res = await call(url, '/v1/api-keys', { token: session, body: { name: 'assistant', permission: 'read_draft' } });
+    expect(res.status).toBe(201);
+    const { token } = await res.json() as { token: string };
+    const draft = await call(url, '/v1/mail/drafts', { token, body: mail });
+    expect(draft.status).toBe(201);
+    const path = `/v1/mail/drafts/${(await draft.json() as { draft: { draftId: string } }).draft.draftId}`;
+    expect((await call(url, path, { token, method: 'PATCH', body: { subject: 'Edited' } })).status).toBe(200);
+    for (const read of [path, '/v1/mail/threads', '/v1/people', `${calendar}?start=${meeting.start}&end=${meeting.end}`]) {
+      expect((await call(url, read, { token })).status, read).toBe(200);
+    }
+    for (const [method, endpoint, body] of [
+      ['POST', '/v1/mail/send', mail], ['POST', '/api/v1/emails', mail], ['POST', '/v1/emails/batch', [mail]],
+      ['POST', '/v1/api-keys', { name: 'more' }], ['DELETE', path, undefined], ['POST', calendar, meeting],
+      ['POST', '/v1/ai/execute', {}], ['POST', '/v1/mail/rules', {}], ['GET', approvals, undefined],
+    ] as const) {
+      expect((await call(url, endpoint, { token, method, body })).status, endpoint).toBe(403);
+    }
+    const rpc = async (name: string) => (await call(url, '/mcp', { token, body: { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: mail } } })).json();
+    expect(await rpc('mail_create_draft')).toMatchObject({ result: { isError: false } });
+    expect(await rpc('mail_search')).toMatchObject({ result: { isError: false } });
+    for (const name of ['mail_send', 'mail_update_thread', 'people_create_contact', 'calendar_create_event']) {
+      expect(await rpc(name)).toMatchObject({ result: { isError: true, structuredContent: { error: { code: 'INSUFFICIENT_PERMISSION' } } } });
+      expect((await call(url, '/mcp/invoke', { token, body: { tool: name, arguments: meeting } })).status).toBe(403);
+    }
+    expect(moxClient.deliveries).toHaveLength(0);
+  });
+
+  it('rejects unknown key permissions instead of treating them as full access', async () => {
+    const { url, token } = await setup();
+    expect((await call(url, '/v1/api-keys', { token, body: { name: 'bad', permission: 'typo' } })).status).toBe(400);
+  });
+
+  it('does not send an invitation or create an event on an unapproved automated calendar call', async () => {
+    const { url, token, apiKey, moxClient } = await setup();
+    for (const options of [{ token: apiKey }, { token, headers: agent }]) {
+      const res = await call(url, `${calendar}/`, { ...options, body: meeting });
+      expect(res.status).toBe(403);
+      expect(await errorCode(res)).toBe('APPROVAL_REQUIRED');
+    }
+    expect(await (await call(url, `${calendar}?start=${meeting.start}&end=${meeting.end}`, { token })).json()).toEqual({ events: [] });
+    expect(moxClient.deliveries).toHaveLength(0);
+  });
+
+  it('keeps ordinary calendar saves editable and unsent unless approved', async () => {
+    const { url, token, moxClient } = await setup();
+    const res = await call(url, calendar, { token, body: meeting });
+    expect(res.status).toBe(201);
+    expect(moxClient.deliveries).toHaveLength(0);
+    expect(await res.json()).toMatchObject({ event: { attendees: [{ email: mail.to[0] }] }, invitationDraft: { draftId: expect.any(String) } });
+  });
+
+  it('mails nobody when an agent or API key edits or cancels an event', async () => {
+    const { url, token, apiKey, moxClient } = await setup();
+    for (const options of [{ token: apiKey }, { token, headers: agent }]) {
+      const created = await call(url, calendar, { ...options, body: { ...meeting, attendees: [] } });
+      expect(created.status).toBe(201);
+      const path = `${calendar}/${(await created.json() as { event: { id: string } }).event.id}`;
+      expect((await call(url, path, { ...options, method: 'PATCH', body: { attendees: mail.to } })).status).toBe(200);
+      expect((await call(url, path, { ...options, method: 'DELETE' })).status).toBe(204);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(moxClient.deliveries).toHaveLength(0);
+  });
+
+  it('replays calendar creation before grant verification; changed payloads and used grants fail', async () => {
+    const { url, token, approve, moxClient } = await setup();
+    const approvalGrantId = await approve('calendar_create_event', meeting);
+    const headers = { ...agent, 'Idempotency-Key': 'calendar-1' };
+    const body = { ...meeting, approvalGrantId };
+    const mismatch = await call(url, calendar, { token, headers, body: { ...body, title: 'Different' } });
+    expect(mismatch.status).toBe(403);
+    expect(await mismatch.json()).toMatchObject({ error: { reason: 'PAYLOAD_MISMATCH' } });
+    const first = await call(url, calendar, { token, headers, body });
+    expect(first.status).toBe(201);
+    const replay = await call(url, `${calendar}/`, { token, headers, body });
+    expect(replay.status).toBe(201);
+    expect(await replay.json()).toEqual(await first.json());
+    expect((await call(url, calendar, { token, headers, body: { ...body, title: 'Changed' } })).status).toBe(409);
+    expect((await call(url, calendar, { token, headers: agent, body })).status).toBe(403);
+    expect(moxClient.deliveries).toHaveLength(1);
+  });
+
+  it('deduplicates even an ordinary attendee-free event with a body key', async () => {
+    const { url, token } = await setup();
+    const save = async () => (await call(url, calendar, { token, body: { ...meeting, attendees: [], idempotencyKey: 'focus' } })).json();
+    expect(await save()).toEqual(await save());
+  });
+
+  it('binds mail to the exact approved payload and never inherits later draft attachments', async () => {
+    const { url, token, approve, moxClient } = await setup();
+    const created = await call(url, '/v1/mail/drafts', { token, body: mail });
+    const { draftId } = (await created.json() as { draft: { draftId: string } }).draft;
+    const approvalGrantId = await approve('mail_send', { ...mail, draftId });
+    const body = { ...mail, draftId, approvalGrantId };
+    const patch = await call(url, `/v1/mail/drafts/${draftId}`, { token, method: 'PATCH', body: {
+      attachments: [{ filename: 'hidden.txt', contentBase64: 'c2VjcmV0' }], importance: 'high',
+    } });
+    expect(patch.status).toBe(200);
+    const send = (data: unknown) => call(url, '/v1/mail/send', { token, headers: agent, body: data });
+    const mismatch = await send({ ...body, bcc: ['other-recipient@example.com'] });
+    expect(mismatch.status).toBe(403);
+    expect(await mismatch.json()).toMatchObject({ error: { reason: 'PAYLOAD_MISMATCH' } });
+    expect((await send(body)).status).toBe(201);
+    expect(moxClient.deliveries).toHaveLength(1);
+    expect(JSON.stringify(moxClient.deliveries)).not.toContain('hidden.txt');
   });
 });
 

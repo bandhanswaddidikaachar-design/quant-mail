@@ -20,7 +20,8 @@ import type { DomainRoutes, RouteContext } from './route-context.js';
 export type CalendarNotifyKind = 'request' | 'update' | 'cancel';
 
 /**
- * Called after the owner (as organizer) creates, changes or cancels an event that has attendees.
+ * Called after the owner (as organizer) changes or cancels an event that has attendees. Creating an
+ * event never calls it (see RouteContext.onEventCreated).
  * `ics` is a full VCALENDAR (METHOD REQUEST or CANCEL); `recipients` excludes the organizer.
  * Errors thrown by the notifier are swallowed so they never fail the API call.
  */
@@ -277,7 +278,7 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
     const organizer = result.record.organizer.email.toLowerCase();
     const external = organizer.includes('@') && !selfEmails(ownerId).has(organizer);
     let replySent = false;
-    if (sendResponse && external && options.sendMail) {
+    if (sendResponse && external && !ctx.suppressInvites && options.sendMail) {
       try {
         const replyIcs = buildReplyIcs(result.record, {
           attendeeEmail: result.attendeeEmail,
@@ -308,6 +309,8 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
 
   async function handleEvents(ctx: RouteContext, parts: string[]): Promise<boolean> {
     const { method, ownerId } = ctx;
+    // Agent and API-key changes are saved without mailing anyone.
+    const tell: typeof notify = ctx.suppressInvites ? () => {} : notify;
     if (parts.length === 1) {
       if (method === 'GET') {
         const filters = {
@@ -337,8 +340,12 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
         }
         const rec = store.createEvent(target, body, organizerFor(target));
         const event = toPublicEvent(rec);
-        notify(target, 'request', rec, event, recipientsOf(target, rec.attendees));
-        ctx.sendJson(201, { event });
+        const recipients = recipientsOf(target, rec.attendees);
+        const extra =
+          ctx.onEventCreated && recipients.length > 0 && selfEmails(target).has(rec.organizer.email.toLowerCase())
+            ? await ctx.onEventCreated({ calendarOwnerId: target, event, ics: ics([rec], 'REQUEST'), recipients })
+            : {};
+        ctx.sendJson(201, { event, ...extra });
         return true;
       }
       throw methodNotAllowed(['GET', 'POST']);
@@ -357,11 +364,11 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
         const { record, previous } = result;
         if (result.truncated) {
           const head = result.truncated;
-          notify(actor, 'update', head, toPublicEvent(head), recipientsOf(actor, head.attendees));
-          notify(actor, 'request', record, result.event, recipientsOf(actor, record.attendees));
+          tell(actor, 'update', head, toPublicEvent(head), recipientsOf(actor, head.attendees));
+          tell(actor, 'request', record, result.event, recipientsOf(actor, record.attendees));
         } else {
           const current = recipientsOf(actor, result.event.attendees);
-          notify(actor, 'update', record, result.event, current, result.occurrenceIso);
+          tell(actor, 'update', record, result.event, current, result.occurrenceIso);
           const before =
             result.occurrenceIso !== undefined
               ? (previous.overrides[result.occurrenceIso]?.attendees ?? previous.attendees)
@@ -370,7 +377,7 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
           if (removed.length > 0) {
             const cancelled = structuredClone(record);
             cancelled.status = 'cancelled';
-            notify(actor, 'cancel', cancelled, result.event, removed, result.occurrenceIso);
+            tell(actor, 'cancel', cancelled, result.event, removed, result.occurrenceIso);
           }
         }
         ctx.sendJson(200, { event: result.event });
@@ -382,11 +389,11 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
         const result = store.deleteEvent(actor, id, scope);
         const rec = result.record;
         if (result.scope === 'following') {
-          notify(actor, 'update', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees));
+          tell(actor, 'update', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees));
         } else if (result.scope === 'this' && result.occurrenceIso !== undefined) {
-          notify(actor, 'cancel', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees), result.occurrenceIso);
+          tell(actor, 'cancel', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees), result.occurrenceIso);
         } else {
-          notify(actor, 'cancel', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees));
+          tell(actor, 'cancel', rec, toPublicEvent(rec), recipientsOf(actor, rec.attendees));
         }
         ctx.sendRaw(204, '', {});
         return true;

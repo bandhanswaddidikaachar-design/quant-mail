@@ -604,7 +604,7 @@ export default function CalendarApp({ ownerEmail, onCompose, onNotify, target, o
         notify('Event updated', 'ok');
       } else {
         await createEvent(input);
-        notify(input.attendees?.length ? 'Invitation sent' : 'Event created', 'ok');
+        notify(input.attendees?.length ? 'Event saved. Review and send the invitation from Drafts.' : 'Event created', 'ok');
       }
       setEditor(null);
       reloadEvents();
