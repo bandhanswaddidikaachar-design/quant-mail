@@ -68,6 +68,33 @@ describe('requireAuth without QUANTMAIL_AUTH_SECRET', () => {
     expect((await post(url, '/v1/auth/signup/start', { email: 'public@example.com' })).status).toBe(200);
   });
 
+  it('keeps health public but serves only the authenticated owner’s stats, even in dev mode', async () => {
+    const app = createQuantMailServer({ requireAuth: false });
+    activeServers.push(app);
+    const { url } = await app.listen(0, '127.0.0.1');
+    const alice = await signup(url, 'healthalice');
+    const bob = await signup(url, 'healthbob');
+    const draft = await post(url, '/v1/mail/drafts', { to: ['a@example.com'], body: 'private' }, alice.token);
+    expect(draft.status).toBe(201);
+
+    const health = await fetch(`${url}/health?ownerId=${alice.userId}`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toEqual({
+      status: 'ok', service: 'quant-mail', version: expect.any(String), timestamp: expect.any(String),
+    });
+    expect((await fetch(`${url}/v1/health/stats?ownerId=${alice.userId}`)).status).toBe(401);
+    const stats = async (token: string) => {
+      const res = await fetch(`${url}/api/v1/health/stats?ownerId=${alice.userId}`, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('cache-control')).toContain('no-store');
+      return (await res.json() as { stats: Record<string, number> }).stats;
+    };
+    expect(await stats(alice.token)).toMatchObject({ accounts: 1, drafts: 1 });
+    expect(await stats(bob.token)).toMatchObject({ accounts: 1, drafts: 0 });
+  });
+
   it('rejects forged bearer tokens', async () => {
     const url = await startServer();
     const res = await fetch(`${url}/v1/accounts`, { headers: { authorization: 'Bearer not-a-real-token' } });
