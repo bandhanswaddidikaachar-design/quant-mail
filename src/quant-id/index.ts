@@ -928,6 +928,7 @@ export function createQuantIdHandler(
     accountsCookieSecret: cookieSigningSecret,
     pendingTotp,
     now,
+    sessionsValidAfter: getSessionsValidAfter,
     async onLoginSuccess({ account, req, res }) {
       recordPortalActivity(config.dataDir, account.id, 'sign_in', req);
       try {

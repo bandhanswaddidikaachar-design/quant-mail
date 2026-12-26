@@ -307,6 +307,8 @@ export interface QuantIdInteractionDeps {
   /** Pending TOTP challenges keyed by interaction uid (shared with standalone login). */
   pendingTotp?: QuantIdPendingTotpMap;
   now?: () => number;
+  /** Unix seconds; a sign-in remembered before this was revoked and needs the password again. */
+  sessionsValidAfter?(accountId: string): number;
   /** Called after a login completes (activity logging, SSO cookie, ...). */
   onLoginSuccess?(event: QuantIdLoginEvent): void | Promise<void>;
 }
@@ -362,7 +364,12 @@ function getPendingTotp(deps: QuantIdInteractionDeps, uid: string): QuantIdPendi
 function readRemembered(req: IncomingMessage, deps: QuantIdInteractionDeps): RememberedAccount[] {
   const secret = deps.accountsCookieSecret;
   if (!secret) return [];
-  return readAccountsCookie(req.headers.cookie, secret);
+  // The cookie alone never proves a sign-in still stands: revocation is recorded server side.
+  return readAccountsCookie(req.headers.cookie, secret).map((entry) => {
+    const validAfter = deps.sessionsValidAfter?.(entry.sub) ?? 0;
+    const revoked = validAfter > 0 && Math.floor((entry.lastUsedAt ?? 0) / 1000) < validAfter;
+    return entry.active && revoked ? { ...entry, active: false } : entry;
+  });
 }
 
 export function setRememberedAccountCookie(
