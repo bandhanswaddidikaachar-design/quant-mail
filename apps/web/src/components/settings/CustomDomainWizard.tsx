@@ -148,7 +148,8 @@ function formatDate(iso: string | null | undefined): string {
 
 function permissionLabel(record: ApiKeyRecord): string {
   if (record.isTest) return 'Test key';
-  return record.permission === 'sending_access' ? 'Sending only' : 'Full access';
+  if (record.permission === 'full_access') return 'Full access';
+  return record.permission === 'sending_access' ? 'Sending only' : 'Read and draft';
 }
 
 export default function CustomDomainWizard() {

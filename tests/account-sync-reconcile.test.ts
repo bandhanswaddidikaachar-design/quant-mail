@@ -137,6 +137,19 @@ describe('provider message identity (A2b)', () => {
     expect(inbox.getThread(only.thread.threadId, 'owner')?.unread).toBe(false);
   });
 
+  it('takes the list snippet and time from the copies still visible after a removal', () => {
+    const inbox = new SmartInboxEngine({ now: () => new Date('2026-12-21T09:00:00Z') });
+    const message = { ownerId: 'owner', accountId: 'acc_1', from: 'a@b.c', to: ['me@x.y'], subject: 'Plan' };
+    const { thread } = inbox.ingestEmail({ ...message, messageId: '<a@x>', providerMessageId: 'p-old', body: 'Older text', date: '2026-12-20T08:00:00.000Z' });
+    inbox.ingestEmail({ ...message, messageId: '<b@x>', inReplyTo: '<a@x>', providerMessageId: 'p-new', body: 'Deleted secret', date: '2026-12-21T08:00:00.000Z' });
+    const summary = () => inbox.getThread(thread.threadId, 'owner');
+
+    expect(inbox.removeByProviderId('owner', 'acc_1', 'p-new')).toBe(1);
+    expect(summary()).toMatchObject({ snippet: 'Older text', lastMessageAt: '2026-12-20T08:00:00.000Z' });
+    expect(inbox.removeByProviderId('owner', 'acc_1', 'p-old')).toBe(1);
+    expect(summary()?.snippet).toBe('');
+  });
+
   it('hides a removed copy from store search and thread-level filters', () => {
     const path = join(directory, 'search.sqlite');
     const store = new SqliteMailStore({ path });

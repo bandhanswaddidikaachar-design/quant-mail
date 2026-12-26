@@ -7,6 +7,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { AiMailAssistant, ThreadSummarizeInput } from './ai-mail-assistant.js';
+import type { CalendarEvent } from './calendar-engine.js';
 import type { CalendarRoutes } from './calendar-routes.js';
 import type { FilesRoutes, FileKind } from './files-routes.js';
 import { FILE_KINDS } from './files-routes.js';
@@ -18,6 +19,7 @@ import {
   isValidMailCategory,
   isValidMailFolder,
   type MailCategory,
+  type MailDraft,
   type MailAttachmentInput,
   type MailFolder,
   type SendMailInput,
@@ -65,17 +67,61 @@ export interface McpPendingApprovalRecord extends McpApprovalCard {
   approvalGrantId?: string;
 }
 
+/** Draft fields a user approved along with a send. */
+export interface ApprovedDraft {
+  attachments: MailDraft['attachments'];
+  importance: MailDraft['importance'];
+}
+
+export function snapshotDraft(inbox: SmartInboxEngine, ownerId: string, draftId: unknown): ApprovedDraft | undefined {
+  const draft = typeof draftId === 'string' && draftId ? inbox.getDraft(draftId, ownerId) : null;
+  return draft ? { attachments: draft.attachments, importance: draft.importance } : undefined;
+}
+
+/**
+ * Overrides for an approved send. Files and importance come from the payload, or from the draft as the
+ * approval card showed it. The live draft is never read into the message.
+ */
+export function approvedDraftFields(
+  inbox: SmartInboxEngine,
+  approved: ApprovedDraft | undefined,
+  ownerId: string,
+  input: Pick<SendMailInput, 'draftId' | 'attachments' | 'importance'>,
+): Pick<SendMailInput, 'draftId' | 'attachments' | 'importance'> {
+  const files = snapshotDraft(inbox, ownerId, input.draftId)?.attachments ?? [];
+  // Keep the draft when it holds files this send does not carry, so sending never deletes them.
+  const keep =
+    files.length > 0 &&
+    input.attachments === undefined &&
+    JSON.stringify(files) !== JSON.stringify(approved?.attachments);
+  return {
+    draftId: keep ? undefined : input.draftId,
+    attachments: input.attachments ?? (approved?.attachments?.length ? approved.attachments : undefined),
+    importance: input.importance ?? approved?.importance,
+  };
+}
+
 export interface McpApprovalPort {
   verifyGrant(
     approvalGrantId: string | null | undefined,
     expectedToolName: string,
     expectedOwnerId?: string,
+    payload?: Record<string, unknown>,
   ): { valid: true; grant: { approvalGrantId: string } } | { valid: false; reason: string };
-  consumeGrant(approvalGrantId: string): void;
-  recordPendingRequest(req: Omit<McpPendingApprovalRecord, 'status'>): McpPendingApprovalRecord;
+  /** False when the grant was already used. */
+  consumeGrant(approvalGrantId: string): boolean | void;
+  releaseGrant?(approvalGrantId: string): void;
+  getApprovedDraft?(approvalGrantId: string): ApprovedDraft | undefined;
+  recordPendingRequest(
+    req: Omit<McpPendingApprovalRecord, 'status'>,
+    args?: Record<string, unknown>,
+    draft?: ApprovedDraft,
+  ): McpPendingApprovalRecord;
 }
 
 export interface McpExecutionDeps {
+  /** The caller holds a read_draft API key: only read tools and mail_create_draft run. */
+  draftOnly?: boolean;
   inbox: SmartInboxEngine;
   moxClient: MoxClientPort;
   approvalGrants: McpApprovalPort;
@@ -601,6 +647,69 @@ function formatEventWindow(start: string, end: string, timeZone: string, isAllDa
   }
 }
 
+/**
+ * Saves an editable, unsent invitation draft. A failure is reported rather than thrown: the event is
+ * already saved, and the client must not create it again.
+ */
+function createInvitationDraft(
+  deps: Pick<McpExecutionDeps, 'inbox' | 'resolveOutboundIdentity'>,
+  input: {
+    ownerId: string;
+    event: CalendarEvent;
+    ics: string | (() => string);
+    recipients: string[];
+    accountId?: string;
+  },
+): { invitationDraft: MailDraft } | { invitationDraftError: { code: string; message: string } } {
+  const { ownerId, event, accountId } = input;
+  try {
+    const organizerEmail = event.organizer.email.toLowerCase();
+    // When a linked external accountId is chosen, resolve its own From address instead of
+    // passing the sovereign organizerEmail (which would fail UNAUTHORIZED_FROM_ALIAS).
+    const identity = deps.resolveOutboundIdentity({
+      ownerId,
+      ...(accountId
+        ? { accountId }
+        : organizerEmail.includes('@')
+          ? { from: organizerEmail }
+          : {}),
+    });
+    const title = event.title || '(No title)';
+    const lines = [
+      `You are invited to: ${title}`,
+      `When: ${formatEventWindow(event.start, event.end, event.timeZone, event.isAllDay)}`,
+      event.location ? `Where: ${event.location}` : '',
+      event.onlineMeetingUrl ? `Join: ${event.onlineMeetingUrl}` : '',
+      event.description ? `\n${event.description}` : '',
+    ].filter(Boolean);
+    const ics = typeof input.ics === 'string' ? input.ics : input.ics();
+    const invitationDraft = deps.inbox.createDraft({
+      ownerId,
+      accountId: identity.accountId,
+      from: identity.from,
+      to: input.recipients,
+      subject: `Invitation: ${title}`,
+      body: lines.join('\n'),
+      attachments: [
+        {
+          filename: 'invite.ics',
+          contentType: 'text/calendar; method=REQUEST; charset=utf-8',
+          contentBase64: Buffer.from(ics, 'utf8').toString('base64'),
+        },
+      ],
+    });
+    return { invitationDraft };
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    return {
+      invitationDraftError: {
+        code: typeof code === 'string' ? code : 'DRAFT_FAILED',
+        message: error instanceof Error ? error.message : 'Invitation draft could not be saved',
+      },
+    };
+  }
+}
+
 export async function executeQuantMailMcpTool(
   deps: McpExecutionDeps,
   ownerId: string,
@@ -614,6 +723,14 @@ export async function executeQuantMailMcpTool(
   }
   // Never trust a caller-supplied ownerId in tool arguments.
   const args = rawArgs ?? {};
+
+  if (
+    deps.draftOnly &&
+    toolName !== 'mail_create_draft' &&
+    QUANTMAIL_MCP_TOOLS.find((tool) => tool.name === toolName)?.category !== 'read'
+  ) {
+    throw new McpToolError('INSUFFICIENT_PERMISSION', 'This API key can only read and edit drafts', 403);
+  }
 
   if (toolName === 'mail_search') {
     const categoryArg = args['category'];
@@ -801,17 +918,26 @@ export async function executeQuantMailMcpTool(
     const grantId =
       explicitGrantId ??
       (typeof args['approvalGrantId'] === 'string' ? args['approvalGrantId'] : undefined);
-    const check = deps.approvalGrants.verifyGrant(grantId, 'mail_send', pinnedOwnerId);
+    const check = deps.approvalGrants.verifyGrant(grantId, 'mail_send', pinnedOwnerId, args);
     if (!check.valid) {
       const nowMs = Date.now();
       const toList = Array.isArray(args['to']) ? args['to'].map(String) : [];
       const subject = typeof args['subject'] === 'string' ? args['subject'] : '';
+      // The user approves from the summary, so it names every recipient and file.
+      const hiddenRecipients = (['cc', 'bcc'] as const)
+        .map((field) => (Array.isArray(args[field]) && args[field].length ? `, ${field}: ${args[field].map(String).join(', ')}` : ''))
+        .join('');
+      if (asString(args['draftId'])) deps.ensureOwnerLoaded(pinnedOwnerId);
+      const draft = snapshotDraft(deps.inbox, pinnedOwnerId, args['draftId']);
+      const files = draft?.attachments?.length
+        ? `, with draft files: ${draft.attachments.map((file) => file.filename).join(', ')}`
+        : '';
       const approvalCard: McpApprovalCard = {
         approvalId: `card_${randomUUID()}`,
         toolName: 'mail_send',
         service: 'quant-mail',
         riskLevel: 'destructive',
-        summary: `Send email "${subject || '(no subject)'}" to ${toList.join(', ') || '(unspecified)'}`,
+        summary: `Send email "${subject || '(no subject)'}" to ${toList.join(', ') || '(unspecified)'}${hiddenRecipients}${files}`,
         argumentsPreview: {
           ownerId: pinnedOwnerId,
           to: toList,
@@ -821,10 +947,7 @@ export async function executeQuantMailMcpTool(
         issuedAt: new Date(nowMs).toISOString(),
         expiresAt: new Date(nowMs + APPROVAL_TTL_MS).toISOString(),
       };
-      deps.approvalGrants.recordPendingRequest({
-        ...approvalCard,
-        ownerId: pinnedOwnerId,
-      });
+      deps.approvalGrants.recordPendingRequest({ ...approvalCard, ownerId: pinnedOwnerId }, args, draft);
       throw new McpToolError(
         'APPROVAL_REQUIRED',
         `Destructive MCP tool 'mail_send' failed closed (${check.reason}): a valid user approvalGrantId is required.`,
@@ -861,11 +984,24 @@ export async function executeQuantMailMcpTool(
       scheduledAt: asString(args['scheduledAt']),
       approvalGrantId: check.grant.approvalGrantId,
     };
+    Object.assign(
+      sendInput,
+      approvedDraftFields(
+        deps.inbox,
+        deps.approvalGrants.getApprovedDraft?.(check.grant.approvalGrantId),
+        pinnedOwnerId,
+        sendInput,
+      ),
+    );
+    if (deps.approvalGrants.consumeGrant(check.grant.approvalGrantId) === false) {
+      quota?.refund();
+      throw new McpToolError('APPROVAL_REQUIRED', 'This approval was already used', 403, undefined, 'GRANT_ALREADY_USED');
+    }
     const result = await deps.inbox.queueOrSendEmail(sendInput, deps.moxClient).catch((error: unknown) => {
       quota?.refund();
+      deps.approvalGrants.releaseGrant?.(check.grant.approvalGrantId);
       throw error;
     });
-    deps.approvalGrants.consumeGrant(check.grant.approvalGrantId);
     return {
       ok: true,
       tool: 'mail_send',
@@ -928,59 +1064,14 @@ export async function executeQuantMailMcpTool(
     if (invitees.length === 0 || args['invitationDraft'] === false) {
       return { ok: true, tool: 'calendar_create_event', riskLevel: 'write', result: { event } };
     }
-    try {
-      const requestedAccountId = asString(args['accountId']);
-      // When a linked external accountId is chosen, resolve its own From address instead of
-      // passing the sovereign organizerEmail (which would fail UNAUTHORIZED_FROM_ALIAS).
-      const identity = deps.resolveOutboundIdentity({
-        ownerId: pinnedOwnerId,
-        ...(requestedAccountId
-          ? { accountId: requestedAccountId }
-          : organizerEmail.includes('@')
-            ? { from: organizerEmail }
-            : {}),
-      });
-      const title = event.title || '(No title)';
-      const lines = [
-        `You are invited to: ${title}`,
-        `When: ${formatEventWindow(event.start, event.end, event.timeZone, event.isAllDay)}`,
-        event.location ? `Where: ${event.location}` : '',
-        event.onlineMeetingUrl ? `Join: ${event.onlineMeetingUrl}` : '',
-        event.description ? `\n${event.description}` : '',
-      ].filter(Boolean);
-      const ics = deps.calendarRoutes.eventIcs(pinnedOwnerId, event.id, 'REQUEST');
-      const invitationDraft = deps.inbox.createDraft({
-        ownerId: pinnedOwnerId,
-        accountId: identity.accountId,
-        from: identity.from,
-        to: invitees,
-        subject: `Invitation: ${title}`,
-        body: lines.join('\n'),
-        attachments: [
-          {
-            filename: 'invite.ics',
-            contentType: 'text/calendar; method=REQUEST; charset=utf-8',
-            contentBase64: Buffer.from(ics, 'utf8').toString('base64'),
-          },
-        ],
-      });
-      return { ok: true, tool: 'calendar_create_event', riskLevel: 'write', result: { event, invitationDraft } };
-    } catch (error) {
-      // The saved event stands on its own; report the draft failure so the client never re-creates the event.
-      const code = (error as { code?: unknown }).code;
-      return {
-        ok: true,
-        tool: 'calendar_create_event',
-        riskLevel: 'write',
-        result: {
-          event,
-          invitationDraftError: {
-            code: typeof code === 'string' ? code : 'DRAFT_FAILED',
-            message: error instanceof Error ? error.message : 'Invitation draft could not be saved',
-          },
-        },
-      };
-    }
+    const draft = createInvitationDraft(deps, {
+      ownerId: pinnedOwnerId,
+      event,
+      ics: () => deps.calendarRoutes.eventIcs(pinnedOwnerId, event.id, 'REQUEST'),
+      recipients: invitees,
+      accountId: asString(args['accountId']),
+    });
+    return { ok: true, tool: 'calendar_create_event', riskLevel: 'write', result: { event, ...draft } };
   }
 
   if (toolName === 'people_search') {
