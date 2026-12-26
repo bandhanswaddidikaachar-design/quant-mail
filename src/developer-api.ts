@@ -68,6 +68,15 @@ function postWebhook(url: string, headers: Record<string, string>, body: string,
 /** Per-process fallback for unsubscribe signing when no secret is configured. */
 const PROCESS_UNSUBSCRIBE_SECRET = randomBytes(32).toString('base64url');
 
+export const API_KEY_PERMISSIONS = ['full_access', 'sending_access', 'read_draft'] as const;
+export type ApiKeyPermission = (typeof API_KEY_PERMISSIONS)[number];
+
+/** Keys stored without a scope predate scopes and had full access; an unknown scope gets the least. */
+function storedPermission(scope: string | undefined): ApiKeyPermission {
+  if (scope === undefined || scope === '') return 'full_access';
+  return (API_KEY_PERMISSIONS as readonly string[]).includes(scope) ? (scope as ApiKeyPermission) : 'read_draft';
+}
+
 export class DeveloperApiError extends Error {
   readonly code: string;
   readonly statusCode: number;
@@ -86,7 +95,7 @@ export interface ApiKeyRecord {
   name: string;
   keyPrefix: string;
   keyHash: string;
-  permission: 'full_access' | 'sending_access';
+  permission: ApiKeyPermission;
   domainId?: string;
   isTest: boolean;
   createdAt: string;
@@ -96,7 +105,7 @@ export interface ApiKeyRecord {
 
 export interface CreateApiKeyInput {
   name: string;
-  permission?: 'full_access' | 'sending_access';
+  permission?: ApiKeyPermission;
   domainId?: string;
   isTest?: boolean;
 }
@@ -106,7 +115,7 @@ export interface CreateApiKeyResult {
   name: string;
   token: string;
   keyPrefix: string;
-  permission: 'full_access' | 'sending_access';
+  permission: ApiKeyPermission;
   isTest: boolean;
   createdAt: string;
 }
@@ -274,6 +283,9 @@ export class DeveloperApiEngine {
     if (!name) {
       throw new DeveloperApiError('INVALID_NAME', 'API key name is required', 400);
     }
+    if (input.permission != null && !API_KEY_PERMISSIONS.includes(input.permission)) {
+      throw new DeveloperApiError('INVALID_PERMISSION', `permission must be one of: ${API_KEY_PERMISSIONS.join(', ')}`, 400);
+    }
 
     const keyId = `key_${randomUUID()}`;
     const prefix = input.isTest ? 'qm_test_' : 'qm_live_';
@@ -345,7 +357,7 @@ export class DeveloperApiEngine {
           name: sqliteKey.name,
           keyPrefix: sqliteKey.keyPrefix,
           keyHash: sqliteKey.keyHash,
-          permission: (sqliteKey.scopes[0] as 'full_access' | 'sending_access') ?? 'full_access',
+          permission: storedPermission(sqliteKey.scopes[0]),
           isTest: sqliteKey.keyPrefix.startsWith('qm_test_'),
           createdAt: sqliteKey.createdAt,
           revokedAt: sqliteKey.revokedAt,
@@ -400,7 +412,7 @@ export class DeveloperApiEngine {
           name: k.name,
           keyPrefix: k.keyPrefix,
           keyHash: k.keyHash,
-          permission: (k.scopes[0] as 'full_access' | 'sending_access') ?? 'full_access',
+          permission: storedPermission(k.scopes[0]),
           isTest: k.keyPrefix.startsWith('qm_test_'),
           createdAt: k.createdAt,
           revokedAt: k.revokedAt,

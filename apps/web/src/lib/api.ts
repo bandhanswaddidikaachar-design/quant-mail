@@ -142,7 +142,7 @@ export interface MailAccount {
   updatedAt: string;
 }
 
-export type ApiKeyPermission = 'full_access' | 'sending_access';
+export type ApiKeyPermission = 'full_access' | 'sending_access' | 'read_draft';
 export type ApiKeyScope = 'full_access' | 'sending_access' | 'sandbox';
 
 export interface ApiKeyRecord {

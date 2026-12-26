@@ -124,6 +124,8 @@ import {
   McpToolError,
   QUANTMAIL_MCP_PROTOCOL_VERSION,
   executeQuantMailMcpTool,
+  approvedDraftFields,
+  type ApprovedDraft,
   getQuantMailMcpManifest,
   handleMcpJsonRpcRequest,
   type McpExecutionDeps,
@@ -162,6 +164,16 @@ export interface IssueApprovalGrantInput {
   approvedBy: string;
   ttlMs?: number;
   singleUse?: boolean;
+  /** The exact tool arguments the user approved. When given, the grant only works for that payload. */
+  arguments?: Record<string, unknown>;
+  /** Attachments and importance of the referenced draft at approval time. */
+  draft?: ApprovedDraft;
+}
+
+/** Hash of an approved payload. Ownership is checked separately; grant and retry ids are not payload. */
+function approvalPayloadHash(args: Record<string, unknown>): string {
+  const { ownerId: _owner, approvalGrantId: _grant, idempotencyKey: _key, ...payload } = args;
+  return hashIdempotentRequest(payload);
 }
 
 export type ApprovalGrantCheckResult =
@@ -175,7 +187,8 @@ export type ApprovalGrantCheckResult =
         | 'GRANT_EXPIRED'
         | 'TOOL_MISMATCH'
         | 'OWNER_MISMATCH'
-        | 'GRANT_ALREADY_USED';
+        | 'GRANT_ALREADY_USED'
+        | 'PAYLOAD_MISMATCH';
     };
 
 /**
@@ -184,6 +197,10 @@ export type ApprovalGrantCheckResult =
 export class ApprovalGrantStore {
   private readonly grants = new Map<string, ApprovalGrant>();
   private readonly pending = new Map<string, McpPendingApprovalRecord>();
+  // Kept apart from the grant and pending records, which are returned to clients.
+  private readonly payloadHashes = new Map<string, string>();
+  private readonly approvedDrafts = new Map<string, ApprovedDraft>();
+  private readonly pendingArgs = new Map<string, { args: Record<string, unknown>; draft?: ApprovedDraft }>();
   private readonly now: () => number;
 
   constructor(options: { now?: () => number } = {}) {
@@ -194,6 +211,7 @@ export class ApprovalGrantStore {
     for (const [id, rec] of this.pending.entries()) {
       if (nowMs > Date.parse(rec.expiresAt) || rec.status !== 'pending') {
         this.pending.delete(id);
+        this.pendingArgs.delete(id);
       }
     }
   }
@@ -224,10 +242,20 @@ export class ApprovalGrantStore {
     };
 
     this.grants.set(grant.approvalGrantId, grant);
+    if (input.arguments) this.payloadHashes.set(grant.approvalGrantId, approvalPayloadHash(input.arguments));
+    if (input.draft) this.approvedDrafts.set(grant.approvalGrantId, structuredClone(input.draft));
     return { ...grant };
   }
 
-  recordPendingRequest(req: Omit<McpPendingApprovalRecord, 'status'>): McpPendingApprovalRecord {
+  getApprovedDraft(approvalGrantId: string): ApprovedDraft | undefined {
+    return this.approvedDrafts.get(approvalGrantId);
+  }
+
+  recordPendingRequest(
+    req: Omit<McpPendingApprovalRecord, 'status'>,
+    args?: Record<string, unknown>,
+    draft?: ApprovedDraft,
+  ): McpPendingApprovalRecord {
     const nowMs = this.now();
     this.prunePending(nowMs);
     const ownerPending = [...this.pending.values()]
@@ -235,8 +263,12 @@ export class ApprovalGrantStore {
       .sort((a, b) => Date.parse(a.issuedAt) - Date.parse(b.issuedAt));
     while (ownerPending.length >= 50) {
       const oldest = ownerPending.shift();
-      if (oldest) this.pending.delete(oldest.approvalId);
+      if (oldest) {
+        this.pending.delete(oldest.approvalId);
+        this.pendingArgs.delete(oldest.approvalId);
+      }
     }
+    if (args) this.pendingArgs.set(req.approvalId, structuredClone({ args, draft }));
     const stored: McpPendingApprovalRecord = { ...req, status: 'pending' };
     this.pending.set(stored.approvalId, stored);
     return { ...stored };
@@ -267,7 +299,10 @@ export class ApprovalGrantStore {
     this.prunePending(this.now());
     const rec = this.pending.get(approvalId);
     if (!rec || rec.ownerId !== ownerId || rec.status !== 'pending') return null;
+    const shown = this.pendingArgs.get(approvalId);
     const grant = this.issueGrant({
+      arguments: shown?.args,
+      draft: shown?.draft,
       toolName: rec.toolName,
       ownerId,
       approvedBy,
@@ -277,6 +312,7 @@ export class ApprovalGrantStore {
     rec.status = 'approved';
     rec.approvalGrantId = grant.approvalGrantId;
     this.pending.delete(approvalId);
+    this.pendingArgs.delete(approvalId);
     return { request: { ...rec }, grant };
   }
 
@@ -285,6 +321,7 @@ export class ApprovalGrantStore {
     if (!rec || rec.ownerId !== ownerId) return false;
     rec.status = 'denied';
     this.pending.delete(approvalId);
+    this.pendingArgs.delete(approvalId);
     return true;
   }
 
@@ -297,6 +334,7 @@ export class ApprovalGrantStore {
     approvalGrantId: string | null | undefined,
     expectedToolName: string,
     expectedOwnerId?: string,
+    payload?: Record<string, unknown>,
   ): ApprovalGrantCheckResult {
     const trimmed = approvalGrantId?.trim();
     if (!trimmed) {
@@ -322,15 +360,30 @@ export class ApprovalGrantStore {
     if (grant.singleUse && grant.usedAt !== null) {
       return { valid: false, reason: 'GRANT_ALREADY_USED' };
     }
+    const approvedHash = this.payloadHashes.get(trimmed);
+    if (approvedHash && approvedHash !== approvalPayloadHash(payload ?? {})) {
+      return { valid: false, reason: 'PAYLOAD_MISMATCH' };
+    }
 
     return { valid: true, grant: { ...grant } };
   }
 
-  consumeGrant(approvalGrantId: string): void {
+  /**
+   * Marks a single-use grant used. Call it synchronously before the side effect, so two requests
+   * cannot both pass verifyGrant and send. False when another request already took it.
+   */
+  consumeGrant(approvalGrantId: string): boolean {
     const grant = this.grants.get(approvalGrantId);
-    if (grant && grant.singleUse && grant.usedAt === null) {
-      grant.usedAt = new Date(this.now()).toISOString();
-    }
+    if (!grant || !grant.singleUse) return true;
+    if (grant.usedAt !== null) return false;
+    grant.usedAt = new Date(this.now()).toISOString();
+    return true;
+  }
+
+  /** Gives a grant back when the side effect it was consumed for failed. */
+  releaseGrant(approvalGrantId: string): void {
+    const grant = this.grants.get(approvalGrantId);
+    if (grant) grant.usedAt = null;
   }
 
   revokeGrant(approvalGrantId: string): boolean {
@@ -2450,7 +2503,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     }
   };
   /** Mails a calendar invite, update or cancellation (with the .ics attached) through the normal send queue. */
-  const calendarNotifier: CalendarNotifier = (ownerId, kind, event, ics, recipients) => {
+  const sendCalendarMail = async (...[ownerId, kind, event, ics, recipients]: Parameters<CalendarNotifier>) => {
     const title = event.title || '(No title)';
     const prefix = kind === 'cancel' ? 'Canceled: ' : kind === 'update' ? 'Updated invitation: ' : 'Invitation: ';
     const when = `${new Date(event.start).toUTCString()} - ${new Date(event.end).toUTCString()}`;
@@ -2462,9 +2515,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       event.description ? `\n${event.description}` : '',
     ].filter(Boolean);
     const organizerEmail = event.organizer?.email?.includes('@') ? event.organizer.email : undefined;
-    void (async () => {
-      const identity = resolveOutboundIdentity({ ownerId, from: organizerEmail });
-      await inbox.queueOrSendEmail(
+    const identity = resolveOutboundIdentity({ ownerId, from: organizerEmail });
+    await inbox.queueOrSendEmail(
         {
           ownerId,
           accountId: identity.accountId,
@@ -2482,8 +2534,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         },
         moxClient,
       );
-    })().catch((error: unknown) => {
-      console.error(`[quant-mail] calendar ${kind} mail failed: ${error instanceof Error ? error.message : String(error)}`);
+  };
+  const calendarNotifier: CalendarNotifier = (...args) => {
+    void sendCalendarMail(...args).catch((error: unknown) => {
+      console.error(`[quant-mail] calendar ${args[1]} mail failed: ${error instanceof Error ? error.message : String(error)}`);
     });
   };
   const calendarRoutes = createCalendarRoutes({
@@ -2605,6 +2659,74 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       },
     }),
   });
+  /**
+   * POST /v1/calendar/events. The signed-in user's own save invites attendees. An agent (API key or
+   * x-quant-mcp-caller) cannot add attendees without a calendar_create_event grant for this exact body.
+   * Idempotency-Key replays are answered before the grant is checked, because the first call used it.
+   */
+  const createCalendarEventRoute = async (ctx: RouteContext, isAgentCall: boolean): Promise<void> => {
+    const body = await ctx.readJson();
+    const ownerId = ctx.ownerId;
+    const key = normalizeIdempotencyKey(ctx.req.headers['idempotency-key'], body['idempotencyKey']);
+    await runIdempotentSend(ctx.res, { ownerId, route: 'POST /v1/calendar/events', key, body }, async () => {
+      const grantId = typeof body['approvalGrantId'] === 'string' ? body['approvalGrantId'] : undefined;
+      const attendees = body['attendees'];
+      const hasAttendees = Array.isArray(attendees) && attendees.length > 0;
+      let approvedGrantId: string | undefined;
+      if (body['approvalGrantId'] !== undefined || (isAgentCall && hasAttendees)) {
+        const check = approvalGrants.verifyGrant(grantId, 'calendar_create_event', ownerId, body);
+        const reason = !check.valid
+          ? check.reason
+          : approvalGrants.consumeGrant(check.grant.approvalGrantId)
+            ? undefined
+            : 'GRANT_ALREADY_USED';
+        if (reason || !check.valid) {
+          return {
+            statusCode: 403,
+            body: {
+              error: {
+                code: 'APPROVAL_REQUIRED',
+                reason,
+                message: `Inviting attendees failed closed (${reason}): the user must approve this exact event.`,
+              },
+            },
+          };
+        }
+        approvedGrantId = check.grant.approvalGrantId;
+      }
+
+      let response: { statusCode: number; body: unknown } = { statusCode: 500, body: null };
+      try {
+        await calendarRoutes.handle({
+          ...ctx,
+          readJson: async () => body,
+          sendJson: (statusCode, payload) => {
+            response = { statusCode, body: payload };
+          },
+          onEventCreated: async ({ calendarOwnerId, event, ics, recipients }) => {
+            if (approvedGrantId) {
+              try {
+                // As for updates, the calendar's owner is the organizer and sends it.
+                await sendCalendarMail(calendarOwnerId, 'request', event, ics, recipients);
+                return { invitation: { sent: true, recipients } };
+              } catch (error) {
+                // The event is saved; report the mail failure so the caller does not create it twice.
+                console.error(`[quant-mail] calendar request mail failed: ${error instanceof Error ? error.message : String(error)}`);
+                return { invitation: { sent: false, recipients } };
+              }
+            }
+            // The signed-in user's own save invites as before. An agent without a grant mails nobody.
+            if (!isAgentCall) calendarNotifier(calendarOwnerId, 'request', event, ics, recipients);
+            return {};
+          },
+        });
+      } catch (error) {
+        if (approvedGrantId) approvalGrants.releaseGrant(approvedGrantId);
+        throw error;
+      }
+      return response;
+    });
+  };
   const domainRoutes: DomainRoutes[] = [calendarRoutes, peopleRoutes, filesRoutes, rulesRoutes, searchRoutes, driveRoutes];
   const DOMAIN_PATH = /^\/v1\/(calendar|people|files|search|drive|mail\/rules)(\/|$)/;
 
@@ -3528,6 +3650,29 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
       }
 
+      // A read_draft key (or any scope this build does not know) reads mail, calendar, people and
+      // files and writes drafts. Everything else is refused here; MCP tools are filtered per tool.
+      const isDraftOnlyKey =
+        authenticatedApiKey !== undefined &&
+        authenticatedApiKey.permission !== 'full_access' &&
+        authenticatedApiKey.permission !== 'sending_access';
+      if (isDraftOnlyKey) {
+        const isRead =
+          method === 'GET' &&
+          (/^\/v1\/(mail|calendar|people|files|search)(\/|$)/.test(pathname) ||
+            ['/v1/accounts', '/v1/auth/me', '/v1/health/stats', '/health', '/mcp'].includes(pathname));
+        const isDraftWrite =
+          method === 'POST' && pathname === '/v1/mail/drafts' ||
+          (method === 'PATCH' && /^\/v1\/mail\/drafts\/[^/]+$/.test(pathname));
+        const isMcpCall = method === 'POST' && (pathname === '/mcp' || pathname === '/mcp/invoke');
+        if (!isRead && !isDraftWrite && !isMcpCall) {
+          sendJson(res, 403, {
+            error: { code: 'INSUFFICIENT_PERMISSION', message: 'This API key can only read and edit drafts' },
+          });
+          return;
+        }
+      }
+
       // Keep stats separate from the public probe, including in auth-optional development mode.
       if (method === 'GET' && pathname === '/v1/health/stats') {
         if (!authenticatedOwnerId) {
@@ -4217,6 +4362,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       }
 
       const mcpDeps: McpExecutionDeps = {
+        draftOnly: isDraftOnlyKey,
         inbox,
         moxClient,
         approvalGrants,
@@ -4283,6 +4429,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         return;
       }
 
+      // Approvals are the user's own confirmation: an API key must never read, mint or revoke them.
+      if (authenticatedApiKey && /^\/v1\/mcp\/approvals(\/|$)/.test(pathname)) {
+        sendJson(res, 403, {
+          error: { code: 'SESSION_REQUIRED', message: 'Approvals require a signed-in user session, not an API key' },
+        });
+        return;
+      }
+
       // GET /v1/mcp/approvals — list pending approval requests and active grants for authenticated owner
       if (method === 'GET' && pathname === '/v1/mcp/approvals') {
         if (!authenticatedOwnerId) {
@@ -4303,7 +4457,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           return;
         }
         const rawBuf = await readRawBody(req);
-        const body = parseOwnedBody<{ approvalId?: string; toolName?: string; ttlMs?: number }>(rawBuf);
+        const body = parseOwnedBody<{ approvalId?: string; toolName?: string; arguments?: unknown; ttlMs?: number }>(rawBuf);
         const ttlMs =
           typeof body.ttlMs === 'number' && Number.isFinite(body.ttlMs)
             ? Math.max(30_000, Math.min(3_600_000, Math.floor(body.ttlMs)))
@@ -4323,8 +4477,17 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           return;
         }
         const requestedTool = (body.toolName ?? 'mail_send').trim();
-        if (requestedTool !== 'mail_send') {
-          sendJson(res, 400, { error: { code: 'INVALID_TOOL_NAME', message: 'Only mail_send grants may be minted here' } });
+        if (requestedTool !== 'mail_send' && requestedTool !== 'calendar_create_event') {
+          sendJson(res, 400, {
+            error: { code: 'INVALID_TOOL_NAME', message: 'Only mail_send and calendar_create_event can be approved here' },
+          });
+          return;
+        }
+        const approvedArgs = body.arguments;
+        if (!approvedArgs || typeof approvedArgs !== 'object' || Array.isArray(approvedArgs)) {
+          sendJson(res, 400, {
+            error: { code: 'INVALID_ARGUMENTS', message: 'arguments must be the exact payload being approved' },
+          });
           return;
         }
         const grant = approvalGrants.issueGrant({
@@ -4333,6 +4496,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           approvedBy: authenticatedOwnerId,
           ttlMs,
           singleUse: true,
+          arguments: approvedArgs as Record<string, unknown>,
         });
         sendJson(res, 201, { grant });
         return;
@@ -5412,7 +5576,12 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         // Gate POST /v1/mail/send: Fail closed 403 APPROVAL_REQUIRED if x-quant-mcp-caller: true or requireApprovalGrant is enabled
         const isMcpCaller = req.headers['x-quant-mcp-caller'] === 'true' || deps.requireApprovalGrant === true;
         if (isMcpCaller || body.approvalGrantId !== undefined) {
-          const check = approvalGrants.verifyGrant(body.approvalGrantId, 'mail_send', ownerId);
+          const check = approvalGrants.verifyGrant(
+            body.approvalGrantId,
+            'mail_send',
+            ownerId,
+            body as unknown as Record<string, unknown>,
+          );
           if (!check.valid) {
             return {
               statusCode: 403,
@@ -5480,6 +5649,28 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           approvalGrantId: body.approvalGrantId,
           importance,
         };
+        // An approved send takes draft files and importance as they were at approval, never later edits.
+        const grantId = body.approvalGrantId;
+        if (grantId) {
+          Object.assign(
+            sendInput,
+            approvedDraftFields(inbox, approvalGrants.getApprovedDraft(grantId), ownerId, sendInput),
+          );
+          if (!approvalGrants.consumeGrant(grantId)) {
+            quota.refund();
+            return {
+              statusCode: 403,
+              body: {
+                error: { code: 'APPROVAL_REQUIRED', reason: 'GRANT_ALREADY_USED', message: 'This approval was already used' },
+              },
+            };
+          }
+        }
+        const failed = (error: unknown): never => {
+          quota.refund();
+          if (grantId) approvalGrants.releaseGrant(grantId);
+          throw error;
+        };
 
         // Undo send: hold the message for N seconds; the client cancels with
         // POST /v1/mail/send/:jobId/undo. A timer dispatches it as soon as it is due.
@@ -5489,11 +5680,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           try {
             pending = await inbox.createPendingSend(ownerId, sendInput, { delaySeconds: delay });
           } catch (error) {
-            quota.refund();
-            throw error;
-          }
-          if (body.approvalGrantId) {
-            approvalGrants.consumeGrant(body.approvalGrantId);
+            return failed(error);
           }
           const dispatchTimer = setTimeout(() => {
             inbox.processDueScheduledSends(new Date(), moxClient).catch((error: unknown) => {
@@ -5504,17 +5691,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           return { statusCode: 202, body: pending };
         }
 
-        let result: Awaited<ReturnType<typeof inbox.queueOrSendEmail>>;
-        try {
-          result = await inbox.queueOrSendEmail({ ...sendInput, scheduledAt: body.scheduledAt }, moxClient);
-        } catch (error) {
-          quota.refund();
-          throw error;
-        }
-
-        if (body.approvalGrantId) {
-          approvalGrants.consumeGrant(body.approvalGrantId);
-        }
+        const result = await inbox
+          .queueOrSendEmail({ ...sendInput, scheduledAt: body.scheduledAt }, moxClient)
+          .catch(failed);
 
         return { statusCode: result.status === 'SCHEDULED' ? 202 : 201, body: result };
         });
@@ -5854,7 +6033,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const rawBuf = await readRawBody(req);
         const body = parseOwnedBody<{
           name?: string;
-          permission?: 'full_access' | 'sending_access';
+          permission?: ApiKeyRecord['permission'];
           domain_id?: string;
           domainId?: string;
           isTest?: boolean;
@@ -5864,7 +6043,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
         const created = developerApi.createApiKey(ownerId, {
           name: body.name ?? 'Default API Key',
-          permission: body.permission,
+          // A key made over HTTP without a stated permission must not be able to send.
+          permission: body.permission ?? 'read_draft',
           domainId: body.domainId ?? body.domain_id,
           isTest: body.isTest,
         });
@@ -6006,11 +6186,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           sendJson(res, 401, { error: { code: 'UNAUTHORIZED', message: 'Authentication required' } });
           return;
         }
+        const isAgentCall =
+          authenticatedApiKey !== undefined ||
+          req.headers['x-quant-mcp-caller'] === 'true' ||
+          deps.requireApprovalGrant === true;
         const ctx: RouteContext = {
           method,
           pathname,
           query: parsedUrl.searchParams,
           ownerId,
+          suppressInvites: isAgentCall,
           req,
           res,
           readJson: async (maxBytes?: number) => {
@@ -6026,6 +6211,10 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             res.end(body);
           },
         };
+        if (method === 'POST' && /^\/v1\/calendar\/events\/?$/.test(pathname)) {
+          await createCalendarEventRoute(ctx, isAgentCall);
+          return;
+        }
         for (const routes of domainRoutes) {
           if (await routes.handle(ctx)) return;
         }

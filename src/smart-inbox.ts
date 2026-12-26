@@ -1527,6 +1527,10 @@ export class SmartInboxEngine {
       thread.unread = thread.messages.some((m) => m.unread);
       // An empty thread keeps its stored rows (messageCount 0); only the removed copies are tombstoned.
       thread.messageCount = thread.messages.length;
+      // The list preview must not keep the removed text or time.
+      const latest = thread.messages[thread.messages.length - 1];
+      thread.snippet = latest ? buildSnippet(latest.body) : '';
+      if (latest) thread.lastMessageAt = latest.date;
       if (thread.messages.length === 0) this.removedOnlyThreadIds.add(thread.threadId);
       // Emit the removed copies themselves so the write-through hook persists removed_at.
       this.emitThreadChanged(thread, matches);
@@ -1931,9 +1935,10 @@ export class SmartInboxEngine {
       throw new SmartInboxError('INVALID_RECIPIENTS', 'At least one "to" recipient is required', 400);
     }
 
-    const draft = input.draftId ? this.drafts.get(input.draftId) : undefined;
+    // An approved send never reads the live draft: files and importance may have changed after approval.
+    const draft = !input.approvalGrantId && input.draftId ? this.drafts.get(input.draftId) : undefined;
     const inheritedAttachments =
-      input.attachments === undefined && draft && draft.ownerId === input.ownerId.trim()
+      input.attachments === undefined && !input.approvalGrantId && draft && draft.ownerId === input.ownerId.trim()
         ? draft.attachments
         : undefined;
     const effectiveAttachments = input.attachments ?? inheritedAttachments;

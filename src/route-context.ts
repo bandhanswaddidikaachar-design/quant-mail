@@ -7,6 +7,7 @@
  * client errors; server.ts maps it to `{ error: { code, message } }` with `status`.
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { CalendarEvent } from './calendar-engine.js';
 
 export class RouteError extends Error {
   constructor(
@@ -31,6 +32,18 @@ export interface RouteContext {
   query: URLSearchParams;
   /** Authenticated owner (session or API key). Domain routes are never reached without one. */
   ownerId: string;
+  /** Set for agent and API-key calls: calendar changes are saved but nobody is mailed. */
+  suppressInvites?: boolean;
+  /**
+   * Host hook for a new event with other attendees. When set, the calendar leaves delivery to it; the
+   * returned fields are added to the 201 response.
+   */
+  onEventCreated?: (created: {
+    calendarOwnerId: string;
+    event: CalendarEvent;
+    ics: string;
+    recipients: string[];
+  }) => Promise<Record<string, unknown>>;
   req: IncomingMessage;
   res: ServerResponse;
   /** Parses the body as a JSON object (400 INVALID_BODY otherwise). Default limit 2 MiB. */
