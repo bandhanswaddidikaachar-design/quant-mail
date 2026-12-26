@@ -20,8 +20,8 @@ import type { DomainRoutes, RouteContext } from './route-context.js';
 export type CalendarNotifyKind = 'request' | 'update' | 'cancel';
 
 /**
- * Called after the owner (as organizer) changes or cancels an event that has attendees. Creating an
- * event never calls it (see RouteContext.onEventCreated).
+ * Called after the owner (as organizer) creates, changes or cancels an event that has attendees. A host
+ * may take over creation with RouteContext.onEventCreated.
  * `ics` is a full VCALENDAR (METHOD REQUEST or CANCEL); `recipients` excludes the organizer.
  * Errors thrown by the notifier are swallowed so they never fail the API call.
  */
@@ -341,10 +341,12 @@ export function createCalendarRoutes(options: CalendarRoutesOptions): CalendarRo
         const rec = store.createEvent(target, body, organizerFor(target));
         const event = toPublicEvent(rec);
         const recipients = recipientsOf(target, rec.attendees);
-        const extra =
-          ctx.onEventCreated && recipients.length > 0 && selfEmails(target).has(rec.organizer.email.toLowerCase())
-            ? await ctx.onEventCreated({ calendarOwnerId: target, event, ics: ics([rec], 'REQUEST'), recipients })
-            : {};
+        let extra: Record<string, unknown> = {};
+        // A host that gates invitations takes over delivery; otherwise the notifier mails them.
+        if (!ctx.onEventCreated) tell(target, 'request', rec, event, recipients);
+        else if (recipients.length > 0 && selfEmails(target).has(rec.organizer.email.toLowerCase())) {
+          extra = await ctx.onEventCreated({ calendarOwnerId: target, event, ics: ics([rec], 'REQUEST'), recipients });
+        }
         ctx.sendJson(201, { event, ...extra });
         return true;
       }

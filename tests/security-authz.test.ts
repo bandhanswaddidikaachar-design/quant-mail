@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createQuantMailServer, InMemoryMoxClient, type QuantMailServerInstance } from '../src/index.js';
 import { guardedLookup, isDisallowedHostLiteral, isPrivateNetworkAddress } from '../src/multi-account-sync.js';
 
@@ -300,12 +300,10 @@ describe('security: session approvals, draft-only keys and calendar delivery', (
     expect(moxClient.deliveries).toHaveLength(0);
   });
 
-  it('keeps ordinary calendar saves editable and unsent unless approved', async () => {
+  it('still invites attendees when the signed-in user saves a meeting', async () => {
     const { url, token, moxClient } = await setup();
-    const res = await call(url, calendar, { token, body: meeting });
-    expect(res.status).toBe(201);
-    expect(moxClient.deliveries).toHaveLength(0);
-    expect(await res.json()).toMatchObject({ event: { attendees: [{ email: mail.to[0] }] }, invitationDraft: { draftId: expect.any(String) } });
+    expect((await call(url, calendar, { token, body: meeting })).status).toBe(201);
+    await vi.waitFor(() => expect(moxClient.deliveries).toHaveLength(1));
   });
 
   it('mails nobody when an agent or API key edits or cancels an event', async () => {

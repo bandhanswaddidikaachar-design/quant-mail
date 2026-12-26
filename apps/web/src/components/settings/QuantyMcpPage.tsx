@@ -398,7 +398,7 @@ export default function QuantyMcpPage({ showToast }: { showToast: (text: string,
                     <div className="qs-row-desc mono">{k.keyPrefix}…</div>
                   </td>
                   <td>
-                    <span className="qs-status off">{k.permission === 'full_access' ? 'Full' : 'Send only'}</span>
+                    <span className="qs-status off">{k.permission === 'full_access' ? 'Full' : k.permission === 'sending_access' ? 'Send only' : 'Read and draft'}</span>
                   </td>
                   <td className="actions">
                     <button

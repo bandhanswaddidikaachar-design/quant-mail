@@ -651,7 +651,7 @@ function formatEventWindow(start: string, end: string, timeZone: string, isAllDa
  * Saves an editable, unsent invitation draft. A failure is reported rather than thrown: the event is
  * already saved, and the client must not create it again.
  */
-export function createInvitationDraft(
+function createInvitationDraft(
   deps: Pick<McpExecutionDeps, 'inbox' | 'resolveOutboundIdentity'>,
   input: {
     ownerId: string;
@@ -659,8 +659,6 @@ export function createInvitationDraft(
     ics: string | (() => string);
     recipients: string[];
     accountId?: string;
-    /** False for an event on a calendar shared with the user: the draft uses the user's own address. */
-    ownCalendar: boolean;
   },
 ): { invitationDraft: MailDraft } | { invitationDraftError: { code: string; message: string } } {
   const { ownerId, event, accountId } = input;
@@ -672,7 +670,7 @@ export function createInvitationDraft(
       ownerId,
       ...(accountId
         ? { accountId }
-        : input.ownCalendar && organizerEmail.includes('@')
+        : organizerEmail.includes('@')
           ? { from: organizerEmail }
           : {}),
     });
@@ -1072,7 +1070,6 @@ export async function executeQuantMailMcpTool(
       ics: () => deps.calendarRoutes.eventIcs(pinnedOwnerId, event.id, 'REQUEST'),
       recipients: invitees,
       accountId: asString(args['accountId']),
-      ownCalendar: true,
     });
     return { ok: true, tool: 'calendar_create_event', riskLevel: 'write', result: { event, ...draft } };
   }

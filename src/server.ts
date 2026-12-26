@@ -125,7 +125,6 @@ import {
   QUANTMAIL_MCP_PROTOCOL_VERSION,
   executeQuantMailMcpTool,
   approvedDraftFields,
-  createInvitationDraft,
   type ApprovedDraft,
   getQuantMailMcpManifest,
   handleMcpJsonRpcRequest,
@@ -2652,10 +2651,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     }),
   });
   /**
-   * POST /v1/calendar/events. Attendees are never mailed on a plain save: the invitation is saved as an
-   * unsent draft. Mail goes out only with a calendar_create_event grant for this exact body. An agent
-   * (API key or x-quant-mcp-caller) cannot add attendees without one. Idempotency-Key replays are
-   * answered before the grant is checked, because the first call already used it.
+   * POST /v1/calendar/events. The signed-in user's own save invites attendees. An agent (API key or
+   * x-quant-mcp-caller) cannot add attendees without a calendar_create_event grant for this exact body.
+   * Idempotency-Key replays are answered before the grant is checked, because the first call used it.
    */
   const createCalendarEventRoute = async (ctx: RouteContext, isAgentCall: boolean): Promise<void> => {
     const body = await ctx.readJson();
@@ -2708,18 +2706,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
                 return { invitation: { sent: false, recipients } };
               }
             }
-            if (body['invitationDraft'] === false) return {};
-            return createInvitationDraft(
-              { inbox, resolveOutboundIdentity },
-              {
-                ownerId,
-                event,
-                ics,
-                recipients,
-                accountId: typeof body['accountId'] === 'string' ? body['accountId'] : undefined,
-                ownCalendar: calendarOwnerId === ownerId,
-              },
-            );
+            // The signed-in user's own save invites as before. An agent without a grant mails nobody.
+            if (!isAgentCall) calendarNotifier(calendarOwnerId, 'request', event, ics, recipients);
+            return {};
           },
         });
       } catch (error) {

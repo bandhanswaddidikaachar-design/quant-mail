@@ -35,8 +35,8 @@ export interface RouteContext {
   /** Set for agent and API-key calls: calendar changes are saved but nobody is mailed. */
   suppressInvites?: boolean;
   /**
-   * Host hook for a new event with other attendees. The calendar itself never mails them; the returned
-   * fields are added to the 201 response.
+   * Host hook for a new event with other attendees. When set, the calendar leaves delivery to it; the
+   * returned fields are added to the 201 response.
    */
   onEventCreated?: (created: {
     calendarOwnerId: string;

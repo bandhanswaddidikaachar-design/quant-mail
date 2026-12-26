@@ -115,8 +115,8 @@ describe('calendar routes', () => {
     });
     expect(created.status).toBe(201);
     const event = (created.json as { event: { id: string } }).event;
-    // Creating never mails attendees; the server saves a draft or sends only with the user's approval.
-    expect(notices).toEqual([]);
+    expect(notices.at(-1)).toMatchObject({ ownerId: ALICE, kind: 'request', recipients: [BOB] });
+    expect(notices.at(-1)?.ics).toContain('METHOD:REQUEST');
 
     const found = await call('GET', '/v1/calendar/events?start=2027-03-01T00:00:00Z&end=2027-03-08T00:00:00Z&q=budget');
     expect((found.json as { events: unknown[] }).events).toHaveLength(1);
