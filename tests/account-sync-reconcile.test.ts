@@ -150,6 +150,21 @@ describe('provider message identity (A2b)', () => {
     expect(summary()?.snippet).toBe('');
   });
 
+  it('ignores a stale stored summary on restore when a removal never reached the thread row', () => {
+    const inbox = new SmartInboxEngine({ now: () => new Date('2026-12-21T09:00:00Z') });
+    const message = { ownerId: 'owner', accountId: 'acc_1', from: 'a@b.c', to: ['me@x.y'], subject: 'Plan' };
+    const { thread } = inbox.ingestEmail({ ...message, messageId: '<a@x>', providerMessageId: 'p-old', body: 'Read text', date: '2026-12-20T08:00:00.000Z', unread: false });
+    inbox.ingestEmail({ ...message, messageId: '<b@x>', inReplyTo: '<a@x>', providerMessageId: 'p-new', body: 'Deleted secret', date: '2026-12-21T08:00:00.000Z', unread: true });
+    const stale = inbox.getThread(thread.threadId, 'owner')!;
+    expect(stale).toMatchObject({ unread: true, messageCount: 2 });
+
+    const restarted = new SmartInboxEngine({ now: () => new Date('2026-12-21T09:00:00Z') });
+    restarted.restoreThread(stale, stale.messages.filter((m) => m.providerMessageId === 'p-old'));
+    expect(restarted.getThread(thread.threadId, 'owner')).toMatchObject({
+      unread: false, messageCount: 1, snippet: 'Read text', lastMessageAt: '2026-12-20T08:00:00.000Z',
+    });
+  });
+
   it('hides a removed copy from store search and thread-level filters', () => {
     const path = join(directory, 'search.sqlite');
     const store = new SqliteMailStore({ path });
