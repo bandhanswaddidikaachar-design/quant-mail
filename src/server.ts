@@ -403,7 +403,8 @@ export interface OAuthApiAccess {
 
 /** Every REST route an access token can reach. Anything not listed is refused. */
 const OAUTH_ROUTES: ReadonlyArray<readonly [method: string, path: RegExp, anyScope: readonly string[]]> = [
-  ['GET', /^\/v1\/auth\/me$/, ['openid', 'email']],
+  // The token is bound to this API, so it carries API scopes only: any of them may read who it is.
+  ['GET', /^\/v1\/auth\/me$/, ['mail.read', 'mail.draft', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read']],
   ['GET', /^\/v1\/mail\/threads(\/[^/]+)?$/, ['mail.read']],
   ['GET', /^\/v1\/mail\/drafts\/[^/]+$/, ['mail.read', 'mail.draft']],
   ['POST', /^\/v1\/mail\/drafts$/, ['mail.draft']],

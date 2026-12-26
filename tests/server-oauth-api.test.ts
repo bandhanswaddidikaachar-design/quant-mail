@@ -3,7 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createQuantMailServer, InMemoryMoxClient, type QuantMailServerInstance } from '../src/index.js';
 
-const ALL = ['openid', 'email', 'mail.read', 'mail.draft', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read'];
+const ALL = ['mail.read', 'mail.draft', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read'];
 const mail = { to: ['other@example.com'], subject: 'Review', body: 'Payload' };
 const meeting = { title: 'Review', start: '2027-08-01T10:00:00Z', end: '2027-08-01T11:00:00Z', attendees: mail.to };
 
@@ -78,7 +78,7 @@ describe('Quant ID access tokens on the REST API', () => {
 
   it('limits each route and approval to its scope', async () => {
     const { call, issue } = await setup();
-    const reader = issue(['openid', 'mail.read']);
+    const reader = issue(['mail.read']);
     expect((await call(reader, '/v1/mail/threads')).status).toBe(200);
     for (const [method, path, body] of [
       ['POST', '/v1/mail/drafts', mail], ['POST', '/v1/mail/send', mail], ['GET', '/v1/people', undefined],
@@ -86,7 +86,7 @@ describe('Quant ID access tokens on the REST API', () => {
     ] as const) {
       expect((await call(reader, path, method, body)).status, path).toBe(403);
     }
-    const mailer = issue(['openid', 'mail.send']);
+    const mailer = issue(['mail.send']);
     for (const body of [
       { toolName: 'calendar_create_event', arguments: meeting },
       { approvalId: 'card_pending' },
