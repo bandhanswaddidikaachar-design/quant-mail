@@ -1527,6 +1527,10 @@ export class SmartInboxEngine {
       thread.unread = thread.messages.some((m) => m.unread);
       // An empty thread keeps its stored rows (messageCount 0); only the removed copies are tombstoned.
       thread.messageCount = thread.messages.length;
+      // The list preview must not keep the removed text or time.
+      const latest = thread.messages[thread.messages.length - 1];
+      thread.snippet = latest ? buildSnippet(latest.body) : '';
+      if (latest) thread.lastMessageAt = latest.date;
       if (thread.messages.length === 0) this.removedOnlyThreadIds.add(thread.threadId);
       // Emit the removed copies themselves so the write-through hook persists removed_at.
       this.emitThreadChanged(thread, matches);
