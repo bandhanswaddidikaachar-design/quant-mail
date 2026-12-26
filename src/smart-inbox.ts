@@ -2545,6 +2545,16 @@ export class SmartInboxEngine {
       messageCount: sorted.length > 0 ? sorted.length : thread.messageCount,
       messages: sorted,
     };
+    // A row counting more copies than are visible missed a removal: its preview and unread flag are stale.
+    const latest = sorted[sorted.length - 1];
+    if (latest && thread.messageCount > sorted.length) {
+      restored.unread = restored.unread && sorted.some((m) => m.unread);
+      restored.snippet = buildSnippet(latest.body);
+      restored.lastMessageAt = latest.date;
+    } else if (!latest && options.removedOnly) {
+      restored.unread = false;
+      restored.snippet = '';
+    }
     this.threads.set(restored.threadId, restored);
     if (options.removedOnly && sorted.length === 0) this.removedOnlyThreadIds.add(restored.threadId);
     else this.removedOnlyThreadIds.delete(restored.threadId);
