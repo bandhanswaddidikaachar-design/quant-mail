@@ -284,6 +284,12 @@ describe('security: session approvals, draft-only keys and calendar delivery', (
     expect(moxClient.deliveries).toHaveLength(0);
   });
 
+  it('gives a key created without a permission only read and draft access', async () => {
+    const { url, token } = await setup();
+    const res = await call(url, '/v1/api-keys', { token, body: { name: 'unscoped' } });
+    expect(await res.json()).toMatchObject({ permission: 'read_draft' });
+  });
+
   it('rejects unknown key permissions instead of treating them as full access', async () => {
     const { url, token } = await setup();
     expect((await call(url, '/v1/api-keys', { token, body: { name: 'bad', permission: 'typo' } })).status).toBe(400);

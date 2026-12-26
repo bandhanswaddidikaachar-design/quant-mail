@@ -6034,7 +6034,8 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const ownerId = body.ownerId?.trim() || authenticatedOwnerId || 'developer';
         const created = developerApi.createApiKey(ownerId, {
           name: body.name ?? 'Default API Key',
-          permission: body.permission,
+          // A key made over HTTP without a stated permission must not be able to send.
+          permission: body.permission ?? 'read_draft',
           domainId: body.domainId ?? body.domain_id,
           isTest: body.isTest,
         });
