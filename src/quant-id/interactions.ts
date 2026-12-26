@@ -321,6 +321,8 @@ export interface QuantIdInteractionDeps {
   signOutBrowserAccount?(req: IncomingMessage, res: ServerResponse, accountId: string): void;
   /** Detaches the browser's provider session from the interaction so another account can finish it. */
   releaseProviderSession?(provider: Provider, req: IncomingMessage, res: ServerResponse, uid: string): Promise<void>;
+  /** The scopes of `resource` this client may be granted. */
+  resourceScopes?(clientId: string, resource: string): string[];
   /** Origin of the QuantMail web app, which owns sign-up. */
   webOrigin?: string;
   /** Called after a login completes (activity logging, SSO cookie, ...). */
@@ -873,19 +875,41 @@ function returnDestination(details: InteractionDetails): string {
   return url.protocol === 'https:' || url.protocol === 'http:' ? url.host : 'the app on this device';
 }
 
-function consentPage(res: ServerResponse, details: InteractionDetails, clientName: string, account: QuantIdAccount | null): void {
+const OIDC_SCOPES = ['openid', 'email', 'profile', 'offline_access'];
+
+function consentPage(
+  res: ServerResponse,
+  details: InteractionDetails,
+  clientName: string,
+  account: QuantIdAccount | null,
+  allowedResourceScopes: (resource: string) => string[],
+): void {
   const promptDetails = details.prompt.details;
-  const rows = consentScopes(stringList(promptDetails['missingOIDCScope']), stringList(promptDetails['missingOIDCClaims'])).map(
-    (scope) => ({ scope, ...describeScope(scope) }),
-  );
-  const resourceScopes = promptDetails['missingResourceScopes'];
-  if (resourceScopes && typeof resourceScopes === 'object') {
-    for (const [indicator, scopes] of Object.entries(resourceScopes as Record<string, unknown>)) {
-      for (const scope of stringList(scopes)) {
-        const text = describeScope(scope);
-        const host = URL.canParse(indicator) ? new URL(indicator).host : indicator;
-        rows.push({ scope, title: text.title, detail: text.detail ? `${text.detail} (${host})` : host });
-      }
+  // Everything the request asks for, not only what is new: an app connected before would
+  // otherwise be approved again against an empty list.
+  const requested = String(details.params['scope'] ?? '').split(' ').filter(Boolean);
+  const rows = consentScopes(
+    [...new Set([...requested.filter((scope) => OIDC_SCOPES.includes(scope)), ...stringList(promptDetails['missingOIDCScope'])])],
+    stringList(promptDetails['missingOIDCClaims']),
+  ).map((scope) => ({ scope, ...describeScope(scope) }));
+  const resources = new Map<string, Set<string>>();
+  const add = (indicator: string, scopes: string[]): void => {
+    if (scopes.length > 0) resources.set(indicator, new Set([...(resources.get(indicator) ?? []), ...scopes]));
+  };
+  const resourceParam = details.params['resource'];
+  for (const indicator of stringList(Array.isArray(resourceParam) ? resourceParam : [resourceParam])) {
+    const allowed = allowedResourceScopes(indicator);
+    add(indicator, requested.filter((scope) => allowed.includes(scope)));
+  }
+  const missing = promptDetails['missingResourceScopes'];
+  if (missing && typeof missing === 'object') {
+    for (const [indicator, scopes] of Object.entries(missing as Record<string, unknown>)) add(indicator, stringList(scopes));
+  }
+  for (const [indicator, scopes] of resources) {
+    const host = URL.canParse(indicator) ? new URL(indicator).host : indicator;
+    for (const scope of scopes) {
+      const text = describeScope(scope);
+      rows.push({ scope, title: text.title, detail: text.detail ? `${text.detail} (${host})` : host });
     }
   }
   const uidEscaped = escapeHtml(details.uid);
@@ -1084,7 +1108,10 @@ export async function handleInteractionRequest(
       }
       if (details.prompt.name === 'consent') {
         const accountId = details.session?.accountId;
-        return consentPage(res, details, clientName, accountId ? deps.accounts.findAccount(accountId) : null);
+        const clientId = String(details.params['client_id'] ?? '');
+        return consentPage(res, details, clientName, accountId ? deps.accounts.findAccount(accountId) : null, (resource) =>
+          deps.resourceScopes?.(clientId, resource) ?? [],
+        );
       }
       throw new HttpError(400, 'Unsupported sign-in step');
     }

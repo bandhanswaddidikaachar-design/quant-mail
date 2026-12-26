@@ -38,7 +38,7 @@ import type {
   QuantIdHandler,
   QuantIdResolvedConfig,
 } from './config.js';
-import { isQuantIdAssetPath, QUANT_ID_MOUNT } from './config.js';
+import { isQuantIdAssetPath, QUANT_ID_MOUNT, QUANTMAIL_API_RESOURCE, QUANTY_MAIL_CLIENT_ID } from './config.js';
 import { sendQuantIdAsset } from './icons.js';
 import {
   appendSetCookie,
@@ -943,6 +943,13 @@ export function createQuantIdHandler(
       await interaction.save(interaction.exp - Math.floor(Date.now() / 1000));
     },
     webOrigin: config.webOrigin,
+    resourceScopes(clientId, resource) {
+      const client = factory.clients.get(clientId);
+      const server = config.resourceServers.get(resource);
+      if (!client || !server || !client.resources.includes(resource)) return [];
+      const offered = server.scope.split(/\s+/).filter(Boolean);
+      return client.scopes === null ? offered : offered.filter((scope) => client.scopes?.includes(scope));
+    },
     async onLoginSuccess({ account, method, req, res }) {
       recordPortalActivity(config.dataDir, account.id, 'sign_in', req);
       // Picking a remembered account is not a new sign-in: it must not extend that account's window.
@@ -1634,6 +1641,18 @@ export function createQuantIdHandler(
       }
 
       return { ok: true, sub: verified.sub, clientId: input.clientId };
+    },
+    async verifyApiAccessToken(value) {
+      if (closed || typeof value !== 'string' || value.length === 0 || value.length > 256) return null;
+      const provider = config.issuer ? entryFor(config.issuer).provider : providers.values().next().value?.provider;
+      if (!provider) return null;
+      const token = await provider.AccessToken.find(value);
+      if (!token || token.isExpired || token.clientId !== QUANTY_MAIL_CLIENT_ID || token.aud !== QUANTMAIL_API_RESOURCE) return null;
+      const { accountId, grantId } = token;
+      if (!accountId || !grantId || !effectiveAccounts.findAccount(accountId)) return null;
+      const grant = await provider.Grant.find(grantId);
+      if (!grant || grant.accountId !== accountId || grant.clientId !== QUANTY_MAIL_CLIENT_ID) return null;
+      return { ownerId: accountId, clientId: QUANTY_MAIL_CLIENT_ID, scopes: (token.scope ?? '').split(' ').filter(Boolean) };
     },
     revokeAccount(accountId) {
       if (closed) throw new Error('QuantID is closed');

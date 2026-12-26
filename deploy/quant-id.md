@@ -84,3 +84,24 @@ throttle and their own cache of the signing key.
 
 Node 22 or later (`node:sqlite`). The service needs a DNS record and a Caddy site block for
 `id.quantmail.in`; neither exists yet.
+
+## Connect QuantMail (`quanty-mail`)
+
+The only client whose access tokens the QuantMail API accepts. Add it to the clients file with the
+sender's own callback as the exact redirect URI:
+
+```json
+{
+  "client_id": "quanty-mail",
+  "client_name": "Quanty",
+  "redirect_uris": ["https://quanty.quantrinity.in/a/connect/callback"],
+  "token_endpoint_auth_method": "none",
+  "applicationType": "web",
+  "grant_types": ["authorization_code", "refresh_token"],
+  "resources": ["https://mail.quantmail.in"],
+  "scope": "openid email offline_access mail.read mail.draft mail.send calendar.read calendar.write contacts.read"
+}
+```
+
+Access tokens are opaque and last 15 minutes. Refresh tokens rotate: a reused one ends the grant.
+The user revokes access under Connected apps in `/account`.

@@ -91,6 +91,12 @@ declare module 'oidc-provider' {
     readonly issuer: string;
     proxy: boolean;
     readonly Grant: GrantStatic;
+    readonly AccessToken: {
+      find(value: string): Promise<
+        | { accountId?: string; clientId?: string; scope?: string; aud?: string | string[]; grantId?: string; isExpired?: boolean }
+        | undefined
+      >;
+    };
     readonly Interaction: { find(uid: string): Promise<InteractionModel | undefined> };
     readonly Session: { findByUid(uid: string): Promise<{ destroy(): Promise<void> } | undefined> };
     callback(): (req: IncomingMessage, res: ServerResponse) => Promise<void>;
