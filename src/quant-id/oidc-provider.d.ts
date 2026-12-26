@@ -30,6 +30,25 @@ declare module 'oidc-provider' {
     new (name: string): Adapter;
   }
 
+  export interface PolicyCheck {
+    reason: string;
+  }
+
+  export interface PolicyPrompts {
+    get(name: string): { checks: { add(check: PolicyCheck): void } };
+  }
+
+  export const interactionPolicy: {
+    base(): PolicyPrompts;
+    Check: new (reason: string, description: string, error: string, check: (ctx: unknown) => boolean) => PolicyCheck;
+  };
+
+  export interface InteractionModel {
+    session?: unknown;
+    exp: number;
+    save(ttl: number): Promise<unknown>;
+  }
+
   export interface InteractionDetails {
     uid: string;
     returnTo: string;
@@ -72,6 +91,8 @@ declare module 'oidc-provider' {
     readonly issuer: string;
     proxy: boolean;
     readonly Grant: GrantStatic;
+    readonly Interaction: { find(uid: string): Promise<InteractionModel | undefined> };
+    readonly Session: { findByUid(uid: string): Promise<{ destroy(): Promise<void> } | undefined> };
     callback(): (req: IncomingMessage, res: ServerResponse) => Promise<void>;
     interactionDetails(req: IncomingMessage, res: ServerResponse): Promise<InteractionDetails>;
     interactionFinished(

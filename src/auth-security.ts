@@ -79,6 +79,8 @@ export interface AuthSecurityDeps {
    * so nothing is reported as revoked while they survive. The returned function revokes them.
    */
   prepareExternalRevocation?(): Promise<(userId: string) => void>;
+  /** Runs before a passkey or password-reset sign-in is answered, so cookies can be added. */
+  onSignedIn?(userId: string, method: 'passkey' | 'password_reset', req: IncomingMessage, res: ServerResponse): Promise<void>;
   /** Issues a session token and the login response body (`{token, user, accounts}`). */
   issueLogin(user: AuthSecurityUser): { token: string; body: Record<string, unknown> };
   sendMail(message: { from: string; to: string[]; subject: string; text: string }): Promise<unknown>;
@@ -563,6 +565,7 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     store.clearCounter(`login:i:${identifierKey(identifier)}`);
     const { token, body: loginBody } = deps.issueLogin(user);
     recordSession(token, req);
+    await deps.onSignedIn?.(user.id, 'password_reset', req, res);
     deps.sendJson(res, 200, loginBody);
   };
 
@@ -809,6 +812,7 @@ export function createAuthSecurity(deps: AuthSecurityDeps): AuthSecurity {
     }
     const { token, body: loginBody } = deps.issueLogin(result.user);
     recordSession(token, req);
+    await deps.onSignedIn?.(result.user.id, 'passkey', req, res);
     deps.sendJson(res, 200, loginBody);
   };
 

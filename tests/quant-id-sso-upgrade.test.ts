@@ -263,7 +263,7 @@ async function runAuthorization(
     }
     const body = await res.text();
     const u = new URL(nextUrl);
-    const pageBase = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+    const pageBase = `${u.origin}${u.pathname.replace(/\/+$/, '').replace(/\/choose$/, '')}`;
     if (res.status === 200 && body.includes('data-quantid="totp-form"')) {
       sawTotp = true;
       const code = typeof opts.totpCode === 'function' ? opts.totpCode() : (opts.totpCode ?? '');
@@ -1492,7 +1492,7 @@ describe('QuantID SSO upgrade: cross-subdomain qid_sso bridge', () => {
     return { res, cookies };
   }
 
-  it('establishes a signed qid_sso cookie and completes /oidc/auth silently, then rejects it after revocation/tampering/expiry', async () => {
+  it('establishes a signed qid_sso cookie and lists the account for /oidc/auth, then rejects it after revocation/tampering/expiry', async () => {
     const dir = makeTempDir();
     const userId = 'usr_sso';
     const { port } = createMiniPort([
@@ -1537,11 +1537,12 @@ describe('QuantID SSO upgrade: cross-subdomain qid_sso bridge', () => {
     };
     const ssoJar = new CookieJar();
     ssoJar.set('qid_sso', ssoValue);
-    const flow = await runAuthorization(mini.base, params, { jar: ssoJar });
+    const flow = await runAuthorization(mini.base, params, { jar: ssoJar, chooseAccount: userId });
+    expect(flow.sawChooser).toBe(true);
     expect(flow.sawLogin).toBe(false);
     const callbackCode = flow.callback.searchParams.get('code') ?? '';
     expect(callbackCode).toBeTruthy();
-    // The bridge also set the provider session cookie on the first response.
+    // Choosing the account established the provider session.
     expect(flow.jar.get('_session')).toBeTruthy();
     expect(flow.jar.get('_session.sig')).toBeTruthy();
     const tokens = await exchangeCode(mini.base, {
@@ -1553,6 +1554,11 @@ describe('QuantID SSO upgrade: cross-subdomain qid_sso bridge', () => {
     });
     expect(tokens.status).toBe(200);
     expect(decodeJwt(String(tokens.json['id_token'] ?? '')).payload['sub']).toBe(userId);
+
+    // prompt=none stays silent for the signed-in account.
+    const silent = await runAuthorization(mini.base, { ...params, prompt: 'none' }, { jar: flow.jar });
+    expect(silent.sawChooser).toBe(false);
+    expect(silent.callback.searchParams.get('code')).toBeTruthy();
 
     // Clear helper expires the cookie with matching domain.
     const clearReq = syntheticRequest('id.quantmail.in');
