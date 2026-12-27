@@ -2444,6 +2444,18 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         handler.revokeAccount(userId);
       };
     },
+    onSignedIn: async (userId, method, req, res) => {
+      const load = getQuantIdHandler();
+      if (!load) return;
+      try {
+        const handler = await load;
+        // A reset proves the mailbox only; with two-factor on, Quant ID must still ask for it.
+        if (method === 'password_reset' && handler.isTotpEnabled(userId)) return;
+        await handler.establishSsoSession(userId, req, res);
+      } catch (error) {
+        console.error('[quant-id] failed to establish SSO cookie', error instanceof Error ? error.name : 'unknown');
+      }
+    },
     issueLogin: (user) => {
       const token = createSessionToken(user, jwtSecret);
       const full = getUserById(user.id) ?? user;
@@ -3176,12 +3188,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     }
   };
 
-  /** Best-effort: expire the `qid_sso` cookie when a QuantMail session ends. */
-  const clearQuantIdSso = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  /** Best-effort: mark the account signed out of this browser when its QuantMail session ends. */
+  const clearQuantIdSso = async (accountId: string, req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const load = getQuantIdHandler();
     if (!load) return;
     try {
       const handler = await load;
+      handler.signOutBrowser(accountId, req, res);
       handler.clearSsoSession(req, res);
     } catch (error) {
       console.error('[quant-id] failed to clear SSO cookie', error instanceof Error ? error.name : 'unknown');
@@ -4308,7 +4321,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const { id, expiresAt } = sessionTokenRevocationKey(authenticatedSessionToken);
         userDataStore.revokeToken(id, expiresAt);
         authSecurity.onLogout(authenticatedSessionToken);
-        await clearQuantIdSso(req, res);
+        await clearQuantIdSso(authenticatedOwnerId ?? '', req, res);
         sendJson(res, 200, { ok: true });
         return;
       }

@@ -74,6 +74,8 @@ export interface QuantIdOptions {
   dataDir?: string;
   /** Parent domain for the cross-subdomain `qid_sso` cookie. Defaults to quantmail.in. */
   ssoCookieDomain?: string;
+  /** Defaults to QUANTID_WEB_ORIGIN, then https://quantmail.in. */
+  webOrigin?: string;
 }
 
 export interface QuantIdResolvedClient {
@@ -109,6 +111,8 @@ export interface QuantIdResolvedConfig {
   dataDir: string;
   /** Parent domain used for the signed cross-subdomain SSO cookie. */
   ssoCookieDomain: string;
+  /** Origin of the QuantMail web app, where "Create account" goes. */
+  webOrigin: string;
 }
 
 export interface QuantIdAccount {
@@ -198,6 +202,8 @@ export interface QuantIdHandler {
   exchangeAuthorizationCode(input: QuantIdCodeExchangeInput): Promise<QuantIdCodeExchangeResult>;
   /** Delete every grant, session, code and token of an account. Returns the number of rows removed. */
   revokeAccount(accountId: string): number;
+  /** QuantMail logout: the account stays listed in this browser's chooser, but as signed out. */
+  signOutBrowser(accountId: string, req: IncomingMessage, res: ServerResponse): void;
   /** True when TOTP two-factor authentication is enabled on the account. */
   isTotpEnabled(accountId: string): boolean;
   /** Verify an authenticator TOTP code or single-use recovery code for the account. */
@@ -331,6 +337,13 @@ export function resolveQuantIdConfig(
   const ssoCookieDomainRaw =
     nonEmpty(opts.ssoCookieDomain) ?? nonEmpty(env['QUANTID_SSO_COOKIE_DOMAIN']) ?? 'quantmail.in';
   const ssoCookieDomain = ssoCookieDomainRaw.toLowerCase();
+  let webOrigin = 'https://quantmail.in';
+  const webOriginRaw = nonEmpty(opts.webOrigin) ?? nonEmpty(env['QUANTID_WEB_ORIGIN']);
+  if (webOriginRaw) {
+    const url = URL.canParse(webOriginRaw) ? new URL(webOriginRaw) : null;
+    if (url && (url.protocol === 'https:' || (!production && url.protocol === 'http:'))) webOrigin = url.origin;
+    else problems.push('QUANTID_WEB_ORIGIN must be an https origin');
+  }
   if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(ssoCookieDomain)) {
     problems.push('QUANTID_SSO_COOKIE_DOMAIN must be a valid domain name');
   }
@@ -351,6 +364,7 @@ export function resolveQuantIdConfig(
     production,
     dataDir,
     ssoCookieDomain,
+    webOrigin,
   };
 }
 

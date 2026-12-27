@@ -73,7 +73,7 @@ function store(jar: Map<string, string>, res: Response): void {
 const cookieHeader = (jar: Map<string, string>) => [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
 
 /** Opens a new authorization request with prompt=select_account and returns its interaction page. */
-async function openChooser(base: string, jar: Map<string, string>, selectAccount = true): Promise<{ pageUrl: string; html: string }> {
+async function openChooser(base: string, jar: Map<string, string>): Promise<{ pageUrl: string; html: string }> {
   const challenge = createHash('sha256').update(randomBytes(32).toString('base64url')).digest('base64url');
   const params = new URLSearchParams({
     client_id: 'rp',
@@ -81,7 +81,7 @@ async function openChooser(base: string, jar: Map<string, string>, selectAccount
     redirect_uri: REDIRECT,
     scope: 'openid email',
     state: 's',
-    ...(selectAccount ? { prompt: 'select_account' } : {}),
+    prompt: 'select_account',
     code_challenge: challenge,
     code_challenge_method: 'S256',
   });
@@ -91,6 +91,22 @@ async function openChooser(base: string, jar: Map<string, string>, selectAccount
   const page = await fetch(pageUrl, { redirect: 'manual', headers: { cookie: cookieHeader(jar) } });
   store(jar, page);
   return { pageUrl, html: await page.text() };
+}
+
+/** A prompt=none request answers `login_required` exactly when this browser is not signed in. */
+async function silentError(base: string, jar: Map<string, string>): Promise<string | null> {
+  const params = new URLSearchParams({
+    client_id: 'rp',
+    response_type: 'code',
+    redirect_uri: REDIRECT,
+    scope: 'openid',
+    state: 's',
+    prompt: 'none',
+    code_challenge: createHash('sha256').update('v').digest('base64url'),
+    code_challenge_method: 'S256',
+  });
+  const res = await fetch(`${base}/oidc/auth?${params}`, { redirect: 'manual', headers: { cookie: cookieHeader(jar) } });
+  return new URL(res.headers.get('location') ?? '', base).searchParams.get('error');
 }
 
 async function postForm(base: string, url: string, jar: Map<string, string>, fields: Record<string, string>) {
@@ -149,7 +165,7 @@ async function setUp(): Promise<World> {
   expect(login.status).toBe(303);
   // Follow the resume redirect so the provider session is really established.
   store(jar, await fetch(new URL(login.headers.get('location') ?? '', url), { redirect: 'manual', headers: { cookie: cookieHeader(jar) } }));
-  expect((await openChooser(url, new Map(jar), false)).html).not.toContain('data-quantid="login-form"');
+  expect(await silentError(url, new Map(jar))).not.toBe('login_required');
   const remembered = jar.get('__Host-qid_accounts') ?? '';
   expect(remembered).not.toBe('');
 
@@ -167,7 +183,7 @@ async function expectPasswordRequired(world: World): Promise<void> {
   expect(after.chooserHtml).toContain('Signed out');
   expect(after.chooserHtml).not.toContain('>Active<');
   // The browser's existing Quant ID and SSO cookies no longer sign in either.
-  expect((await openChooser(world.url, new Map(world.browser), false)).html).toContain('data-quantid="login-form"');
+  expect(await silentError(world.url, new Map(world.browser))).toBe('login_required');
 }
 
 // The first test also pays for loading oidc-provider, which takes seconds on a busy machine.

@@ -143,6 +143,7 @@ const PAGE_SIZE = 50;
 
 type MailDialog = { kind: 'label' } | { kind: 'view' } | null;
 import AuthFlow from './AuthFlow';
+import { quantIdContinueUrl } from '@/lib/quantid-continue';
 import AccountSwitcher from './AccountSwitcher';
 import { logout } from '@/lib/api-settings';
 import { avatarInitials } from '@/lib/avatar';
@@ -604,7 +605,8 @@ export default function MailApp() {
   useEffect(() => {
     let cancelled = false;
     const identity = hydrateIdentity();
-    if (!identity.sessionToken) {
+    // "Create account" from Quant ID shows sign-up even when an account is already signed in here.
+    if (!identity.sessionToken || quantIdContinueUrl(window.location.search)) {
       setAuthState('anon');
       return;
     }
@@ -996,6 +998,12 @@ export default function MailApp() {
 
   const handleAuthenticated = useCallback(
     (session: AuthSession) => {
+      // Came from Quant ID: go back to the app's sign-in instead of opening the mailbox.
+      const quantIdReturn = quantIdContinueUrl(window.location.search);
+      if (quantIdReturn) {
+        window.location.replace(quantIdReturn);
+        return;
+      }
       const newOwner = session.user.id || session.user.handle;
       const nextHandle = session.user.handle || '';
       const nextEmail = session.user.email || (nextHandle ? `${nextHandle}@quantmail.in` : '');

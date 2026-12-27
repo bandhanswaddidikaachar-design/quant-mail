@@ -23,7 +23,9 @@ import { openQuantIdDatabase, revokeAccountEverywhere, revokeGrantEverywhere } f
 import {
   markAccountSignedOut,
   readAccountsCookie,
+  readSignedOutCookie,
   upsertRememberedAccount,
+  writeSignedOutCookie,
   writeAccountsCookie,
   type RememberedAccount,
 } from './chooser.js';
@@ -929,9 +931,24 @@ export function createQuantIdHandler(
     pendingTotp,
     now,
     sessionsValidAfter: getSessionsValidAfter,
-    async onLoginSuccess({ account, req, res }) {
+    browserAccount: (req) => ssoSignInFromRequest(req),
+    signedOut: (req) => signedOutIds(req),
+    signOutBrowserAccount: (req, res, accountId) => signOutBrowser(accountId, req, res),
+    async releaseProviderSession(provider, req, res, uid) {
+      const interaction = await provider.Interaction.find(uid);
+      const previous = interaction?.session as { uid?: string } | undefined;
+      if (!interaction || !previous?.uid) return;
+      await (await provider.Session.findByUid(previous.uid))?.destroy();
+      delete interaction.session;
+      await interaction.save(interaction.exp - Math.floor(Date.now() / 1000));
+    },
+    webOrigin: config.webOrigin,
+    async onLoginSuccess({ account, method, req, res }) {
       recordPortalActivity(config.dataDir, account.id, 'sign_in', req);
+      // Picking a remembered account is not a new sign-in: it must not extend that account's window.
+      if (method === 'chooser') return;
       try {
+        setSignedOut(account.id, false, req, res);
         establishQuantIdSsoSession(account.id, req, res, {
           cookieKeys: config.cookieKeys,
           ssoDomain: ssoCookieDomain,
@@ -1021,6 +1038,23 @@ export function createQuantIdHandler(
     }
   };
 
+  const signedOutIds = (req: IncomingMessage): string[] => readSignedOutCookie(req.headers.cookie, cookieSigningSecret);
+
+  const setSignedOut = (accountId: string, signedOut: boolean, req: IncomingMessage, res: ServerResponse): void => {
+    if (!cookieSigningSecret) return;
+    const current = signedOutIds(req);
+    if (current.includes(accountId) === signedOut) return;
+    const next = signedOut ? [accountId, ...current] : current.filter((id) => id !== accountId);
+    appendSetCookie(res, writeSignedOutCookie(next, cookieSigningSecret, ssoDomainForHost(requestHost(req), ssoCookieDomain)));
+  };
+
+  const signOutBrowser = (accountId: string, req: IncomingMessage, res: ServerResponse): void => {
+    setSignedOut(accountId, true, req, res);
+    if (ssoSignInFromRequest(req)?.account.id === accountId) {
+      clearQuantIdSsoCookie(req, res, { ssoDomain: ssoCookieDomain });
+    }
+  };
+
   const validateSsoCookieForBridge = (req: IncomingMessage, res: ServerResponse): QuantIdAccount | null => {
     const raw = parseCookieHeader(req.headers.cookie).get(SSO_COOKIE_NAME);
     if (!raw) return null;
@@ -1032,7 +1066,7 @@ export function createQuantIdHandler(
       return null;
     }
     const { accountId, iat } = parsed.payload;
-    if (iat < getSessionsValidAfter(accountId)) {
+    if (iat < getSessionsValidAfter(accountId) || signedOutIds(req).includes(accountId)) {
       appendSetCookie(res, clearSsoCookieHeader(req));
       return null;
     }
@@ -1053,14 +1087,15 @@ export function createQuantIdHandler(
     });
   };
 
-  const ssoAccountFromRequest = (req: IncomingMessage): QuantIdAccount | null => {
+  const ssoSignInFromRequest = (req: IncomingMessage): { account: QuantIdAccount; authenticatedAt: number } | null => {
     const raw = parseCookieHeader(req.headers.cookie).get(SSO_COOKIE_NAME);
     if (!raw || !cookieSigningSecret) return null;
     const parsed = parseAndValidateSsoValue(raw, cookieSigningSecret, Math.floor(now() / 1000));
     if (!parsed.ok) return null;
     const { accountId, iat } = parsed.payload;
-    if (iat < getSessionsValidAfter(accountId)) return null;
-    return effectiveAccounts.findAccount(accountId);
+    if (iat < getSessionsValidAfter(accountId) || signedOutIds(req).includes(accountId)) return null;
+    const account = effectiveAccounts.findAccount(accountId);
+    return account ? { account, authenticatedAt: iat * 1000 } : null;
   };
 
   const listGrants = (accountId: string): PortalGrant[] => {
@@ -1126,11 +1161,11 @@ export function createQuantIdHandler(
     totp,
     resolveAccount(req) {
       const sessionAccountId = accountIdFromProviderSession(req, db, now(), config);
-      if (sessionAccountId) {
+      if (sessionAccountId && !signedOutIds(req).includes(sessionAccountId)) {
         const account = effectiveAccounts.findAccount(sessionAccountId);
         if (account) return account;
       }
-      return ssoAccountFromRequest(req);
+      return ssoSignInFromRequest(req)?.account ?? null;
     },
     signInUrl(req) {
       let origin = fixedIssuerOrigin;
@@ -1229,6 +1264,7 @@ export function createQuantIdHandler(
   ): Promise<void> => {
     const sessionId = await findOrCreateProviderSession(provider, account.id, db, now());
     if (sessionId) appendProviderSessionCookies(req, res, sessionId, config);
+    setSignedOut(account.id, false, req, res);
     establishQuantIdSsoSession(account.id, req, res, {
       cookieKeys: config.cookieKeys,
       ssoDomain: ssoCookieDomain,
@@ -1445,9 +1481,16 @@ export function createQuantIdHandler(
       const rawPathOnly = rawPath.includes('?') ? rawPath.slice(0, rawPath.indexOf('?')) : rawPath;
       const requestUrl = new URL(req.url ?? '/', 'http://localhost');
 
+      // Interactive requests go to the chooser, which lists the SSO account itself; creating a
+      // session for it there would override the account the person picks.
+      const interactive =
+        rawPathOnly.startsWith(INTERACTION_PREFIX) ||
+        rawPathOnly.startsWith(`${QUANT_ID_MOUNT}/auth/`) ||
+        (rawPathOnly === `${QUANT_ID_MOUNT}/auth` && !(requestUrl.searchParams.get('prompt') ?? '').split(' ').includes('none'));
+
       // Silent cross-subdomain SSO: a valid qid_sso cookie without a provider session establishes
       // (or reuses) a provider Session and presents the signed _session cookie to oidc-provider.
-      if (!hasValidProviderSessionCookie(req, db, now(), config)) {
+      if (!interactive && !hasValidProviderSessionCookie(req, db, now(), config)) {
         const ssoAccount = validateSsoCookieForBridge(req, res);
         if (ssoAccount) {
           const sessionId = await findOrCreateProviderSession(entry.provider, ssoAccount.id, db, now());
@@ -1629,12 +1672,16 @@ export function createQuantIdHandler(
       if (closed) return;
       const account = effectiveAccounts.findAccount(accountId);
       if (!account) return;
+      setSignedOut(accountId, false, req, res);
       establishQuantIdSsoSession(accountId, req, res, {
         cookieKeys: config.cookieKeys,
         ssoDomain: ssoCookieDomain,
         now,
         validAfter: getSessionsValidAfter(accountId),
       });
+    },
+    signOutBrowser(accountId, req, res) {
+      if (!closed) signOutBrowser(accountId, req, res);
     },
     clearSsoSession(req, res) {
       clearQuantIdSsoCookie(req, res, { ssoDomain: ssoCookieDomain });

@@ -8,6 +8,11 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 
 export const QID_ACCOUNTS_COOKIE = '__Host-qid_accounts';
+/**
+ * Accounts signed out in this browser. Set on the parent domain, because signing out happens on
+ * the QuantMail host, which cannot touch the Quant ID host's own cookies.
+ */
+export const QID_SIGNED_OUT_COOKIE = 'qid_out';
 
 const DEFAULT_MAX_AGE_SECONDS = 2_592_000;
 const MAX_ACCOUNTS = 10;
@@ -124,6 +129,29 @@ export function writeAccountsCookie(
   return `${QID_ACCOUNTS_COOKIE}=${payloadPart}.${signaturePart}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAge}`;
 }
 
+export function readSignedOutCookie(cookieHeader: string | undefined, signingSecret: string): string[] {
+  if (!cookieHeader || !signingSecret) return [];
+  const [payloadPart, signaturePart, extra] = (readCookieValue(cookieHeader, QID_SIGNED_OUT_COOKIE) ?? '').split('.');
+  if (!payloadPart || !signaturePart || extra !== undefined || payloadPart.length > MAX_COOKIE_VALUE_LENGTH) return [];
+  const provided = Buffer.from(signaturePart, 'base64url');
+  const expected = signPayload(`signed-out:${payloadPart}`, signingSecret);
+  if (provided.length !== expected.length || !timingSafeEqual(provided, expected)) return [];
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(payloadPart, 'base64url').toString('utf8'));
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string').slice(0, MAX_ACCOUNTS) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function writeSignedOutCookie(accountIds: readonly string[], signingSecret: string, domain?: string): string {
+  const list = accountIds.slice(0, MAX_ACCOUNTS);
+  const payloadPart = Buffer.from(JSON.stringify(list), 'utf8').toString('base64url');
+  const value = list.length > 0 ? `${payloadPart}.${signPayload(`signed-out:${payloadPart}`, signingSecret).toString('base64url')}` : '';
+  const maxAge = list.length > 0 ? DEFAULT_MAX_AGE_SECONDS : 0;
+  return `${QID_SIGNED_OUT_COOKIE}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=${maxAge}${domain ? `; Domain=${domain}` : ''}`;
+}
+
 export function upsertRememberedAccount(
   accounts: RememberedAccount[],
   account: Omit<RememberedAccount, 'active' | 'lastUsedAt'>,
@@ -224,6 +252,7 @@ body{
   display:inline-flex;align-items:center;justify-content:center;
   background:linear-gradient(135deg,#7C5CFF,#4F8BFF 55%,#22D3EE);
   color:#0B0D12;font-size:14px;font-weight:700;letter-spacing:.02em;
+  object-fit:cover;
 }
 .acct-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .acct-name{font-size:15px;font-weight:600;color:#F9FAFB;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -256,6 +285,11 @@ body{
   padding:18px 16px;border:1px dashed #2A3142;border-radius:12px;
   font-size:13.5px;line-height:1.5;color:#9CA3AF;text-align:center;
 }
+.qid-more{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.qid-more form{margin:0}
+.qid-more-link{display:inline-flex;align-items:center;min-height:44px;padding:0 6px;border:0;background:transparent;color:#93C5FD;font-family:inherit;font-size:13.5px;font-weight:600;text-decoration:none;cursor:pointer}
+.qid-more-link:hover{text-decoration:underline}
+.qid-more-link:focus-visible{outline:2px solid #60A5FA;outline-offset:2px;border-radius:4px}
 .qid-footer{
   display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:0 4px;
   margin:14px 0 0;text-align:center;font-size:12.5px;line-height:1.5;color:#9CA3AF;
@@ -300,6 +334,7 @@ export function renderAccountChooserPage(input: {
   accounts: RememberedAccount[];
   actionBase: string;
   uid: string;
+  signupUrl?: string;
 }): string {
   const actionBase = String(input.actionBase ?? '').replace(/\/+$/, '');
   const clientName = input.clientName || 'your app';
@@ -313,6 +348,9 @@ export function renderAccountChooserPage(input: {
       const emailEscaped = escapeHtml(account.email);
       const nameEscaped = escapeHtml(account.name || account.email);
       const initials = escapeHtml(initialsFor(account.name, account.email));
+      const avatar = account.avatarRev
+        ? `<img class="acct-avatar" src="/oidc/avatar/${encodeURIComponent(account.sub)}?v=${account.avatarRev}" alt="" width="40" height="40">`
+        : `<span class="acct-avatar" aria-hidden="true">${initials}</span>`;
       const badgeClass = account.active ? 'acct-badge acct-badge-active' : 'acct-badge acct-badge-out';
       const badgeText = account.active ? 'Active' : 'Signed out';
       return `<div class="acct-row" data-account-row>
@@ -320,7 +358,7 @@ export function renderAccountChooserPage(input: {
 <input type="hidden" name="uid" value="${uidEscaped}">
 <input type="hidden" name="account" value="${subEscaped}">
 <button type="submit" class="acct-btn" data-account-choose>
-<span class="acct-avatar" aria-hidden="true">${initials}</span>
+${avatar}
 <span class="acct-meta"><span class="acct-name">${nameEscaped}</span><span class="acct-email">${emailEscaped}</span></span>
 <span class="${badgeClass}">${badgeText}</span>
 </button>
@@ -379,6 +417,10 @@ ${accountRows}
 <span class="acct-other-label">Use another account</span>
 </button>
 </form>
+</div>
+<div class="qid-more">
+${input.signupUrl ? `<a class="qid-more-link" data-account-create href="${escapeHtml(input.signupUrl)}">Create account</a>` : '<span></span>'}
+<form method="post" action="${escapeHtml(actionBase)}/abort"><button type="submit" class="qid-more-link" data-account-cancel>Cancel</button></form>
 </div>
 </section>
 </div>

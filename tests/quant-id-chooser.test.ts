@@ -253,3 +253,17 @@ describe('account chooser page', () => {
     expect(html).toContain('data-quantid="account-chooser"');
   });
 });
+
+describe('chooser avatar', () => {
+  it('shows the profile photo when there is one and initials otherwise', () => {
+    const html = renderAccountChooserPage({
+      clientName: 'App',
+      accounts: [account('with', { avatarRev: 2 }), account('without')],
+      actionBase: '/oidc/interaction/u',
+      uid: 'u',
+    });
+    expect(html).toContain('src="/oidc/avatar/with?v=2"');
+    expect(html).not.toContain('/oidc/avatar/without');
+    expect(html).toContain('<span class="acct-avatar" aria-hidden="true">UW</span>');
+  });
+});

@@ -11,11 +11,12 @@
  */
 import type { IncomingMessage } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
-import Provider, { errors } from 'oidc-provider';
+import Provider, { errors, interactionPolicy } from 'oidc-provider';
 import type { AdapterConstructor, UnknownObject } from 'oidc-provider';
 
 import { readAvatar } from './account-portal.js';
 import { createQuantIdAdapterClass, revokeGrantEverywhere } from './adapter.js';
+import { readSignedOutCookie } from './chooser.js';
 import type { QuantIdAccountPort, QuantIdResolvedClient, QuantIdResolvedConfig } from './config.js';
 import { QUANT_ID_MOUNT } from './config.js';
 import type { QuantIdPrivateJwk } from './keystore.js';
@@ -104,6 +105,25 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
     };
   };
 
+  // Every interactive request goes through the account chooser, even with a live session. With
+  // prompt=none the session is used silently unless that account was signed out in this browser.
+  const buildPolicy = () => {
+    const policy = interactionPolicy.base();
+    policy.get('login').checks.add(
+      new interactionPolicy.Check('account_choice', 'End-User must choose an account', 'login_required', (ctx) => {
+        const { oidc, req } = ctx as {
+          oidc: { session?: { accountId?: string }; result?: { login?: unknown }; params?: { prompt?: unknown } };
+          req: IncomingMessage;
+        };
+        const accountId = oidc.session?.accountId;
+        if (!accountId || oidc.result?.login) return false;
+        if (!String(oidc.params?.prompt ?? '').split(' ').includes('none')) return true;
+        return readSignedOutCookie(req.headers.cookie, config.cookieKeys[0] ?? '').includes(accountId);
+      }),
+    );
+    return policy;
+  };
+
   // Built fresh for every Provider: oidc-provider may normalise the objects it is given.
   const buildConfiguration = (issuer: string): UnknownObject => {
     const issuerOrigin = new URL(issuer).origin;
@@ -178,6 +198,7 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
       };
     },
     interactions: {
+      policy: buildPolicy(),
       url: (ctx: unknown, interaction: { uid: string }) => {
         const req = (ctx as { req?: IncomingMessage }).req;
         const raw = req?.headers['x-quantid-select-account'];
