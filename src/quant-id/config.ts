@@ -202,6 +202,8 @@ export interface QuantIdHandler {
   exchangeAuthorizationCode(input: QuantIdCodeExchangeInput): Promise<QuantIdCodeExchangeResult>;
   /** Delete every grant, session, code and token of an account. Returns the number of rows removed. */
   revokeAccount(accountId: string): number;
+  /** Null unless `token` is a live `quanty-mail` access token for the QuantMail API. */
+  verifyApiAccessToken(token: string): Promise<QuantIdApiAccess | null>;
   /** QuantMail logout: the account stays listed in this browser's chooser, but as signed out. */
   signOutBrowser(accountId: string, req: IncomingMessage, res: ServerResponse): void;
   /** True when TOTP two-factor authentication is enabled on the account. */
@@ -217,9 +219,20 @@ export interface QuantIdHandler {
   close(): Promise<void>;
 }
 
+/** The only client whose access tokens the QuantMail API accepts: Quanty's "Connect QuantMail". */
+export const QUANTY_MAIL_CLIENT_ID = 'quanty-mail';
+export const QUANTMAIL_API_RESOURCE = 'https://mail.quantmail.in';
+
+/** What a live `quanty-mail` access token stands for. */
+export interface QuantIdApiAccess {
+  ownerId: string;
+  clientId: string;
+  scopes: string[];
+}
+
 export const DEFAULT_RESOURCE_SERVERS: Readonly<Record<string, QuantIdResourceServerConfig>> = {
   'https://zing.quantmail.in': { scope: 'zing.post zing.read' },
-  'https://mail.quantmail.in': { scope: 'mail.send mail.read' },
+  'https://mail.quantmail.in': { scope: 'mail.send mail.read mail.draft calendar.read calendar.write contacts.read' },
   'https://git.quantrinity.in': { scope: 'git.repo' },
 };
 

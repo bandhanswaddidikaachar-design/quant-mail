@@ -18,7 +18,7 @@ import { readAvatar } from './account-portal.js';
 import { createQuantIdAdapterClass, revokeGrantEverywhere } from './adapter.js';
 import { readSignedOutCookie } from './chooser.js';
 import type { QuantIdAccountPort, QuantIdResolvedClient, QuantIdResolvedConfig } from './config.js';
-import { QUANT_ID_MOUNT } from './config.js';
+import { QUANT_ID_MOUNT, QUANTY_MAIL_CLIENT_ID } from './config.js';
 import type { QuantIdPrivateJwk } from './keystore.js';
 
 const DAY = 24 * 60 * 60;
@@ -99,7 +99,8 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
     return {
       scope: allowed.join(' '),
       audience: server.audience,
-      accessTokenFormat: 'jwt',
+      // Opaque for the QuantMail API client, so that revoking takes effect on the next call.
+      accessTokenFormat: client.clientId === QUANTY_MAIL_CLIENT_ID ? 'opaque' : 'jwt',
       accessTokenTTL: 900,
       jwt: { sign: { alg: 'ES256' } },
     };

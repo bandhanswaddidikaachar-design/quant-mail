@@ -394,7 +394,37 @@ export class ApprovalGrantStore {
   }
 }
 
+/** What a Quant ID access token issued for this API lets its client do. */
+export interface OAuthApiAccess {
+  ownerId: string;
+  clientId: string;
+  scopes: string[];
+}
+
+/** Every REST route an access token can reach. Anything not listed is refused. */
+const OAUTH_ROUTES: ReadonlyArray<readonly [method: string, path: RegExp, anyScope: readonly string[]]> = [
+  // The token is bound to this API, so it carries API scopes only: any of them may read who it is.
+  ['GET', /^\/v1\/auth\/me$/, ['mail.read', 'mail.draft', 'mail.send', 'calendar.read', 'calendar.write', 'contacts.read']],
+  ['GET', /^\/v1\/mail\/threads(\/[^/]+)?$/, ['mail.read']],
+  ['GET', /^\/v1\/mail\/drafts\/[^/]+$/, ['mail.read', 'mail.draft']],
+  ['POST', /^\/v1\/mail\/drafts$/, ['mail.draft']],
+  ['GET', /^\/v1\/calendar\/events$/, ['calendar.read']],
+  ['GET', /^\/v1\/people$/, ['contacts.read']],
+  // Sending, inviting and approving: each still needs a grant for the exact payload.
+  ['POST', /^\/v1\/mail\/send$/, ['mail.send']],
+  ['POST', /^\/v1\/calendar\/events\/?$/, ['calendar.write']],
+  ['POST', /^\/v1\/mcp\/approvals$/, ['mail.send', 'calendar.write']],
+];
+
+/** The scope an access token needs to approve each tool. */
+const OAUTH_APPROVAL_SCOPES: Readonly<Record<string, string>> = {
+  mail_send: 'mail.send',
+  calendar_create_event: 'calendar.write',
+};
+
 export interface QuantMailServerDeps {
+  /** Checks a Quant ID access token meant for this API. Defaults to the Quant ID handler's check. */
+  verifyOAuthToken?: (token: string) => OAuthApiAccess | null | Promise<OAuthApiAccess | null>;
   moxClient?: MoxClientPort;
   accountSync?: MultiAccountSyncEngine;
   /** Injectable provider transport for the OAuth exchange and linked mailbox imports. */
@@ -3176,6 +3206,23 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
     return quantIdHandlerPromise;
   };
 
+  /** Fails closed: without Quant ID, or when it cannot be loaded, no access token is accepted. */
+  const verifyOAuthToken =
+    deps.verifyOAuthToken ??
+    (async (token: string): Promise<OAuthApiAccess | null> => {
+      const load = getQuantIdHandler();
+      if (!load) return null;
+      try {
+        const handler = (await load) as QuantIdHandler & {
+          verifyApiAccessToken?: NonNullable<QuantMailServerDeps['verifyOAuthToken']>;
+        };
+        return (await handler.verifyApiAccessToken?.(token)) ?? null;
+      } catch (error) {
+        console.error('[quant-id] access token check failed', error instanceof Error ? error.name : 'unknown');
+        return null;
+      }
+    });
+
   /** Best-effort: set the signed cross-subdomain `qid_sso` cookie on a successful QuantMail login. */
   const establishQuantIdSso = async (accountId: string, req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const load = getQuantIdHandler();
@@ -3536,6 +3583,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
       let authenticatedOwnerId: string | undefined = undefined;
       let authenticatedApiKey: ApiKeyRecord | undefined = undefined;
       let authenticatedSessionToken: string | undefined = undefined;
+      let oauthAccess: OAuthApiAccess | undefined = undefined;
 
       const isOAuthCallbackRoute =
         method === 'GET' && /^\/v1\/accounts\/oauth\/(google|microsoft)\/callback$/.test(pathname);
@@ -3560,6 +3608,13 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
             });
             return;
           }
+        } else if (!token.includes('.') && (oauthAccess = (await verifyOAuthToken(token)) ?? undefined)) {
+          // Quant ID access tokens are opaque; session tokens are JWTs.
+          if (!getUserById(oauthAccess.ownerId)) {
+            sendJson(res, 401, { error: { code: 'INVALID_TOKEN', message: 'Invalid or expired bearer token' } });
+            return;
+          }
+          authenticatedOwnerId = oauthAccess.ownerId;
         } else if (authSecret) {
           const verified = verifySessionToken(token, authSecret);
           const revoked = verified.valid && isSessionTokenRevoked(token);
@@ -3649,6 +3704,20 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
           pathname === '/mcp' ? { 'www-authenticate': 'Bearer realm="quant-mail-mcp"' } : undefined,
         );
         return;
+      }
+
+      if (oauthAccess) {
+        const { scopes } = oauthAccess;
+        const allowed = OAUTH_ROUTES.some(
+          ([routeMethod, path, anyScope]) =>
+            routeMethod === method && path.test(pathname) && anyScope.some((scope) => scopes.includes(scope)),
+        );
+        if (!allowed) {
+          sendJson(res, 403, {
+            error: { code: 'INSUFFICIENT_PERMISSION', message: 'This access token does not allow this request' },
+          });
+          return;
+        }
       }
 
       // A sending_access API key may only send mail. Key, domain, webhook and mailbox
@@ -4337,14 +4406,14 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
 
         const token = header.startsWith('Bearer ') ? header.slice(7).trim() : header.trim();
-        let ownerId: string | undefined = undefined;
+        let ownerId: string | undefined = oauthAccess?.ownerId;
 
         if (token.startsWith('qm_live_') || token.startsWith('qm_test_')) {
           const keyCheck = developerApi.verifyApiKey(token);
           if (keyCheck.valid && keyCheck.key) {
             ownerId = keyCheck.key.ownerId;
           }
-        } else {
+        } else if (!oauthAccess) {
           const verified = verifySessionToken(token, jwtSecret);
           if (verified.valid && !isSessionTokenRevoked(token)) {
             ownerId = verified.ownerId;
@@ -4471,6 +4540,16 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         const rawBuf = await readRawBody(req);
         const body = parseOwnedBody<{ approvalId?: string; toolName?: string; arguments?: unknown; ttlMs?: number }>(rawBuf);
+        // An access token approves only a payload it names itself, within its scopes.
+        if (oauthAccess) {
+          const needed = OAUTH_APPROVAL_SCOPES[String(body.toolName)];
+          if (body.approvalId !== undefined || !needed || !oauthAccess.scopes.includes(needed)) {
+            sendJson(res, 403, {
+              error: { code: 'INSUFFICIENT_PERMISSION', message: 'This access token cannot approve that request' },
+            });
+            return;
+          }
+        }
         const ttlMs =
           typeof body.ttlMs === 'number' && Number.isFinite(body.ttlMs)
             ? Math.max(30_000, Math.min(3_600_000, Math.floor(body.ttlMs)))
@@ -5587,7 +5666,9 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         const idempotencyKey = normalizeIdempotencyKey(req.headers['idempotency-key'], body.idempotencyKey);
         await runIdempotentSend(res, { ownerId, route: 'POST /v1/mail/send', key: idempotencyKey, body }, async () => {
         // Gate POST /v1/mail/send: Fail closed 403 APPROVAL_REQUIRED if x-quant-mcp-caller: true or requireApprovalGrant is enabled
-        const isMcpCaller = req.headers['x-quant-mcp-caller'] === 'true' || deps.requireApprovalGrant === true;
+        // An access token always counts as an agent: it cannot send without a grant.
+        const isMcpCaller =
+          req.headers['x-quant-mcp-caller'] === 'true' || deps.requireApprovalGrant === true || oauthAccess !== undefined;
         if (isMcpCaller || body.approvalGrantId !== undefined) {
           const check = approvalGrants.verifyGrant(
             body.approvalGrantId,
@@ -6201,6 +6282,7 @@ export function createQuantMailServer(deps: QuantMailServerDeps = {}): QuantMail
         }
         const isAgentCall =
           authenticatedApiKey !== undefined ||
+          oauthAccess !== undefined ||
           req.headers['x-quant-mcp-caller'] === 'true' ||
           deps.requireApprovalGrant === true;
         const ctx: RouteContext = {
