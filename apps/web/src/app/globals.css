@@ -335,6 +335,7 @@ a:hover {
 }
 
 .nav-head {
+  flex: none;
   padding: 14px 12px 10px;
   display: flex;
   flex-direction: column;
@@ -555,9 +556,10 @@ a:hover {
 }
 
 .nav-scroll {
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: 0 10px 12px;
+  padding: 0 10px 16px;
 }
 
 .nav-section {
@@ -640,11 +642,12 @@ a:hover {
 }
 
 .nav-foot {
+  flex: none;
   border-top: 1px solid var(--border-soft);
-  padding: 10px 12px 12px;
+  padding: 8px 10px 10px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
 }
 
 .owner-field {
@@ -678,6 +681,7 @@ a:hover {
 }
 
 .nav-owner {
+  padding: 0 8px;
   font-size: 11px;
   color: var(--dim);
 }

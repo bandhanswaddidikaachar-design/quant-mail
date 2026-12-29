@@ -16,7 +16,7 @@ import type { AdapterConstructor, UnknownObject } from 'oidc-provider';
 
 import { readAvatar } from './account-portal.js';
 import { createQuantIdAdapterClass, revokeGrantEverywhere } from './adapter.js';
-import { readSignedOutCookie } from './chooser.js';
+import { FRESH_LOGIN_SKIP_CHOOSER_WINDOW_MS, readAccountsCookie, readSignedOutCookie } from './chooser.js';
 import type { QuantIdAccountPort, QuantIdResolvedClient, QuantIdResolvedConfig } from './config.js';
 import { QUANT_ID_MOUNT, QUANTY_MAIL_CLIENT_ID } from './config.js';
 import type { QuantIdPrivateJwk } from './keystore.js';
@@ -41,6 +41,10 @@ export interface QuantIdProviderDeps {
   db: DatabaseSync;
   keys: QuantIdPrivateJwk[];
   accounts: QuantIdAccountPort;
+  now?: () => number;
+  sessionsValidAfter?(accountId: string): number;
+  browserAccountId?(req: IncomingMessage): string | null;
+  isTotpEnabled?(accountId: string): boolean;
 }
 
 /** Shared, issuer-independent state. One instance per server, reused for every issuer. */
@@ -106,20 +110,68 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
     };
   };
 
-  // Every interactive request goes through the account chooser, even with a live session. With
-  // prompt=none the session is used silently unless that account was signed out in this browser.
+  // Interactive requests go through the account chooser unless this browser has a single active,
+  // freshly authenticated account and the request did not ask for select_account, login, or max_age.
+  // With prompt=none the session is used silently unless that account was signed out in this browser.
   const buildPolicy = () => {
     const policy = interactionPolicy.base();
     policy.get('login').checks.add(
       new interactionPolicy.Check('account_choice', 'End-User must choose an account', 'login_required', (ctx) => {
         const { oidc, req } = ctx as {
-          oidc: { session?: { accountId?: string }; result?: { login?: unknown }; params?: { prompt?: unknown } };
+          oidc: {
+            session?: { accountId?: string; loginTs?: number; amr?: string[] };
+            result?: { login?: unknown };
+            params?: { prompt?: unknown; max_age?: unknown };
+          };
           req: IncomingMessage;
         };
         const accountId = oidc.session?.accountId;
         if (!accountId || oidc.result?.login) return false;
-        if (!String(oidc.params?.prompt ?? '').split(' ').includes('none')) return true;
-        return readSignedOutCookie(req.headers.cookie, config.cookieKeys[0] ?? '').includes(accountId);
+        const prompts = String(oidc.params?.prompt ?? '')
+          .split(' ')
+          .filter(Boolean);
+        const signingSecret = config.cookieKeys[0] ?? '';
+        const signedOut = readSignedOutCookie(req.headers.cookie, signingSecret).includes(accountId);
+        if (prompts.includes('none')) return signedOut;
+        if (signedOut) return true;
+
+        const validAfter = deps.sessionsValidAfter?.(accountId) ?? 0;
+        const loginTs = typeof oidc.session?.loginTs === 'number' ? oidc.session.loginTs : 0;
+        if (validAfter > 0 && loginTs < validAfter) return true;
+
+        const rawSelect = req.headers['x-quantid-select-account'];
+        const selectAccount =
+          rawSelect === '1' || (Array.isArray(rawSelect) && rawSelect.includes('1')) || prompts.includes('select_account');
+        if (selectAccount || prompts.includes('login') || oidc.params?.max_age !== undefined) return true;
+
+        const browserSub = deps.browserAccountId?.(req) ?? null;
+        if (browserSub !== null && browserSub !== accountId) return true;
+
+        const remembered = readAccountsCookie(req.headers.cookie, signingSecret);
+        if (remembered.length > 1) return true;
+        if (remembered.length === 1) {
+          const only = remembered[0];
+          if (!only || only.sub !== accountId || !only.active) return true;
+        }
+
+        let totpEnabled = false;
+        try {
+          totpEnabled = deps.isTotpEnabled?.(accountId) === true;
+        } catch {
+          totpEnabled = false;
+        }
+        if (totpEnabled) {
+          const amr = Array.isArray(oidc.session?.amr) ? oidc.session.amr : [];
+          if (!amr.includes('otp') && !amr.includes('hwk')) return true;
+        }
+
+        const nowMs = (deps.now ?? Date.now)();
+        const authMs = loginTs > 0 ? loginTs * 1000 : (remembered[0]?.lastUsedAt ?? 0);
+        const ageMs = nowMs - authMs;
+        if (authMs > 0 && ageMs >= -60_000 && ageMs <= FRESH_LOGIN_SKIP_CHOOSER_WINDOW_MS) {
+          return false;
+        }
+        return true;
       }),
     );
     return policy;

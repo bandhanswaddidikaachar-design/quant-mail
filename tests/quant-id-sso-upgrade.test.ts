@@ -1340,7 +1340,8 @@ describe('QuantID SSO upgrade: prompt=select_account chooser', () => {
     const chooserHtml = await chooserPageRes.text();
     expect(chooserHtml).toContain('data-quantid="account-chooser"');
     expect(chooserHtml).toContain('Choose an account');
-    expect(chooserHtml).toContain('chooser@example.com');
+    expect(chooserHtml).toContain('chooser@quantmail.in');
+    expect(chooserHtml).not.toContain('chooser@example.com');
     expect(chooserHtml).toContain('Use another account');
     expect(chooserHtml).toContain('Remove');
     expect(chooserHtml).not.toContain('data-quantid="login-form"');
@@ -1392,6 +1393,7 @@ describe('QuantID SSO upgrade: prompt=select_account chooser', () => {
     expect(removeRes.headers.get('location')).toBeNull();
     const removeHtml = await removeRes.text();
     expect(removeHtml).toContain('data-quantid="account-chooser"');
+    expect(removeHtml).not.toContain('chooser@quantmail.in');
     expect(removeHtml).not.toContain('chooser@example.com');
     removeStart.jar.store(removeRes);
     const updatedValue = removeStart.jar.get(QID_ACCOUNTS_COOKIE);
@@ -1429,7 +1431,8 @@ describe('QuantID SSO upgrade: prompt=select_account chooser', () => {
     expect(chooseSignedOut.status).toBe(200);
     const signedOutChooseHtml = await chooseSignedOut.text();
     expect(signedOutChooseHtml).toContain('data-quantid="login-form"');
-    expect(signedOutChooseHtml).toContain('value="chooser@example.com"');
+    expect(signedOutChooseHtml).toContain('value="chooser@quantmail.in"');
+    expect(signedOutChooseHtml).not.toContain('chooser@example.com');
 
     // With no remembered accounts the chooser is skipped and the normal login page shows.
     const emptyStart = await startSelect('');
@@ -1538,11 +1541,12 @@ describe('QuantID SSO upgrade: cross-subdomain qid_sso bridge', () => {
     const ssoJar = new CookieJar();
     ssoJar.set('qid_sso', ssoValue);
     const flow = await runAuthorization(mini.base, params, { jar: ssoJar, chooseAccount: userId });
-    expect(flow.sawChooser).toBe(true);
+    expect(flow.sawChooser).toBe(false);
+    expect(flow.sawConsent).toBe(true);
     expect(flow.sawLogin).toBe(false);
     const callbackCode = flow.callback.searchParams.get('code') ?? '';
     expect(callbackCode).toBeTruthy();
-    // Choosing the account established the provider session.
+    // Auto-continuing the fresh single-account SSO session established the provider session.
     expect(flow.jar.get('_session')).toBeTruthy();
     expect(flow.jar.get('_session.sig')).toBeTruthy();
     const tokens = await exchangeCode(mini.base, {
@@ -1554,6 +1558,15 @@ describe('QuantID SSO upgrade: cross-subdomain qid_sso bridge', () => {
     });
     expect(tokens.status).toBe(200);
     expect(decodeJwt(String(tokens.json['id_token'] ?? '')).payload['sub']).toBe(userId);
+
+    // Explicit prompt=select_account still shows the chooser even with a fresh live session.
+    const explicitSelect = await runAuthorization(
+      mini.base,
+      { ...params, prompt: 'select_account', state: 'sso-select' },
+      { jar: flow.jar, chooseAccount: userId },
+    );
+    expect(explicitSelect.sawChooser).toBe(true);
+    expect(explicitSelect.callback.searchParams.get('code')).toBeTruthy();
 
     // prompt=none stays silent for the signed-in account.
     const silent = await runAuthorization(mini.base, { ...params, prompt: 'none' }, { jar: flow.jar });
@@ -1651,6 +1664,31 @@ describe('QuantID SSO upgrade: cross-subdomain qid_sso bridge', () => {
     const cookie = captured.find((item) => item.startsWith('qid_sso=')) ?? '';
     const value = (cookie.split(';')[0] ?? '').slice('qid_sso='.length);
     expect(value.split('.')).toHaveLength(2);
+
+    // Past the 5-minute fresh-login window (still valid <14d), the chooser is shown with canonical QuantMail.
+    clock += 6 * 60 * 1000;
+    const staleJar = new CookieJar();
+    staleJar.set('qid_sso', value);
+    const staleChallenge = pkcePair();
+    const staleAuth = await getManual(
+      `${mini.base}/oidc/auth?${new URLSearchParams({
+        client_id: 'sso-exp-client',
+        response_type: 'code',
+        redirect_uri: 'https://sso.test/cb',
+        scope: 'openid',
+        state: 'stale-state',
+        code_challenge: staleChallenge.challenge,
+        code_challenge_method: 'S256',
+      }).toString()}`,
+      staleJar.header(),
+    );
+    expect(staleAuth.status).toBe(303);
+    staleJar.store(staleAuth);
+    const stalePage = await getManual(new URL(staleAuth.headers.get('location') ?? '', mini.base).href, staleJar.header());
+    const staleHtml = await stalePage.text();
+    expect(staleHtml).toContain('data-quantid="account-chooser"');
+    expect(staleHtml).toContain('expireduser@quantmail.in');
+    expect(staleHtml).not.toContain('expired@example.com');
 
     clock += 15 * 24 * 60 * 60 * 1000;
     const jar = new CookieJar();

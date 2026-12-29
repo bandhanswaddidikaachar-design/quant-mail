@@ -866,7 +866,16 @@ export function createQuantIdHandler(
   const totp = new TotpStore({ db, keySecret: config.keySecret ?? undefined, now });
   const keys = loadOrCreateSigningKeys(db, config.keySecret);
   const effectiveAccounts = withAccountDefaults(accounts, config.dataDir);
-  const factory = createQuantIdProviderFactory({ config, db, keys, accounts: effectiveAccounts });
+  const factory = createQuantIdProviderFactory({
+    config,
+    db,
+    keys,
+    accounts: effectiveAccounts,
+    now,
+    sessionsValidAfter: (accountId) => getSessionsValidAfter(accountId),
+    browserAccountId: (req) => ssoSignInFromRequest(req)?.account.id ?? null,
+    isTotpEnabled: (accountId) => totp.isEnabled(accountId),
+  });
   const providers = new Map<string, ProviderEntry>();
   const throttle = createLoginThrottle(config.loginLimits, now);
   const pendingTotp: QuantIdPendingTotpMap = new Map();
@@ -943,6 +952,7 @@ export function createQuantIdHandler(
       await interaction.save(interaction.exp - Math.floor(Date.now() / 1000));
     },
     webOrigin: config.webOrigin,
+    mailDomain: ssoCookieDomain,
     resourceScopes(clientId, resource) {
       const client = factory.clients.get(clientId);
       const server = config.resourceServers.get(resource);
@@ -1279,7 +1289,14 @@ export function createQuantIdHandler(
       validAfter: getSessionsValidAfter(account.id),
     });
     if (cookieSigningSecret) {
-      setRememberedAccountCookie(req, res, cookieSigningSecret, account, effectiveAccounts.avatarInfo?.(account.id) ?? null);
+      setRememberedAccountCookie(
+        req,
+        res,
+        cookieSigningSecret,
+        account,
+        effectiveAccounts.avatarInfo?.(account.id) ?? null,
+        ssoCookieDomain,
+      );
     }
     recordPortalActivity(config.dataDir, account.id, 'sign_in', req);
     res.statusCode = 303;

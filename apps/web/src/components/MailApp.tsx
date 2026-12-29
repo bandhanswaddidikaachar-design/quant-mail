@@ -2679,24 +2679,20 @@ export default function MailApp() {
               })}
             </div>
           </div>
-
-          <div className="nav-section">
-            <div className="nav-label">Workspace</div>
-            <button
-              type="button"
-              className="nav-item"
-              onClick={() => {
-                setNavDrawerOpen(false);
-                setSettingsOpen(true);
-              }}
-            >
-              <Settings size={15} aria-hidden />
-              <span>Settings</span>
-            </button>
-          </div>
         </div>
 
         <div className="nav-foot">
+          <button
+            type="button"
+            className="nav-item nav-foot-settings"
+            onClick={() => {
+              setNavDrawerOpen(false);
+              setSettingsOpen(true);
+            }}
+          >
+            <Settings size={15} aria-hidden />
+            <span>Settings</span>
+          </button>
           <span className="nav-owner">
             {visibleAccountCount} account{visibleAccountCount === 1 ? '' : 's'}
           </span>
