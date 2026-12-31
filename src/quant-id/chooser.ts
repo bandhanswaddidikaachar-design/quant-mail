@@ -18,6 +18,14 @@ const DEFAULT_MAX_AGE_SECONDS = 2_592_000;
 const MAX_ACCOUNTS = 10;
 const MAX_COOKIE_VALUE_LENGTH = 8192;
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
+const CANONICAL_HANDLE_PATTERN = /^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/i;
+
+/**
+ * Window during which a fresh single-account login skips the redundant
+ * one-account "Choose an account" interstitial unless explicitly requested.
+ */
+export const FRESH_LOGIN_SKIP_CHOOSER_WINDOW_MS = 5 * 60 * 1000;
+const CLOCK_SKEW_TOLERANCE_MS = 60 * 1000;
 
 export interface RememberedAccount {
   sub: string;
@@ -181,6 +189,47 @@ export function removeRememberedAccount(accounts: RememberedAccount[], sub: stri
   return accounts.filter((account) => account.sub !== sub);
 }
 
+/**
+ * Format the canonical QuantMail address (`handle@<mailDomain>`) for display instead of
+ * exposing the external signup/recovery email whenever a valid QuantMail handle is present.
+ */
+export function canonicalQuantMailAddress(
+  account: { email: string; handle?: string },
+  mailDomain = 'quantmail.in',
+): string {
+  const handle = typeof account.handle === 'string' ? account.handle.trim().replace(/^@/, '') : '';
+  const domain = mailDomain.trim().toLowerCase() || 'quantmail.in';
+  if (handle && CANONICAL_HANDLE_PATTERN.test(handle)) {
+    return `${handle.toLowerCase()}@${domain}`;
+  }
+  return account.email;
+}
+
+/**
+ * Returns the single active, just-signed-in account when the redundant one-account chooser
+ * should be skipped; returns null whenever multi-account selection, explicit switch/prompt,
+ * fresh re-authentication, signed-out state, or a stale session requires showing the chooser.
+ */
+export function shouldSkipSingleAccountChooser(input: {
+  remembered: readonly RememberedAccount[];
+  nowMs: number;
+  selectAccount: boolean;
+  promptLogin: boolean;
+  hasMaxAge: boolean;
+  windowMs?: number;
+}): RememberedAccount | null {
+  if (input.selectAccount || input.promptLogin || input.hasMaxAge) return null;
+  if (input.remembered.length !== 1) return null;
+  const only = input.remembered[0];
+  if (!only || !only.active) return null;
+  const lastUsedAt = only.lastUsedAt;
+  if (typeof lastUsedAt !== 'number' || !Number.isFinite(lastUsedAt)) return null;
+  const windowMs = input.windowMs ?? FRESH_LOGIN_SKIP_CHOOSER_WINDOW_MS;
+  const ageMs = input.nowMs - lastUsedAt;
+  if (ageMs < -CLOCK_SKEW_TOLERANCE_MS || ageMs > windowMs) return null;
+  return only;
+}
+
 const QUANTID_MARK_SVG = `<svg class="qid-mark" width="48" height="48" viewBox="0 0 512 512" fill="none" aria-hidden="true">
 <defs><linearGradient id="qid-orbit-mark" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7C5CFF"/><stop offset="0.55" stop-color="#4F8BFF"/><stop offset="1" stop-color="#22D3EE"/></linearGradient></defs>
 <rect width="512" height="512" rx="112" fill="#141821"/>
@@ -335,6 +384,7 @@ export function renderAccountChooserPage(input: {
   actionBase: string;
   uid: string;
   signupUrl?: string;
+  mailDomain?: string;
 }): string {
   const actionBase = String(input.actionBase ?? '').replace(/\/+$/, '');
   const clientName = input.clientName || 'your app';
@@ -345,9 +395,10 @@ export function renderAccountChooserPage(input: {
   const accountRows = accounts
     .map((account) => {
       const subEscaped = escapeHtml(account.sub);
-      const emailEscaped = escapeHtml(account.email);
-      const nameEscaped = escapeHtml(account.name || account.email);
-      const initials = escapeHtml(initialsFor(account.name, account.email));
+      const displayEmail = canonicalQuantMailAddress(account, input.mailDomain);
+      const emailEscaped = escapeHtml(displayEmail);
+      const nameEscaped = escapeHtml(account.name || displayEmail);
+      const initials = escapeHtml(initialsFor(account.name, displayEmail));
       const avatar = account.avatarRev
         ? `<img class="acct-avatar" src="/oidc/avatar/${encodeURIComponent(account.sub)}?v=${account.avatarRev}" alt="" width="40" height="40">`
         : `<span class="acct-avatar" aria-hidden="true">${initials}</span>`;

@@ -2,11 +2,14 @@ import { createHmac } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import {
+  canonicalQuantMailAddress,
+  FRESH_LOGIN_SKIP_CHOOSER_WINDOW_MS,
   markAccountSignedOut,
   QID_ACCOUNTS_COOKIE,
   readAccountsCookie,
   removeRememberedAccount,
   renderAccountChooserPage,
+  shouldSkipSingleAccountChooser,
   upsertRememberedAccount,
   writeAccountsCookie,
   type RememberedAccount,
@@ -265,5 +268,92 @@ describe('chooser avatar', () => {
     expect(html).toContain('src="/oidc/avatar/with?v=2"');
     expect(html).not.toContain('/oidc/avatar/without');
     expect(html).toContain('<span class="acct-avatar" aria-hidden="true">UW</span>');
+  });
+});
+
+describe('canonical QuantMail address display', () => {
+  it('formats handle@quantmail.in instead of exposing external recovery email', () => {
+    expect(canonicalQuantMailAddress({ email: 'alice.recovery@gmail.com', handle: 'alice' })).toBe('alice@quantmail.in');
+    expect(canonicalQuantMailAddress({ email: 'alice.recovery@gmail.com', handle: '@Alice.Dev' })).toBe('alice.dev@quantmail.in');
+    expect(canonicalQuantMailAddress({ email: 'alice.recovery@gmail.com', handle: 'alice' }, 'mail.example')).toBe('alice@mail.example');
+    expect(canonicalQuantMailAddress({ email: 'fallback@example.com' })).toBe('fallback@example.com');
+    expect(canonicalQuantMailAddress({ email: 'fallback@example.com', handle: '"><script>' })).toBe('fallback@example.com');
+  });
+
+  it('renders canonical QuantMail addresses in chooser rows and remove labels without leaking recovery email', () => {
+    const html = renderAccountChooserPage({
+      clientName: 'Quanty',
+      accounts: [
+        account('usr_alice', { name: 'Alice Baker', email: 'alice.recovery@gmail.com', handle: 'alice', active: true }),
+      ],
+      actionBase: '/oidc/interaction/uid_canon',
+      uid: 'uid_canon',
+    });
+    expect(html).toContain('alice@quantmail.in');
+    expect(html).toContain('aria-label="Remove alice@quantmail.in"');
+    expect(html).not.toContain('alice.recovery@gmail.com');
+  });
+});
+
+describe('single-account fresh-login chooser skip helper', () => {
+  const nowMs = 1_800_000_000_000;
+  const fresh = account('usr_a', { handle: 'alice', active: true, lastUsedAt: nowMs - 30_000 });
+  const second = account('usr_b', { handle: 'bob', active: true, lastUsedAt: nowMs - 60_000 });
+
+  it('skips only for a single active just-signed-in account with no explicit prompt/max_age', () => {
+    expect(
+      shouldSkipSingleAccountChooser({
+        remembered: [fresh],
+        nowMs,
+        selectAccount: false,
+        promptLogin: false,
+        hasMaxAge: false,
+      })?.sub,
+    ).toBe('usr_a');
+  });
+
+  it('preserves chooser for multi-account, explicit select_account, prompt=login, max_age, signed-out, and stale sessions', () => {
+    expect(
+      shouldSkipSingleAccountChooser({ remembered: [fresh, second], nowMs, selectAccount: false, promptLogin: false, hasMaxAge: false }),
+    ).toBeNull();
+    expect(
+      shouldSkipSingleAccountChooser({ remembered: [fresh], nowMs, selectAccount: true, promptLogin: false, hasMaxAge: false }),
+    ).toBeNull();
+    expect(
+      shouldSkipSingleAccountChooser({ remembered: [fresh], nowMs, selectAccount: false, promptLogin: true, hasMaxAge: false }),
+    ).toBeNull();
+    expect(
+      shouldSkipSingleAccountChooser({ remembered: [fresh], nowMs, selectAccount: false, promptLogin: false, hasMaxAge: true }),
+    ).toBeNull();
+    expect(
+      shouldSkipSingleAccountChooser({
+        remembered: [{ ...fresh, active: false }],
+        nowMs,
+        selectAccount: false,
+        promptLogin: false,
+        hasMaxAge: false,
+      }),
+    ).toBeNull();
+    expect(
+      shouldSkipSingleAccountChooser({
+        remembered: [{ ...fresh, lastUsedAt: nowMs - FRESH_LOGIN_SKIP_CHOOSER_WINDOW_MS - 1_000 }],
+        nowMs,
+        selectAccount: false,
+        promptLogin: false,
+        hasMaxAge: false,
+      }),
+    ).toBeNull();
+    expect(
+      shouldSkipSingleAccountChooser({
+        remembered: [{ ...fresh, lastUsedAt: nowMs + 120_000 }],
+        nowMs,
+        selectAccount: false,
+        promptLogin: false,
+        hasMaxAge: false,
+      }),
+    ).toBeNull();
+    expect(
+      shouldSkipSingleAccountChooser({ remembered: [], nowMs, selectAccount: false, promptLogin: false, hasMaxAge: false }),
+    ).toBeNull();
   });
 });

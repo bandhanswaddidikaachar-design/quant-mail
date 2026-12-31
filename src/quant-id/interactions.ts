@@ -19,10 +19,12 @@ import type Provider from 'oidc-provider';
 import type { InteractionDetails } from 'oidc-provider';
 
 import {
+  canonicalQuantMailAddress,
   markAccountSignedOut,
   readAccountsCookie,
   removeRememberedAccount,
   renderAccountChooserPage,
+  shouldSkipSingleAccountChooser,
   upsertRememberedAccount,
   writeAccountsCookie,
   type RememberedAccount,
@@ -38,8 +40,31 @@ const UID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:$/;
 const PENDING_TOTP_TTL_MS = 5 * 60 * 1000;
 const MAX_TOTP_FAILURES = 5;
+const TOTP_UNAVAILABLE_MESSAGE = 'Two-factor verification is temporarily unavailable. Try again.';
 /** A remembered account stays signed in as long as a provider session would. */
 const SIGNED_IN_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+type TotpStatus = 'enabled' | 'disabled' | 'unavailable';
+
+function readTotpStatus(deps: QuantIdInteractionDeps, accountId: string): TotpStatus {
+  if (!deps.totp) return 'disabled';
+  try {
+    return deps.totp.isEnabled(accountId) ? 'enabled' : 'disabled';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+function requiresFreshAuthentication(details: InteractionDetails): { promptLogin: boolean; hasMaxAge: boolean; required: boolean } {
+  const prompts = String(details.params['prompt'] ?? '')
+    .split(' ')
+    .filter(Boolean);
+  const reasons = Array.isArray(details.prompt.reasons) ? details.prompt.reasons : [];
+  const promptLogin = prompts.includes('login') || reasons.includes('login_prompt');
+  const hasMaxAge = details.params['max_age'] !== undefined || reasons.includes('max_age');
+  const required = promptLogin || hasMaxAge || reasons.includes('id_token_hint');
+  return { promptLogin, hasMaxAge, required };
+}
 
 const PASSKEY_BROWSER_SCRIPT = `'use strict';
 (function () {
@@ -325,6 +350,8 @@ export interface QuantIdInteractionDeps {
   resourceScopes?(clientId: string, resource: string): string[];
   /** Origin of the QuantMail web app, which owns sign-up. */
   webOrigin?: string;
+  /** Canonical QuantMail domain displayed for handles (defaults to quantmail.in). */
+  mailDomain?: string;
   /** Called after a login completes (activity logging, SSO cookie, ...). */
   onLoginSuccess?(event: QuantIdLoginEvent): void | Promise<void>;
 }
@@ -393,7 +420,7 @@ function readRemembered(req: IncomingMessage, deps: QuantIdInteractionDeps): Rem
     if (!known || !known.active || (known.lastUsedAt ?? 0) < current.authenticatedAt) {
       accounts = upsertRememberedAccount(accounts, {
         sub: current.account.id,
-        email: current.account.email,
+        email: canonicalQuantMailAddress(current.account, deps.mailDomain),
         name: current.account.displayName,
         handle: current.account.handle,
         ...avatarRevOf(deps, current.account.id),
@@ -403,14 +430,25 @@ function readRemembered(req: IncomingMessage, deps: QuantIdInteractionDeps): Rem
   // A cookie alone never proves a sign-in still stands: check revocation, sign-out and age.
   const signedOut = new Set(deps.signedOut?.(req) ?? []);
   return accounts.map((entry) => {
-    if (!entry.active) return entry;
-    const lastUsedAt = entry.lastUsedAt ?? 0;
-    const validAfter = deps.sessionsValidAfter?.(entry.sub) ?? 0;
+    const live = entry.handle === undefined ? deps.accounts.findAccount(entry.sub) : null;
+    const handle = entry.handle ?? live?.handle;
+    const displayEmail = canonicalQuantMailAddress(
+      { email: entry.email, ...(handle !== undefined ? { handle } : {}) },
+      deps.mailDomain,
+    );
+    const normalized: RememberedAccount = {
+      ...entry,
+      email: displayEmail,
+      ...(handle !== undefined ? { handle } : {}),
+    };
+    if (!normalized.active) return normalized;
+    const lastUsedAt = normalized.lastUsedAt ?? 0;
+    const validAfter = deps.sessionsValidAfter?.(normalized.sub) ?? 0;
     const stale =
-      signedOut.has(entry.sub) ||
+      signedOut.has(normalized.sub) ||
       (validAfter > 0 && Math.floor(lastUsedAt / 1000) < validAfter) ||
       nowMs(deps) - lastUsedAt > SIGNED_IN_MAX_AGE_MS;
-    return stale ? { ...entry, active: false } : entry;
+    return stale ? { ...normalized, active: false } : normalized;
   });
 }
 
@@ -420,13 +458,14 @@ export function setRememberedAccountCookie(
   secret: string,
   account: QuantIdAccount,
   avatarInfo?: { rev: number; hasAvatar: boolean } | null,
+  mailDomain?: string,
 ): RememberedAccount[] {
   const existing = readAccountsCookie(req.headers.cookie, secret);
   const updated = upsertRememberedAccount(
     existing,
     {
       sub: account.id,
-      email: account.email,
+      email: canonicalQuantMailAddress(account, mailDomain),
       name: account.displayName,
       handle: account.handle,
       ...(avatarInfo && avatarInfo.hasAvatar ? { avatarRev: avatarInfo.rev } : {}),
@@ -457,7 +496,7 @@ function rememberLogin(
 ): void {
   if (!deps.accountsCookieSecret) return;
   const avatar = deps.accounts.avatarInfo?.(account.id) ?? null;
-  setRememberedAccountCookie(req, res, deps.accountsCookieSecret, account, avatar);
+  setRememberedAccountCookie(req, res, deps.accountsCookieSecret, account, avatar, deps.mailDomain);
 }
 
 function signupUrl(deps: QuantIdInteractionDeps, issuer: string, uid: string): string {
@@ -472,6 +511,7 @@ function sendChooserResponse(
   accounts: RememberedAccount[],
   details: InteractionDetails,
   createAccountUrl: string,
+  mailDomain?: string,
   status = 200,
 ): void {
   const html = renderAccountChooserPage({
@@ -480,6 +520,7 @@ function sendChooserResponse(
     actionBase: `${QUANT_ID_MOUNT}/interaction/${details.uid}`,
     uid: details.uid,
     signupUrl: createAccountUrl,
+    ...(mailDomain ? { mailDomain } : {}),
   });
   res.statusCode = status;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -883,6 +924,7 @@ function consentPage(
   clientName: string,
   account: QuantIdAccount | null,
   allowedResourceScopes: (resource: string) => string[],
+  mailDomain?: string,
 ): void {
   const promptDetails = details.prompt.details;
   // Everything the request asks for, not only what is new: an app connected before would
@@ -923,7 +965,7 @@ function consentPage(
         .join('')}</ul>`
     : '';
   const who = account
-    ? `<div class="qid-who"><span data-quantid="consent-account">${escapeHtml(account.email)}</span>
+    ? `<div class="qid-who"><span data-quantid="consent-account">${escapeHtml(canonicalQuantMailAddress(account, mailDomain))}</span>
 <form method="post" action="${QUANT_ID_MOUNT}/interaction/${uidEscaped}/switch" data-quantid="switch-form"><button type="submit" class="qid-link-btn">Switch account</button></form></div>`
     : '';
   const destination = returnDestination(details);
@@ -1099,18 +1141,56 @@ export async function handleInteractionRequest(
         if (!options.selectAccount && getPendingTotp(deps, uid)) return totpChallengePage(res, details, clientName);
         const remembered = readRemembered(req, deps);
         if (remembered.length > 0 && deps.accountsCookieSecret) {
+          const prompts = String(details.params['prompt'] ?? '')
+            .split(' ')
+            .filter(Boolean);
+          const freshAuth = requiresFreshAuthentication(details);
+          const autoContinue =
+            method === 'GET'
+              ? shouldSkipSingleAccountChooser({
+                  remembered,
+                  nowMs: nowMs(deps),
+                  selectAccount: Boolean(options.selectAccount) || prompts.includes('select_account'),
+                  promptLogin: freshAuth.required,
+                  hasMaxAge: freshAuth.hasMaxAge,
+                })
+              : null;
+          const autoAccount = autoContinue ? deps.accounts.findAccount(autoContinue.sub) : null;
+          if (autoContinue && autoAccount) {
+            appendSetCookie(res, writeAccountsCookie(remembered, deps.accountsCookieSecret));
+            const totpStatus = readTotpStatus(deps, autoAccount.id);
+            if (totpStatus === 'enabled') {
+              pendingMap(deps).set(uid, {
+                accountId: autoAccount.id,
+                expiresAt: nowMs(deps) + PENDING_TOTP_TTL_MS,
+                failures: 0,
+              });
+              return totpChallengePage(res, details, clientName);
+            }
+            if (totpStatus === 'disabled') {
+              pendingMap(deps).delete(uid);
+              await finishLogin(provider, deps, req, res, details, autoAccount, 'chooser', ['pwd'], autoContinue.lastUsedAt);
+              return;
+            }
+            // Fail closed: inability to read MFA status never auto-continues; fall back to chooser.
+          }
           pendingMap(deps).delete(uid);
           // Keep the QuantMail account listed even after another account signs in there.
           appendSetCookie(res, writeAccountsCookie(remembered, deps.accountsCookieSecret));
-          return sendChooserResponse(req, res, clientName, remembered, details, createAccountUrl);
+          return sendChooserResponse(req, res, clientName, remembered, details, createAccountUrl, deps.mailDomain);
         }
         return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl);
       }
       if (details.prompt.name === 'consent') {
         const accountId = details.session?.accountId;
         const clientId = String(details.params['client_id'] ?? '');
-        return consentPage(res, details, clientName, accountId ? deps.accounts.findAccount(accountId) : null, (resource) =>
-          deps.resourceScopes?.(clientId, resource) ?? [],
+        return consentPage(
+          res,
+          details,
+          clientName,
+          accountId ? deps.accounts.findAccount(accountId) : null,
+          (resource) => deps.resourceScopes?.(clientId, resource) ?? [],
+          deps.mailDomain,
         );
       }
       throw new HttpError(400, 'Unsupported sign-in step');
@@ -1203,13 +1283,12 @@ export async function handleInteractionRequest(
       }
       const account = await deps.accounts.authenticate(identifier, password);
       if (!account) return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 401, 'Invalid email/handle or password');
-      let totpEnabled = false;
-      try {
-        totpEnabled = deps.totp?.isEnabled(account.id) === true;
-      } catch {
-        totpEnabled = false;
+      const totpStatus = readTotpStatus(deps, account.id);
+      if (totpStatus === 'unavailable') {
+        pendingMap(deps).delete(uid);
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 503, TOTP_UNAVAILABLE_MESSAGE, identifier);
       }
-      if (totpEnabled) {
+      if (totpStatus === 'enabled') {
         // Do not finish the interaction until the second factor succeeds.
         pendingMap(deps).set(uid, {
           accountId: account.id,
@@ -1302,9 +1381,9 @@ export async function handleInteractionRequest(
           appendSetCookie(res, writeAccountsCookie(updated, secret));
           // Also sign it out here, or the SSO cookie would list it again.
           deps.signOutBrowserAccount?.(req, res, choice);
-          return sendChooserResponse(req, res, clientName, updated, details, createAccountUrl);
+          return sendChooserResponse(req, res, clientName, updated, details, createAccountUrl, deps.mailDomain);
         }
-        return sendChooserResponse(req, res, clientName, remembered, details, createAccountUrl);
+        return sendChooserResponse(req, res, clientName, remembered, details, createAccountUrl, deps.mailDomain);
       }
       if (!choice) return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 400, 'Choose an account to continue');
       if (choice === '__other__') {
@@ -1313,16 +1392,13 @@ export async function handleInteractionRequest(
       const entry = remembered.find((item) => item.sub === choice);
       const account = deps.accounts.findAccount(choice);
       // An app that asks for a fresh authentication gets the password step, not a one-click pick.
-      const freshRequired =
-        String(details.params['prompt'] ?? '').split(' ').includes('login') || details.params['max_age'] !== undefined;
+      const freshRequired = requiresFreshAuthentication(details).required;
       if (entry && entry.active && account && !freshRequired) {
-        let totpEnabled = false;
-        try {
-          totpEnabled = deps.totp?.isEnabled(account.id) === true;
-        } catch {
-          totpEnabled = false;
+        const totpStatus = readTotpStatus(deps, account.id);
+        if (totpStatus === 'unavailable') {
+          throw new HttpError(503, TOTP_UNAVAILABLE_MESSAGE);
         }
-        if (totpEnabled) {
+        if (totpStatus === 'enabled') {
           pendingMap(deps).set(uid, {
             accountId: account.id,
             expiresAt: nowMs(deps) + PENDING_TOTP_TTL_MS,
@@ -1333,7 +1409,7 @@ export async function handleInteractionRequest(
         await finishLogin(provider, deps, req, res, details, account, 'chooser', ['pwd'], entry.lastUsedAt);
         return;
       }
-      const prefill = entry?.email ?? entry?.handle ?? '';
+      const prefill = entry ? canonicalQuantMailAddress(entry, deps.mailDomain) : '';
       return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 200, undefined, prefill);
     }
 
