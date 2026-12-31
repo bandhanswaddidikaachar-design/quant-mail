@@ -40,8 +40,31 @@ const UID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:$/;
 const PENDING_TOTP_TTL_MS = 5 * 60 * 1000;
 const MAX_TOTP_FAILURES = 5;
+const TOTP_UNAVAILABLE_MESSAGE = 'Two-factor verification is temporarily unavailable. Try again.';
 /** A remembered account stays signed in as long as a provider session would. */
 const SIGNED_IN_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+
+type TotpStatus = 'enabled' | 'disabled' | 'unavailable';
+
+function readTotpStatus(deps: QuantIdInteractionDeps, accountId: string): TotpStatus {
+  if (!deps.totp) return 'disabled';
+  try {
+    return deps.totp.isEnabled(accountId) ? 'enabled' : 'disabled';
+  } catch {
+    return 'unavailable';
+  }
+}
+
+function requiresFreshAuthentication(details: InteractionDetails): { promptLogin: boolean; hasMaxAge: boolean; required: boolean } {
+  const prompts = String(details.params['prompt'] ?? '')
+    .split(' ')
+    .filter(Boolean);
+  const reasons = Array.isArray(details.prompt.reasons) ? details.prompt.reasons : [];
+  const promptLogin = prompts.includes('login') || reasons.includes('login_prompt');
+  const hasMaxAge = details.params['max_age'] !== undefined || reasons.includes('max_age');
+  const required = promptLogin || hasMaxAge || reasons.includes('id_token_hint');
+  return { promptLogin, hasMaxAge, required };
+}
 
 const PASSKEY_BROWSER_SCRIPT = `'use strict';
 (function () {
@@ -1121,26 +1144,22 @@ export async function handleInteractionRequest(
           const prompts = String(details.params['prompt'] ?? '')
             .split(' ')
             .filter(Boolean);
+          const freshAuth = requiresFreshAuthentication(details);
           const autoContinue =
             method === 'GET'
               ? shouldSkipSingleAccountChooser({
                   remembered,
                   nowMs: nowMs(deps),
                   selectAccount: Boolean(options.selectAccount) || prompts.includes('select_account'),
-                  promptLogin: prompts.includes('login'),
-                  hasMaxAge: details.params['max_age'] !== undefined,
+                  promptLogin: freshAuth.required,
+                  hasMaxAge: freshAuth.hasMaxAge,
                 })
               : null;
           const autoAccount = autoContinue ? deps.accounts.findAccount(autoContinue.sub) : null;
           if (autoContinue && autoAccount) {
             appendSetCookie(res, writeAccountsCookie(remembered, deps.accountsCookieSecret));
-            let totpEnabled = false;
-            try {
-              totpEnabled = deps.totp?.isEnabled(autoAccount.id) === true;
-            } catch {
-              totpEnabled = false;
-            }
-            if (totpEnabled) {
+            const totpStatus = readTotpStatus(deps, autoAccount.id);
+            if (totpStatus === 'enabled') {
               pendingMap(deps).set(uid, {
                 accountId: autoAccount.id,
                 expiresAt: nowMs(deps) + PENDING_TOTP_TTL_MS,
@@ -1148,9 +1167,12 @@ export async function handleInteractionRequest(
               });
               return totpChallengePage(res, details, clientName);
             }
-            pendingMap(deps).delete(uid);
-            await finishLogin(provider, deps, req, res, details, autoAccount, 'chooser', ['pwd'], autoContinue.lastUsedAt);
-            return;
+            if (totpStatus === 'disabled') {
+              pendingMap(deps).delete(uid);
+              await finishLogin(provider, deps, req, res, details, autoAccount, 'chooser', ['pwd'], autoContinue.lastUsedAt);
+              return;
+            }
+            // Fail closed: inability to read MFA status never auto-continues; fall back to chooser.
           }
           pendingMap(deps).delete(uid);
           // Keep the QuantMail account listed even after another account signs in there.
@@ -1261,13 +1283,12 @@ export async function handleInteractionRequest(
       }
       const account = await deps.accounts.authenticate(identifier, password);
       if (!account) return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 401, 'Invalid email/handle or password');
-      let totpEnabled = false;
-      try {
-        totpEnabled = deps.totp?.isEnabled(account.id) === true;
-      } catch {
-        totpEnabled = false;
+      const totpStatus = readTotpStatus(deps, account.id);
+      if (totpStatus === 'unavailable') {
+        pendingMap(deps).delete(uid);
+        return loginPage(res, details, clientName, passkeyEnabled, createAccountUrl, 503, TOTP_UNAVAILABLE_MESSAGE, identifier);
       }
-      if (totpEnabled) {
+      if (totpStatus === 'enabled') {
         // Do not finish the interaction until the second factor succeeds.
         pendingMap(deps).set(uid, {
           accountId: account.id,
@@ -1371,16 +1392,13 @@ export async function handleInteractionRequest(
       const entry = remembered.find((item) => item.sub === choice);
       const account = deps.accounts.findAccount(choice);
       // An app that asks for a fresh authentication gets the password step, not a one-click pick.
-      const freshRequired =
-        String(details.params['prompt'] ?? '').split(' ').includes('login') || details.params['max_age'] !== undefined;
+      const freshRequired = requiresFreshAuthentication(details).required;
       if (entry && entry.active && account && !freshRequired) {
-        let totpEnabled = false;
-        try {
-          totpEnabled = deps.totp?.isEnabled(account.id) === true;
-        } catch {
-          totpEnabled = false;
+        const totpStatus = readTotpStatus(deps, account.id);
+        if (totpStatus === 'unavailable') {
+          throw new HttpError(503, TOTP_UNAVAILABLE_MESSAGE);
         }
-        if (totpEnabled) {
+        if (totpStatus === 'enabled') {
           pendingMap(deps).set(uid, {
             accountId: account.id,
             expiresAt: nowMs(deps) + PENDING_TOTP_TTL_MS,

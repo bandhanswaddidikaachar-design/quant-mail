@@ -1378,7 +1378,13 @@ export function createQuantIdHandler(
       try {
         totpEnabled = totp.isEnabled(account.id);
       } catch {
-        totpEnabled = false;
+        renderStandaloneLogin(req, res, issuer, {
+          status: 503,
+          error: 'Two-factor verification is temporarily unavailable. Try again.',
+          identifier,
+          returnTo,
+        });
+        return true;
       }
       if (totpEnabled) {
         prunePendingStandalone();
@@ -1516,7 +1522,16 @@ export function createQuantIdHandler(
       // (or reuses) a provider Session and presents the signed _session cookie to oidc-provider.
       if (!interactive && !hasValidProviderSessionCookie(req, db, now(), config)) {
         const ssoAccount = validateSsoCookieForBridge(req, res);
-        if (ssoAccount) {
+        let bridgeAllowed = Boolean(ssoAccount);
+        if (ssoAccount && rawPathOnly === `${QUANT_ID_MOUNT}/auth`) {
+          // For silent OIDC (prompt=none), fail closed if MFA status cannot be read or TOTP is enabled.
+          try {
+            if (totp.isEnabled(ssoAccount.id)) bridgeAllowed = false;
+          } catch {
+            bridgeAllowed = false;
+          }
+        }
+        if (ssoAccount && bridgeAllowed) {
           const sessionId = await findOrCreateProviderSession(entry.provider, ssoAccount.id, db, now());
           if (sessionId) {
             appendProviderSessionCookies(req, res, sessionId, config);
@@ -1687,12 +1702,8 @@ export function createQuantIdHandler(
       return removed;
     },
     isTotpEnabled(accountId) {
-      if (closed) return false;
-      try {
-        return totp.isEnabled(accountId);
-      } catch {
-        return false;
-      }
+      if (closed) throw new Error('QuantID is closed');
+      return totp.isEnabled(accountId);
     },
     verifyTotpOrRecovery(accountId, code) {
       if (closed) return false;

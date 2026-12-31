@@ -132,12 +132,32 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
           .filter(Boolean);
         const signingSecret = config.cookieKeys[0] ?? '';
         const signedOut = readSignedOutCookie(req.headers.cookie, signingSecret).includes(accountId);
-        if (prompts.includes('none')) return signedOut;
-        if (signedOut) return true;
-
-        const validAfter = deps.sessionsValidAfter?.(accountId) ?? 0;
         const loginTs = typeof oidc.session?.loginTs === 'number' ? oidc.session.loginTs : 0;
-        if (validAfter > 0 && loginTs < validAfter) return true;
+        let revoked = false;
+        if (deps.sessionsValidAfter) {
+          try {
+            const validAfter = deps.sessionsValidAfter(accountId);
+            revoked = validAfter > 0 && loginTs < validAfter;
+          } catch {
+            revoked = true;
+          }
+        }
+
+        // Fail closed when MFA status cannot be read, or when TOTP is enabled without MFA in this session.
+        let mfaBlocked = false;
+        if (deps.isTotpEnabled) {
+          try {
+            if (deps.isTotpEnabled(accountId)) {
+              const amr = Array.isArray(oidc.session?.amr) ? oidc.session.amr : [];
+              if (!amr.includes('otp') && !amr.includes('hwk')) mfaBlocked = true;
+            }
+          } catch {
+            mfaBlocked = true;
+          }
+        }
+
+        if (prompts.includes('none')) return signedOut || revoked || mfaBlocked;
+        if (signedOut || revoked || mfaBlocked) return true;
 
         const rawSelect = req.headers['x-quantid-select-account'];
         const selectAccount =
@@ -152,17 +172,6 @@ export function createQuantIdProviderFactory(deps: QuantIdProviderDeps): QuantId
         if (remembered.length === 1) {
           const only = remembered[0];
           if (!only || only.sub !== accountId || !only.active) return true;
-        }
-
-        let totpEnabled = false;
-        try {
-          totpEnabled = deps.isTotpEnabled?.(accountId) === true;
-        } catch {
-          totpEnabled = false;
-        }
-        if (totpEnabled) {
-          const amr = Array.isArray(oidc.session?.amr) ? oidc.session.amr : [];
-          if (!amr.includes('otp') && !amr.includes('hwk')) return true;
         }
 
         const nowMs = (deps.now ?? Date.now)();
